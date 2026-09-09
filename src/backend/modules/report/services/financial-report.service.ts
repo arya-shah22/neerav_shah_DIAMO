@@ -277,7 +277,8 @@ export class FinancialReportService {
 
       const mappedStatements = entries.map((e: any) => {
         const amt = Number(e.amount);
-        if (e.debitCredit === 'DEBIT') {
+        const dcType = e.debitCreditType || e.debitCredit || (e.debitCredit === 'DEBIT' ? 'DEBIT' : 'CREDIT');
+        if (dcType === 'DEBIT') {
           runningBalance += amt;
         } else {
           runningBalance -= amt;
@@ -288,7 +289,9 @@ export class FinancialReportService {
           voucherDate: e.voucherDate,
           sourceVoucherType: e.sourceVoucherType,
           sourceVoucherId: e.sourceVoucherId,
-          debitCredit: e.debitCredit,
+          sourceBillNumber: e.sourceBillNumber,
+          debitCreditType: dcType,
+          debitCredit: dcType,
           amount: amt,
           narration: e.narration,
           runningBalance,

@@ -62,6 +62,15 @@ export interface IInvoice {
   transactionCurrency: CurrencyCode;
   exchangeRate: number;
   netAmountAlt: number;
+  // TDS / TCS fields
+  tdsApplicable?: boolean;
+  tdsSection?: string | null;
+  tdsRate?: number | null;
+  totalTds?: number;
+  tcsApplicable?: boolean;
+  tcsSection?: string | null;
+  tcsRate?: number | null;
+  totalTcs?: number;
   referenceInvoiceId?: number | null;
   referenceBillNumber?: string | null;
   narration?: string;

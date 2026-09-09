@@ -31,6 +31,13 @@ interface AccountObj {
   isBroker: boolean;
   stateCode: string | null;
   gstinNumber?: string | null;
+  panNumber?: string | null;
+  tdsApplicable?: boolean;
+  tdsSection?: string | null;
+  tdsPct?: number | null;
+  tcsApplicable?: boolean;
+  tcsSection?: string | null;
+  tcsPct?: number | null;
 }
 
 interface QualityObj {
@@ -282,6 +289,35 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
   const watchedCurrency = watch('transactionCurrency');
   const watchedExchangeRate = watch('exchangeRate') || 1;
 
+  const isPurchase = type.includes('PURCHASE');
+  const watchedTdsApplicable = watch('tdsApplicable');
+  const watchedTdsSection = watch('tdsSection');
+  const watchedTdsRate = watch('tdsRate') || 0;
+  const watchedTcsApplicable = watch('tcsApplicable');
+  const watchedTcsSection = watch('tcsSection');
+  const watchedTcsRate = watch('tcsRate') || 0;
+
+  useEffect(() => {
+    if (isEditMode || !watchedCustomerId) return;
+    const party = parties.find((p) => p.id === watchedCustomerId);
+    if (!party) return;
+    if (isPurchase) {
+      if (party.tdsApplicable) {
+        setValue('tdsApplicable', true);
+        setValue('tdsSection', party.tdsSection || '194Q');
+        const rate = Number(party.tdsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 5.00);
+        setValue('tdsRate', rate);
+      }
+    } else {
+      if (party.tcsApplicable) {
+        setValue('tcsApplicable', true);
+        setValue('tcsSection', party.tcsSection || '206C(1H)');
+        const rate = Number(party.tcsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 1.00);
+        setValue('tcsRate', rate);
+      }
+    }
+  }, [watchedCustomerId, isEditMode, isPurchase, parties, setValue]);
+
   // A packet carries its own cost currency, which need not be the currency of
   // the invoice being written. Renders the equivalent alongside, or '' when
   // the two already agree.
@@ -466,6 +502,12 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
         }
         setValue('totalCgst', Number(inv.totalCgst) || 0);
         setValue('totalSgst', Number(inv.totalSgst) || 0);
+        setValue('tdsApplicable', Boolean(inv.tdsApplicable || Number(inv.totalTds) > 0));
+        setValue('tdsSection', inv.tdsSection || '194Q');
+        setValue('tdsRate', Number(inv.tdsRate) || 0);
+        setValue('tcsApplicable', Boolean(inv.tcsApplicable || Number(inv.totalTcs) > 0));
+        setValue('tcsSection', inv.tcsSection || '206C(1H)');
+        setValue('tcsRate', Number(inv.tcsRate) || 0);
         let cleanNarr = inv.narration || '';
         if (cleanNarr && cleanNarr.includes('__EXTRA_CHARGES__:')) {
           try {
@@ -657,6 +699,11 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       currency: (watchedCurrency as CalcCurrency) || 'INR',
       exchangeRate: Number(watchedExchangeRate) || 1,
       extraChargesTotal: totalExtraCharges,
+      isPurchase,
+      tdsApplicable: watchedTdsApplicable,
+      tdsRate: watchedTdsRate,
+      tcsApplicable: watchedTcsApplicable,
+      tcsRate: watchedTcsRate,
     },
   );
 
@@ -1618,6 +1665,66 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                       </>
                     );
                   })()}
+
+                  {isPurchase ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', background: 'var(--color-bg-subtle)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-border)', margin: '4px 0' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            {...register('tdsApplicable')}
+                          />
+                          Deduct TDS (Sec 194Q)
+                        </label>
+                        {watchedTdsApplicable && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>Rate %:</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              style={{ width: '55px', height: '22px', padding: '0 4px', fontSize: '12px', borderRadius: '4px', border: '1px solid var(--color-border)' }}
+                              {...register('tdsRate', { valueAsNumber: true })}
+                            />
+                          </div>
+                        )}
+                      </div>
+                      {watchedTdsApplicable && calcTotals.totalTds > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--color-danger)', fontWeight: 500 }}>
+                          <span>Less: TDS (Sec {watchedTdsSection || '194Q'} @ {watchedTdsRate || 0.1}%):</span>
+                          <span>-{currSymbol}{calcTotals.totalTds.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', background: 'var(--color-bg-subtle)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-border)', margin: '4px 0' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            {...register('tcsApplicable')}
+                          />
+                          Collect TCS (Sec 206C(1H))
+                        </label>
+                        {watchedTcsApplicable && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>Rate %:</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              style={{ width: '55px', height: '22px', padding: '0 4px', fontSize: '12px', borderRadius: '4px', border: '1px solid var(--color-border)' }}
+                              {...register('tcsRate', { valueAsNumber: true })}
+                            />
+                          </div>
+                        )}
+                      </div>
+                      {watchedTcsApplicable && calcTotals.totalTcs > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--color-success)', fontWeight: 500 }}>
+                          <span>Add: TCS (Sec {watchedTcsSection || '206C(1H)'} @ {watchedTcsRate || 0.1}%):</span>
+                          <span>+{currSymbol}{calcTotals.totalTcs.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-text-secondary)' }}>
                     <span>Round Off:</span>

@@ -6,6 +6,7 @@ import { Injectable, Inject, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import { CashBankType, VoucherStatus, DebitCreditType, VoucherType, PaymentStatus, InvoiceStatus, InvoiceType } from '@prisma/client';
 import { formatVoucherNumber, nextVoucherSequenceNumber } from '../../utils/voucher-number-formatter';
+import { getOrCreateDefaultAccount } from '../../utils/default-account-helper';
 
 @Injectable()
 export class CashBankService {
@@ -13,152 +14,78 @@ export class CashBankService {
   private readonly prisma!: PrismaService;
 
   /**
+   * Helper to safely ensure a default account exists without race condition collisions
+   */
+  private async ensureSingleDefaultAccount(
+    companyId: number,
+    accountName: string,
+    groupSearchKeyword: string,
+    defaultGroupName: string,
+    nature: 'ASSET' | 'LIABILITY' = 'ASSET',
+    dcType: DebitCreditType = DebitCreditType.DEBIT
+  ): Promise<void> {
+    try {
+      const existing = await this.prisma.account.findFirst({
+        where: { companyId, accountName }
+      });
+      if (existing) {
+        if (existing.isDeleted) {
+          await this.prisma.account.update({
+            where: { id: existing.id },
+            data: { isDeleted: false }
+          });
+        }
+        return;
+      }
+
+      let group = await this.prisma.accountGroup.findFirst({
+        where: { companyId, isDeleted: false, groupName: { contains: groupSearchKeyword } }
+      });
+      if (!group) {
+        try {
+          group = await this.prisma.accountGroup.create({
+            data: { companyId, groupName: defaultGroupName, nature }
+          });
+        } catch {
+          group = await this.prisma.accountGroup.findFirst({
+            where: { companyId, isDeleted: false, groupName: defaultGroupName }
+          });
+        }
+      }
+      if (group) {
+        try {
+          await this.prisma.account.create({
+            data: {
+              companyId,
+              accountGroupId: group.id,
+              accountName,
+              openingBalanceAmount: 0,
+              openingBalanceType: dcType
+            }
+          });
+        } catch (err: any) {
+          // If concurrent request already created it, ignore P2002 duplicate key constraint
+          if (err?.code !== 'P2002') throw err;
+        }
+      }
+    } catch (err: any) {
+      if (err?.code !== 'P2002') {
+        console.warn(`[ensureDefaultAccounts] Warning for ${accountName}:`, err?.message || err);
+      }
+    }
+  }
+
+  /**
    * Ensure default Cash Account and Bank Account exist for a company
    */
   async ensureDefaultAccounts(companyId: number): Promise<void> {
-    // Bug #9/#16 fix: Use exact accountName match instead of contains
-    const cashExist = await this.prisma.account.findFirst({
-      where: {
-        companyId,
-        isDeleted: false,
-        accountName: 'Cash Account'
-      }
-    });
-
-    if (!cashExist) {
-      let group = await this.prisma.accountGroup.findFirst({
-        where: { companyId, groupName: { contains: 'cash' } }
-      });
-      if (!group) {
-        group = await this.prisma.accountGroup.create({
-          data: { companyId, groupName: 'Cash Accounts', nature: 'ASSET' }
-        });
-      }
-      await this.prisma.account.create({
-        data: {
-          companyId,
-          accountGroupId: group.id,
-          accountName: 'Cash Account',
-          openingBalanceAmount: 0,
-          openingBalanceType: DebitCreditType.DEBIT
-        }
-      });
-    }
-
-    const cashUsdExist = await this.prisma.account.findFirst({
-      where: {
-        companyId,
-        isDeleted: false,
-        accountName: 'Cash Account (USD)'
-      }
-    });
-
-    if (!cashUsdExist) {
-      let group = await this.prisma.accountGroup.findFirst({
-        where: { companyId, groupName: { contains: 'cash' } }
-      });
-      if (!group) {
-        group = await this.prisma.accountGroup.create({
-          data: { companyId, groupName: 'Cash Accounts', nature: 'ASSET' }
-        });
-      }
-      await this.prisma.account.create({
-        data: {
-          companyId,
-          accountGroupId: group.id,
-          accountName: 'Cash Account (USD)',
-          openingBalanceAmount: 0,
-          openingBalanceType: DebitCreditType.DEBIT
-        }
-      });
-    }
-
-    // Bug #9/#16 fix: Use exact accountName match instead of contains
-    const bankExist = await this.prisma.account.findFirst({
-      where: {
-        companyId,
-        isDeleted: false,
-        accountName: 'Bank Account'
-      }
-    });
-
-    if (!bankExist) {
-      let group = await this.prisma.accountGroup.findFirst({
-        where: { companyId, groupName: { contains: 'bank' } }
-      });
-      if (!group) {
-        group = await this.prisma.accountGroup.create({
-          data: { companyId, groupName: 'Bank Accounts', nature: 'ASSET' }
-        });
-      }
-      await this.prisma.account.create({
-        data: {
-          companyId,
-          accountGroupId: group.id,
-          accountName: 'Bank Account',
-          openingBalanceAmount: 0,
-          openingBalanceType: DebitCreditType.DEBIT
-        }
-      });
-    }
-
-    const bankUsdExist = await this.prisma.account.findFirst({
-      where: {
-        companyId,
-        isDeleted: false,
-        accountName: 'Bank Account (USD)'
-      }
-    });
-
-    if (!bankUsdExist) {
-      let group = await this.prisma.accountGroup.findFirst({
-        where: { companyId, groupName: { contains: 'bank' } }
-      });
-      if (!group) {
-        group = await this.prisma.accountGroup.create({
-          data: { companyId, groupName: 'Bank Accounts', nature: 'ASSET' }
-        });
-      }
-      await this.prisma.account.create({
-        data: {
-          companyId,
-          accountGroupId: group.id,
-          accountName: 'Bank Account (USD)',
-          openingBalanceAmount: 0,
-          openingBalanceType: DebitCreditType.DEBIT
-        }
-      });
-    }
-
-    // 3. Ensure Voucher Adjustment Clearing Account exists
-    const clearingExist = await this.prisma.account.findFirst({
-      where: {
-        companyId,
-        isDeleted: false,
-        accountName: 'Voucher Adjustment Clearing'
-      }
-    });
-
-    if (!clearingExist) {
-      let group = await this.prisma.accountGroup.findFirst({
-        where: { companyId, groupName: { contains: 'suspense' } }
-      });
-      if (!group) {
-        group = await this.prisma.accountGroup.create({
-          data: { companyId, groupName: 'Suspense Accounts', nature: 'LIABILITY' }
-        });
-      }
-      await this.prisma.account.create({
-        data: {
-          companyId,
-          accountGroupId: group.id,
-          accountName: 'Voucher Adjustment Clearing',
-          openingBalanceAmount: 0,
-          openingBalanceType: DebitCreditType.CREDIT
-        }
-      });
-    }
+    await this.ensureSingleDefaultAccount(companyId, 'Cash Account', 'cash', 'Cash Accounts', 'ASSET', DebitCreditType.DEBIT);
+    await this.ensureSingleDefaultAccount(companyId, 'Cash Account (USD)', 'cash', 'Cash Accounts', 'ASSET', DebitCreditType.DEBIT);
+    await this.ensureSingleDefaultAccount(companyId, 'Bank Account', 'bank', 'Bank Accounts', 'ASSET', DebitCreditType.DEBIT);
+    await this.ensureSingleDefaultAccount(companyId, 'Bank Account (USD)', 'bank', 'Bank Accounts', 'ASSET', DebitCreditType.DEBIT);
+    await this.ensureSingleDefaultAccount(companyId, 'Voucher Adjustment Clearing', 'suspense', 'Suspense Accounts', 'LIABILITY', DebitCreditType.CREDIT);
   }
+
 
   /**
    * List recent Cash & Bank vouchers
@@ -255,6 +182,7 @@ export class CashBankService {
 
     const jobVouchers = await this.prisma.jobVoucher.findMany({
       where: whereCondition,
+      include: { additionalCharges: true },
       orderBy: { voucherDate: 'asc' },
     });
 
@@ -262,21 +190,55 @@ export class CashBankService {
     for (const jv of jobVouchers) {
       const voucherNum = jv.voucherNumber || jv.billNumber;
 
-      const settlements = await this.prisma.cashBankVoucher.findMany({
+      // Check if an OutstandingBill exists for this job voucher
+      const ob = await this.prisma.outstandingBill.findFirst({
         where: {
           companyId,
-          partyId,
-          referenceBillNo: voucherNum,
-          isDeleted: false,
+          sourceVoucherId: jv.id,
+          sourceVoucherType: isReceipt ? 'JOB_INCOME' : 'JOB_EXPENSE',
         },
       });
 
-      const totalPaid = settlements.reduce((sum, s) => sum + Number(s.amount), 0);
-      const originalAmount = isReceipt
-        ? Number(jv.netAmount || jv.totalAmount)
-        : Number(jv.contractorExpenseTotal);
+      let originalAmount = 0;
+      let totalPaid = 0;
+      let outstandingAmount = 0;
 
-      const outstandingAmount = Math.max(0, originalAmount - totalPaid);
+      if (ob) {
+        originalAmount = Number(ob.originalAmount);
+        totalPaid = Number(ob.allocatedAmount || 0);
+        outstandingAmount = Number(ob.outstandingAmount);
+      } else {
+        const settlements = await this.prisma.cashBankVoucher.findMany({
+          where: {
+            companyId,
+            partyId,
+            OR: [
+              { referenceBillNo: voucherNum },
+              { referenceBillNo: `JW-EXP-${voucherNum}` },
+            ],
+            isDeleted: false,
+          },
+        });
+        totalPaid = settlements.reduce((sum, s) => sum + Number(s.amount), 0);
+
+        if (isReceipt) {
+          originalAmount = Number(jv.netAmount || jv.totalAmount);
+        } else {
+          // Vendor side: base + additional charges + vendor GST
+          const baseContractor = (Number(jv.inwardRoughCarats || 0) * Number(jv.contractorExpenseRate || 0)) || Number(jv.contractorExpenseTotal);
+          const vendorExtras = ((jv as any).additionalCharges || []).filter((c: any) => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH');
+          const addlVendorTotal = vendorExtras.reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+          let addlVendorGst = 0;
+          for (const c of vendorExtras) {
+            if (c.applyGst !== false) {
+              const r = Number(c.gstPct ?? jv.gstRate ?? 0);
+              if (r > 0) addlVendorGst += (Number(c.amount || 0) * r) / 100;
+            }
+          }
+          originalAmount = Math.round(baseContractor + addlVendorTotal + addlVendorGst);
+        }
+        outstandingAmount = Math.max(0, originalAmount - totalPaid);
+      }
 
       if (outstandingAmount > 0) {
         list.push({
@@ -567,6 +529,15 @@ export class CashBankService {
     const adjustedNoteAmount = data.adjustedNoteAmount ? Number(data.adjustedNoteAmount) : 0;
     const isCreditAdjustment = data.isCreditAdjustment === true;
 
+    // TDS deduction parameters (e.g., Sec 194C / 194Q / 194H / 194J)
+    const tdsApplicable = data.tdsApplicable === true || Boolean(data.tdsSection && Number(data.tdsAmount) > 0);
+    const tdsSection = data.tdsSection ? String(data.tdsSection).trim() : null;
+    const tdsRate = data.tdsRate !== undefined && data.tdsRate !== null ? Number(data.tdsRate) : null;
+    const tdsAmount = tdsApplicable && data.tdsAmount !== undefined && data.tdsAmount !== null ? Number(data.tdsAmount) : 0;
+    const grossSettlementAmount = data.grossSettlementAmount !== undefined && data.grossSettlementAmount !== null
+      ? Number(data.grossSettlementAmount)
+      : (tdsAmount > 0 ? amount + tdsAmount : null);
+
     if (!partyId || !cashBankAccountId) {
       throw new BadRequestException('Party account and Cash/Bank account must be selected');
     }
@@ -614,6 +585,9 @@ export class CashBankService {
       if (adjustedNoteAmount > 0) {
         parsedNarration.push(`Applied Notes adjustment: ₹${adjustedNoteAmount} (${isCreditAdjustment ? 'Credit' : 'Debit'} Note Offset)`);
       }
+      if (tdsAmount > 0) {
+        parsedNarration.push(`Deducted TDS Sec ${tdsSection || '194C'}${tdsRate ? ` @ ${tdsRate}%` : ''}: ₹${tdsAmount}`);
+      }
 
       const voucher = await tx.cashBankVoucher.create({
         data: {
@@ -626,7 +600,7 @@ export class CashBankService {
           status: VoucherStatus.POSTED,
           partyId,
           cashBankAccountId,
-          amount, // This is the net cash physically paid / collected
+          amount, // Net cash physically paid / collected
           narration: JSON.stringify(parsedNarration),
           referenceBillNo,
           transactionCurrency,
@@ -637,17 +611,23 @@ export class CashBankService {
           chequeDate,
           utrNumber,
           transactionRef,
+          tdsApplicable,
+          tdsSection,
+          tdsRate,
+          tdsAmount,
+          grossSettlementAmount,
         }
       });
+
+      // Effective settlement applied to invoice / outstanding bills (Gross + note adjustments)
+      const baseSettlement = grossSettlementAmount || (amount + tdsAmount);
+      const totalSettlementApplied = isCreditAdjustment 
+        ? baseSettlement + adjustedNoteAmount 
+        : baseSettlement - adjustedNoteAmount;
 
       // Update source invoice outstanding amount (if linked)
       if (referenceBillNo) {
         const invType = isPurchase ? InvoiceType.PURCHASE_INVOICE : InvoiceType.SALE_INVOICE;
-
-        // Branch: query the correct table based on invoice type
-        const totalSettlementApplied = isCreditAdjustment 
-          ? amount + adjustedNoteAmount 
-          : amount - adjustedNoteAmount;
 
         if (isPurchase) {
           const inv = await tx.purchaseInvoice.findFirst({
@@ -785,15 +765,38 @@ export class CashBankService {
         }
       });
 
-      // 2. Post to Party Account (adjust full settlement amount: Cash + Note Adjustment offset)
+      // 1b. Post TDS Liability if TDS deducted
+      const glTds = Math.round(tdsAmount * (exchangeRate || 1.0) * 100) / 100;
+      if (tdsAmount > 0) {
+        const tdsLedgerName = `TDS Payable - Sec ${tdsSection || '194C'}`;
+        const tdsLedgerId = await getOrCreateDefaultAccount(tx as any, companyId, tdsLedgerName, 'Duties & Taxes', 'LIABILITY');
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: tdsLedgerId,
+            voucherDate,
+            debitCreditType: isPurchase ? DebitCreditType.CREDIT : DebitCreditType.DEBIT,
+            amount: glTds,
+            originalCurrency: transactionCurrency || 'INR',
+            originalAmount: tdsAmount,
+            exchangeRate: exchangeRate || 1.0,
+            sourceVoucherType: vType,
+            sourceVoucherId: voucher.id,
+            sourceBillNumber: voucherNumber,
+            narration: `TDS deducted under Sec ${tdsSection || '194C'}${tdsRate ? ` @ ${tdsRate}%` : ''} on ${voucherNumber}`,
+          }
+        });
+      }
+
+      // 2. Post to Party Account (adjust full settlement amount: Cash + TDS + Note Adjustment offset)
       const totalSettlementAmount = isCreditAdjustment
-        ? amount + adjustedNoteAmount
-        : amount - adjustedNoteAmount;
+        ? baseSettlement + adjustedNoteAmount
+        : baseSettlement - adjustedNoteAmount;
       // Note offset must be posted in base INR, same as every other GL line. Compute
       // it once and reuse it so the party credit and the offset debit cancel exactly
-      // (posting the raw transaction-currency value unbalances GL by note × (rate−1)).
       const glAdjustedNote = Math.round(adjustedNoteAmount * (exchangeRate || 1.0) * 100) / 100;
-      const totalSettlementAlt = (amountAlt || amount) + glAdjustedNote;
+      const glBaseSettlement = (amountAlt || amount) + (isPurchase ? glTds : -glTds);
+      const totalSettlementAlt = glBaseSettlement + glAdjustedNote;
 
       await tx.generalLedgerEntry.create({
         data: {
@@ -808,7 +811,7 @@ export class CashBankService {
           sourceVoucherType: vType,
           sourceVoucherId: voucher.id,
           sourceBillNumber: voucherNumber,
-          narration: `${transactionType} party posting ${voucherNumber} (Includes note adjustment of ₹${adjustedNoteAmount})`,
+          narration: `${transactionType} party posting ${voucherNumber}${adjustedNoteAmount > 0 ? ` (Includes note adjustment of ₹${adjustedNoteAmount})` : ''}${tdsAmount > 0 ? ` (TDS deducted ₹${tdsAmount})` : ''}`,
         }
       });
 
@@ -881,9 +884,10 @@ export class CashBankService {
       if (referenceBillNo) {
         const invType = isPurchase ? InvoiceType.PURCHASE_INVOICE : InvoiceType.SALE_INVOICE;
 
+        const baseSettlement = Number(voucher.grossSettlementAmount) || (amount + Number(voucher.tdsAmount || 0));
         const totalSettlementApplied = isCreditAdjustment 
-          ? amount + adjustedNoteAmount 
-          : amount - adjustedNoteAmount;
+          ? baseSettlement + adjustedNoteAmount 
+          : baseSettlement - adjustedNoteAmount;
 
         if (isPurchase) {
           const inv = await tx.purchaseInvoice.findFirst({

@@ -28,33 +28,134 @@ export class TdsTcsReportService {
       orderBy: { invoiceDate: 'asc' },
     });
 
-    return invoices.map((inv: any) => {
-      const taxable = Number(inv.totalGrossAmount || inv.totalTaxableValue || 0);
-      const tdsRate = Number(inv.tdsRate || inv.tdsPct || 0.1);
-      const tdsAmt = Number(inv.totalTds || 0);
-      const panVal = inv.supplier?.panNumber || inv.supplier?.pan || '—';
+    const purchaseList = invoices
+      .filter((inv: any) => Number(inv.totalTds || 0) > 0 || inv.tdsApplicable)
+      .map((inv: any) => {
+        const taxable = Number(inv.totalGrossAmount || inv.totalTaxableValue || 0);
+        const tdsRate = Number(inv.tdsRate || inv.tdsPct || 0.1);
+        const tdsAmt = Number(inv.totalTds || 0);
+        const panVal = inv.supplier?.panNumber || inv.supplier?.pan || '—';
+
+        return {
+          id: inv.id,
+          sourceType: 'PURCHASE',
+          voucherNumber: inv.voucherNumber || inv.billNumber || '—',
+          billNumber: inv.billNumber || inv.voucherNumber || '—',
+          date: inv.invoiceDate,
+          invoiceDate: inv.invoiceDate,
+          partyName: inv.supplier?.accountName || 'Vendor',
+          supplierName: inv.supplier?.accountName || 'Vendor',
+          pan: panVal,
+          panNumber: panVal,
+          tdsSection: inv.tdsSection || '194Q',
+          tdsPct: tdsRate,
+          tdsRate: tdsRate,
+          taxableValue: taxable,
+          deductibleValue: taxable,
+          tdsDeducted: tdsAmt,
+          tdsAmount: tdsAmt,
+          netAmount: Number(inv.netAmount || 0),
+          netPayment: Number(inv.netAmount || 0),
+        };
+      });
+
+    // Query Job Work vouchers with Contractor TDS (Sec 194C)
+    const jvWhere: any = {
+      companyId,
+      isDeleted: false,
+      contractorTdsAmount: { gt: 0 },
+    };
+    if (startDate || endDate) {
+      jvWhere.voucherDate = {};
+      if (startDate) jvWhere.voucherDate.gte = new Date(startDate);
+      if (endDate) jvWhere.voucherDate.lte = new Date(endDate);
+    }
+
+    const jobVouchers = await (this.prisma as any).jobVoucher.findMany({
+      where: jvWhere,
+      include: { subcontractorParty: true },
+      orderBy: { voucherDate: 'asc' },
+    });
+
+    const jvList = jobVouchers.map((jv: any) => {
+      const taxable = (Number(jv.inwardRoughCarats || 0) * Number(jv.contractorExpenseRate || 0)) || Number(jv.contractorExpenseTotal || 0);
+      const tdsRate = Number(jv.contractorTdsRate || 1);
+      const tdsAmt = Number(jv.contractorTdsAmount || 0);
+      const panVal = jv.subcontractorParty?.panNumber || jv.subcontractorParty?.pan || '—';
 
       return {
-        id: inv.id,
-        voucherNumber: inv.voucherNumber || inv.billNumber || '—',
-        billNumber: inv.billNumber || inv.voucherNumber || '—',
-        date: inv.invoiceDate,
-        invoiceDate: inv.invoiceDate,
-        partyName: inv.supplier?.accountName || 'Vendor',
-        supplierName: inv.supplier?.accountName || 'Vendor',
+        id: jv.id,
+        sourceType: 'JOB_WORK',
+        voucherNumber: jv.voucherNumber || '—',
+        billNumber: jv.voucherNumber || '—',
+        date: jv.voucherDate,
+        invoiceDate: jv.voucherDate,
+        partyName: jv.subcontractorParty?.accountName || 'Contractor',
+        supplierName: jv.subcontractorParty?.accountName || 'Contractor',
         pan: panVal,
         panNumber: panVal,
-        tdsSection: inv.tdsSection || '194Q',
+        tdsSection: jv.contractorTdsSection || '194C',
         tdsPct: tdsRate,
         tdsRate: tdsRate,
         taxableValue: taxable,
         deductibleValue: taxable,
         tdsDeducted: tdsAmt,
         tdsAmount: tdsAmt,
-        netAmount: Number(inv.netAmount || 0),
-        netPayment: Number(inv.netAmount || 0),
+        netAmount: Math.max(0, taxable - tdsAmt),
+        netPayment: Math.max(0, taxable - tdsAmt),
       };
     });
+
+    // Query Cash & Bank vouchers with TDS
+    const cbWhere: any = {
+      companyId,
+      isDeleted: false,
+      tdsAmount: { gt: 0 },
+    };
+    if (startDate || endDate) {
+      cbWhere.voucherDate = {};
+      if (startDate) cbWhere.voucherDate.gte = new Date(startDate);
+      if (endDate) cbWhere.voucherDate.lte = new Date(endDate);
+    }
+
+    const cashBankVouchers = await (this.prisma as any).cashBankVoucher.findMany({
+      where: cbWhere,
+      include: { party: true },
+      orderBy: { voucherDate: 'asc' },
+    });
+
+    const cbList = cashBankVouchers.map((cb: any) => {
+      const taxable = Number(cb.grossSettlementAmount || (Number(cb.amount) + Number(cb.tdsAmount)));
+      const tdsRate = Number(cb.tdsRate || 0);
+      const tdsAmt = Number(cb.tdsAmount || 0);
+      const panVal = cb.party?.panNumber || cb.party?.pan || '—';
+
+      return {
+        id: cb.id,
+        sourceType: 'CASH_BANK',
+        voucherNumber: cb.voucherNumber || '—',
+        billNumber: cb.referenceBillNo || cb.voucherNumber || '—',
+        date: cb.voucherDate,
+        invoiceDate: cb.voucherDate,
+        partyName: cb.party?.accountName || 'Party',
+        supplierName: cb.party?.accountName || 'Party',
+        pan: panVal,
+        panNumber: panVal,
+        tdsSection: cb.tdsSection || '194C',
+        tdsPct: tdsRate,
+        tdsRate: tdsRate,
+        taxableValue: taxable,
+        deductibleValue: taxable,
+        tdsDeducted: tdsAmt,
+        tdsAmount: tdsAmt,
+        netAmount: Number(cb.amount || 0),
+        netPayment: Number(cb.amount || 0),
+      };
+    });
+
+    return [...purchaseList, ...jvList, ...cbList].sort(
+      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+    );
   }
 
   async getTcsRegister(companyId: number, startDate?: string, endDate?: string) {
@@ -75,32 +176,34 @@ export class TdsTcsReportService {
       orderBy: { invoiceDate: 'asc' },
     });
 
-    return invoices.map((inv: any) => {
-      const taxable = Number(inv.totalGrossAmount || inv.totalTaxableValue || 0);
-      const tcsRate = Number(inv.tcsRate || inv.tcsPct || 0.1);
-      const tcsAmt = Number(inv.totalTcs || 0);
-      const panVal = inv.customer?.panNumber || inv.customer?.pan || '—';
+    return invoices
+      .filter((inv: any) => Number(inv.totalTcs || 0) > 0 || inv.tcsApplicable)
+      .map((inv: any) => {
+        const taxable = Number(inv.totalGrossAmount || inv.totalTaxableValue || 0);
+        const tcsRate = Number(inv.tcsRate || inv.tcsPct || 0.1);
+        const tcsAmt = Number(inv.totalTcs || 0);
+        const panVal = inv.customer?.panNumber || inv.customer?.pan || '—';
 
-      return {
-        id: inv.id,
-        voucherNumber: inv.voucherNumber || inv.billNumber || '—',
-        billNumber: inv.billNumber || inv.voucherNumber || '—',
-        date: inv.invoiceDate,
-        invoiceDate: inv.invoiceDate,
-        partyName: inv.customer?.accountName || 'Customer',
-        customerName: inv.customer?.accountName || 'Customer',
-        pan: panVal,
-        panNumber: panVal,
-        tcsSection: inv.tcsSection || '20C(1H)',
-        tcsPct: tcsRate,
-        tcsRate: tcsRate,
-        taxableValue: taxable,
-        tcsCollected: tcsAmt,
-        tcsAmount: tcsAmt,
-        netAmount: Number(inv.netAmount || 0),
-        invoiceTotal: Number(inv.netAmount || 0),
-      };
-    });
+        return {
+          id: inv.id,
+          voucherNumber: inv.voucherNumber || inv.billNumber || '—',
+          billNumber: inv.billNumber || inv.voucherNumber || '—',
+          date: inv.invoiceDate,
+          invoiceDate: inv.invoiceDate,
+          partyName: inv.customer?.accountName || 'Customer',
+          customerName: inv.customer?.accountName || 'Customer',
+          pan: panVal,
+          panNumber: panVal,
+          tcsSection: inv.tcsSection || '206C(1H)',
+          tcsPct: tcsRate,
+          tcsRate: tcsRate,
+          taxableValue: taxable,
+          tcsCollected: tcsAmt,
+          tcsAmount: tcsAmt,
+          netAmount: Number(inv.netAmount || 0),
+          invoiceTotal: Number(inv.netAmount || 0),
+        };
+      });
   }
 
   async getTdsTcsDashboard(companyId: number, startDate?: string, endDate?: string) {

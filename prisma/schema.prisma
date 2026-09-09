@@ -514,11 +514,15 @@ model Account {
   panNumber   String?     @map("pan_number") @db.VarChar(10)
   gstRegType  GstRegType? @map("gst_reg_type")
   udyamMsme   String?     @map("udyam_msme") @db.VarChar(30)
-  tdsLedgerId Int?        @map("tds_ledger_id") @db.UnsignedInt
-  tdsPct      Decimal?    @map("tds_pct") @db.Decimal(5, 2)
-  tcsPct      Decimal?    @map("tcs_pct") @db.Decimal(5, 2)
-  gstPct      Decimal?    @map("gst_pct") @db.Decimal(5, 2)
-  brokerId    Int?        @map("broker_id") @db.UnsignedInt
+  tdsLedgerId   Int?        @map("tds_ledger_id") @db.UnsignedInt
+  tdsPct        Decimal?    @map("tds_pct") @db.Decimal(5, 2)
+  tcsPct        Decimal?    @map("tcs_pct") @db.Decimal(5, 2)
+  tdsSection    String?     @map("tds_section") @db.VarChar(10)
+  tcsSection    String?     @map("tcs_section") @db.VarChar(10)
+  tdsApplicable Boolean     @default(false) @map("tds_applicable")
+  tcsApplicable Boolean     @default(false) @map("tcs_applicable")
+  gstPct        Decimal?    @map("gst_pct") @db.Decimal(5, 2)
+  brokerId      Int?        @map("broker_id") @db.UnsignedInt
 
   // Credit Terms
   creditDays  Int     @default(0) @map("credit_days") @db.UnsignedInt
@@ -1119,6 +1123,13 @@ model CashBankVoucher {
   // Reference
   referenceBillNo String? @map("reference_bill_no") @db.VarChar(50)
 
+  // TDS Details
+  tdsApplicable         Boolean? @default(false) @map("tds_applicable")
+  tdsSection            String?  @map("tds_section") @db.VarChar(10)
+  tdsRate               Decimal? @default(0.00) @map("tds_rate") @db.Decimal(5, 2)
+  tdsAmount             Decimal? @default(0.00) @map("tds_amount") @db.Decimal(18, 2)
+  grossSettlementAmount Decimal? @map("gross_settlement_amount") @db.Decimal(18, 2)
+
   // Audit
   createdBy Int?      @map("created_by") @db.UnsignedInt
   createdAt DateTime  @default(now()) @map("created_at") @db.DateTime(3)
@@ -1191,7 +1202,14 @@ model JobVoucher {
   cgstAmount             Decimal? @default(0.00) @map("cgst_amount") @db.Decimal(18, 2)
   sgstAmount             Decimal? @default(0.00) @map("sgst_amount") @db.Decimal(18, 2)
   igstAmount             Decimal? @default(0.00) @map("igst_amount") @db.Decimal(18, 2)
+  roundOff               Decimal? @default(0.00) @map("round_off") @db.Decimal(18, 2)
   netAmount              Decimal? @default(0.00) @map("net_amount") @db.Decimal(18, 2)
+
+  // TDS Details (Subcontractor / Contractor)
+  contractorTdsApplicable Boolean  @default(false) @map("contractor_tds_applicable")
+  contractorTdsSection    String?  @default("194C") @map("contractor_tds_section") @db.VarChar(10)
+  contractorTdsRate       Decimal? @default(0.00) @map("contractor_tds_rate") @db.Decimal(5, 2)
+  contractorTdsAmount     Decimal? @default(0.00) @map("contractor_tds_amount") @db.Decimal(18, 2)
 
   // Totals & Fulfillment
   totalCarats         Decimal @default(0.000) @map("total_carats") @db.Decimal(12, 3)
@@ -1223,6 +1241,7 @@ model JobVoucher {
   subcontractorParty Account?         @relation("SubcontractorOnJob", fields: [subcontractorPartyId], references: [id])
   items              JobVoucherItem[]
   costEntries        JobCostEntry[]
+  additionalCharges  JobAdditionalCharge[]
 
   @@unique([companyId, financialYearId, billNumber], map: "UQ_job_vouchers_bill")
   @@index([companyId, voucherDate], map: "IX_job_vouchers_date")
@@ -1269,6 +1288,24 @@ model JobCostEntry {
   @@index([jobVoucherId], map: "IX_job_cost_entries_voucher")
   @@index([stockPacketId], map: "IX_job_cost_entries_packet")
   @@map("job_cost_entries")
+}
+
+/// Additional charges added during Receive & Bill stage (flat amounts, not per-carat).
+model JobAdditionalCharge {
+  id            Int      @id @default(autoincrement()) @db.UnsignedInt
+  jobVoucherId  Int      @map("job_voucher_id") @db.UnsignedInt
+  chargeTarget  String   @map("charge_target") @db.VarChar(20)   // 'CLIENT', 'VENDOR', or 'BOTH'
+  amount        Decimal  @map("amount") @db.Decimal(18, 2)
+  remarks       String?  @db.VarChar(500)
+  applyGst      Boolean  @default(true) @map("apply_gst")
+  gstPct        Decimal  @default(0.00) @map("gst_pct") @db.Decimal(5, 2)  // Per-charge GST %
+  createdAt     DateTime @default(now()) @map("created_at") @db.DateTime(3)
+
+  // Relations
+  jobVoucher JobVoucher @relation(fields: [jobVoucherId], references: [id])
+
+  @@index([jobVoucherId], map: "IX_job_additional_charges_voucher")
+  @@map("job_additional_charges")
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

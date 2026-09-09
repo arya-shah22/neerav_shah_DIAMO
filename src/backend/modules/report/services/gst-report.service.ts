@@ -11,6 +11,10 @@ export class GstReportService {
   private readonly prisma!: PrismaService;
 
   async getGstDashboard(companyId: number, startDateStr?: string, endDateStr?: string) {
+    const company = await this.prisma.company.findUnique({ where: { id: companyId } });
+    const companyGstin = (company as any)?.gstin || '';
+    const companyStateCode = companyGstin ? companyGstin.substring(0, 2) : ((company as any)?.stateCode || '24');
+
     // Default to current financial year if no dates provided
     const now = new Date();
     const fyStart = now.getMonth() >= 3
@@ -86,6 +90,55 @@ export class GstReportService {
       }
     }
 
+    // ── 1.1 Job Work Outward Aggregation (Client Billing Output Tax) ──
+    const jobVouchers = await (this.prisma as any).jobVoucher.findMany({
+      where: {
+        companyId,
+        isDeleted: false,
+        status: 'POSTED',
+        voucherDate: { gte: startDate, lte: endDate },
+      },
+      include: {
+        party: true,
+        subcontractorParty: true,
+        additionalCharges: true,
+      },
+    });
+
+    for (const jv of jobVouchers) {
+      const mult = jv.transactionCurrency === 'USD' ? (Number(jv.exchangeRate) || 1.0) : 1.0;
+      const clientExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH');
+      const additionalClientTotal = clientExtras.reduce((sum: number, c: any) => sum + Number(c.amount || 0), 0);
+      const baseClient = Number(jv.totalAmount || 0) || (Number(jv.inwardRoughCarats || 0) * Number(jv.clientBilledRate || 0));
+      const taxableVal = (baseClient + additionalClientTotal) * mult;
+
+      const cgst = Number(jv.cgstAmount || 0) * mult;
+      const sgst = Number(jv.sgstAmount || 0) * mult;
+      const igst = Number(jv.igstAmount || 0) * mult;
+
+      totalSalesGross += taxableVal;
+      totalSalesTaxable += taxableVal;
+      totalOutputCgst += cgst;
+      totalOutputSgst += sgst;
+      totalOutputIgst += igst;
+      totalSalesCount++;
+
+      // Aggregate rate-wise breakdown
+      const mainRate = Number(jv.gstRate || 0);
+      if (!rateMap[mainRate]) {
+        rateMap[mainRate] = { gstRate: mainRate, taxableValue: 0, cgst: 0, sgst: 0, igst: 0, totalTax: 0 };
+      }
+      rateMap[mainRate].taxableValue += baseClient * mult;
+
+      for (const charge of clientExtras) {
+        const cRate = charge.applyGst !== false ? Number(charge.gstPct ?? mainRate) : 0;
+        if (!rateMap[cRate]) {
+          rateMap[cRate] = { gstRate: cRate, taxableValue: 0, cgst: 0, sgst: 0, igst: 0, totalTax: 0 };
+        }
+        rateMap[cRate].taxableValue += Number(charge.amount || 0) * mult;
+      }
+    }
+
     const totalOutputTax = totalOutputCgst + totalOutputSgst + totalOutputIgst;
 
     // ── 2. Purchases Aggregation (Input Tax Credit) ─────────────
@@ -132,6 +185,35 @@ export class GstReportService {
 
       if (isReturn) totalPurchaseReturns++;
       else totalPurchaseCount++;
+    }
+
+    // Subcontractor additional charges with GST (Inward Tax Credit)
+    for (const jv of jobVouchers) {
+      const mult = jv.transactionCurrency === 'USD' ? (Number(jv.exchangeRate) || 1.0) : 1.0;
+      const vendorExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH');
+      let vendorGst = 0;
+      let vendorExtraTaxable = 0;
+      for (const c of vendorExtras) {
+        vendorExtraTaxable += Number(c.amount || 0);
+        if (c.applyGst !== false) {
+          const cRate = Number(c.gstPct ?? jv.gstRate ?? 0);
+          if (cRate > 0) vendorGst += (Number(c.amount || 0) * cRate) / 100;
+        }
+      }
+      if (vendorGst > 0) {
+        const vGstInr = vendorGst * mult;
+        const vTaxableInr = vendorExtraTaxable * mult;
+        const isSameState = (jv.subcontractorParty?.stateCode || companyStateCode) === companyStateCode;
+        if (isSameState) {
+          totalInputCgst += vGstInr / 2;
+          totalInputSgst += vGstInr / 2;
+        } else {
+          totalInputIgst += vGstInr;
+        }
+        totalPurchaseGross += vTaxableInr;
+        totalPurchaseTaxable += vTaxableInr;
+        totalPurchaseCount++;
+      }
     }
 
     const totalInputTax = totalInputCgst + totalInputSgst + totalInputIgst;
@@ -182,20 +264,73 @@ export class GstReportService {
       monthlyMap[key].netTax -= tax;
     }
 
+    for (const jv of jobVouchers) {
+      const mult = jv.transactionCurrency === 'USD' ? (Number(jv.exchangeRate) || 1.0) : 1.0;
+      const key = getMonthKey(new Date(jv.voucherDate));
+      if (!monthlyMap[key]) {
+        monthlyMap[key] = { month: key, salesTaxable: 0, outputTax: 0, purchaseTaxable: 0, inputTax: 0, netTax: 0 };
+      }
+      const clientExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH');
+      const additionalClientTotal = clientExtras.reduce((sum: number, c: any) => sum + Number(c.amount || 0), 0);
+      const baseClient = Number(jv.totalAmount || 0) || (Number(jv.inwardRoughCarats || 0) * Number(jv.clientBilledRate || 0));
+      const taxableVal = (baseClient + additionalClientTotal) * mult;
+      const cgst = Number(jv.cgstAmount || 0) * mult;
+      const sgst = Number(jv.sgstAmount || 0) * mult;
+      const igst = Number(jv.igstAmount || 0) * mult;
+      const tax = cgst + sgst + igst;
+
+      monthlyMap[key].salesTaxable += taxableVal;
+      monthlyMap[key].outputTax += tax;
+      monthlyMap[key].netTax += tax;
+
+      const vendorExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH');
+      let vendorGst = 0;
+      let vendorExtraTaxable = 0;
+      for (const c of vendorExtras) {
+        vendorExtraTaxable += Number(c.amount || 0);
+        if (c.applyGst !== false) {
+          const cRate = Number(c.gstPct ?? jv.gstRate ?? 0);
+          if (cRate > 0) vendorGst += (Number(c.amount || 0) * cRate) / 100;
+        }
+      }
+      if (vendorGst > 0) {
+        const vGstInr = vendorGst * mult;
+        monthlyMap[key].purchaseTaxable += vendorExtraTaxable * mult;
+        monthlyMap[key].inputTax += vGstInr;
+        monthlyMap[key].netTax -= vGstInr;
+      }
+    }
+
     const monthlyTrends = Object.values(monthlyMap);
     const rateBreakdown = Object.values(rateMap).map(r => {
-      // Compute taxes for this rate based on taxable value proportion
-      const prop = totalSalesTaxable > 0 ? r.taxableValue / totalSalesTaxable : 0;
-      const cgst = Math.round(totalOutputCgst * prop * 100) / 100;
-      const sgst = Math.round(totalOutputSgst * prop * 100) / 100;
-      const igst = Math.round(totalOutputIgst * prop * 100) / 100;
+      const computedTax = r.gstRate > 0 ? (r.taxableValue * r.gstRate) / 100 : 0;
+      const totalTax = Math.round(computedTax * 100) / 100;
+      const isInter = totalOutputIgst > 0 && totalOutputCgst === 0;
+      const isIntra = totalOutputCgst > 0 && totalOutputIgst === 0;
+      let cgst = 0;
+      let sgst = 0;
+      let igst = 0;
+      if (totalTax > 0) {
+        if (isIntra) {
+          cgst = Math.round((totalTax / 2) * 100) / 100;
+          sgst = Math.round((totalTax - cgst) * 100) / 100;
+        } else if (isInter) {
+          igst = totalTax;
+        } else {
+          const cgstRatio = totalOutputTax > 0 ? totalOutputCgst / totalOutputTax : 0;
+          const sgstRatio = totalOutputTax > 0 ? totalOutputSgst / totalOutputTax : 0;
+          cgst = Math.round(totalTax * cgstRatio * 100) / 100;
+          sgst = Math.round(totalTax * sgstRatio * 100) / 100;
+          igst = Math.round((totalTax - cgst - sgst) * 100) / 100;
+        }
+      }
       return {
         gstRate: r.gstRate,
         taxableValue: Math.round(r.taxableValue * 100) / 100,
         cgst,
         sgst,
         igst,
-        totalTax: Math.round((cgst + sgst + igst) * 100) / 100,
+        totalTax,
       };
     });
 
@@ -375,6 +510,116 @@ export class GstReportService {
       }
     }
 
+    // ── 1.2 Job Work Outward Return Integration (GSTR-1) ─────────
+    const jobVouchers = await (this.prisma as any).jobVoucher.findMany({
+      where: {
+        companyId,
+        isDeleted: false,
+        status: 'POSTED',
+        voucherDate: { gte: startDate, lte: endDate },
+      },
+      include: {
+        party: true,
+        additionalCharges: true,
+      },
+    });
+
+    for (const jv of jobVouchers) {
+      const mult = jv.transactionCurrency === 'USD' ? (Number(jv.exchangeRate) || 1.0) : 1.0;
+      const clientExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH');
+      const additionalClientTotal = clientExtras.reduce((sum: number, c: any) => sum + Number(c.amount || 0), 0);
+      const baseClient = Number(jv.totalAmount || 0) || (Number(jv.inwardRoughCarats || 0) * Number(jv.clientBilledRate || 0));
+      const taxableVal = Math.round((baseClient + additionalClientTotal) * mult * 100) / 100;
+
+      const cgst = Math.round(Number(jv.cgstAmount || 0) * mult * 100) / 100;
+      const sgst = Math.round(Number(jv.sgstAmount || 0) * mult * 100) / 100;
+      const igst = Math.round(Number(jv.igstAmount || 0) * mult * 100) / 100;
+      const totalTax = Math.round((cgst + sgst + igst) * 100) / 100;
+      const netVal = Math.round(Number(jv.netAmount || (taxableVal + totalTax)) * mult * 100) / 100;
+
+      const customerGstin = (jv.party?.gstinNumber || '').trim();
+      const customerStateCode = customerGstin && customerGstin.length >= 2 ? customerGstin.substring(0, 2) : (jv.party?.stateCode || companyStateCode);
+      const isInterstate = customerStateCode !== companyStateCode;
+      const formattedDate = jv.voucherDate ? new Date(jv.voucherDate).toLocaleDateString('en-IN') : '—';
+      const docNo = jv.billNumber || jv.voucherNumber;
+
+      if (customerGstin && customerGstin.length === 15) {
+        b2b.push({
+          id: `jv-${jv.id}`,
+          gstin: customerGstin,
+          partyName: jv.party?.accountName || 'Job Work Client',
+          invoiceNumber: docNo,
+          invoiceDate: jv.voucherDate,
+          formattedDate,
+          invoiceValue: netVal,
+          placeOfSupply: `${customerStateCode}`,
+          reverseCharge: 'N',
+          invoiceType: 'Job Work (SAC 9988)',
+          taxableValue: taxableVal,
+          cgst,
+          sgst,
+          igst,
+          totalTax,
+          gstRate: Number(jv.gstRate || 0),
+        });
+      } else if (isInterstate && netVal > 250000) {
+        b2cl.push({
+          id: `jv-${jv.id}`,
+          invoiceNumber: docNo,
+          invoiceDate: jv.voucherDate,
+          formattedDate,
+          invoiceValue: netVal,
+          placeOfSupply: `${customerStateCode}`,
+          taxableValue: taxableVal,
+          igst,
+          totalTax: igst,
+          gstRate: Number(jv.gstRate || 0),
+        });
+      } else {
+        b2cs.push({
+          id: `jv-${jv.id}`,
+          type: isInterstate ? 'Interstate' : 'Intrastate',
+          invoiceNumber: docNo,
+          invoiceDate: jv.voucherDate,
+          formattedDate,
+          placeOfSupply: `${customerStateCode}`,
+          invoiceValue: netVal,
+          taxableValue: taxableVal,
+          cgst,
+          sgst,
+          igst,
+          totalTax,
+          gstRate: Number(jv.gstRate || 0),
+        });
+      }
+
+      // HSN/SAC summary for Job Work: SAC 9988
+      const sac = '9988';
+      if (!hsnMap[sac]) {
+        hsnMap[sac] = {
+          hsnCode: sac,
+          description: 'Job Work & Processing Services on Diamonds',
+          uqc: 'CTS',
+          totalQty: 0,
+          totalCarats: 0,
+          totalValue: 0,
+          taxableValue: 0,
+          cgst: 0,
+          sgst: 0,
+          igst: 0,
+        };
+      }
+      const carats = Number(jv.outwardPolishedCarats || jv.inwardRoughCarats || jv.totalCarats || 0);
+      const pieces = Number(jv.outwardPieceCount || jv.inwardPieceCount || 1);
+      hsnMap[sac].totalQty += pieces;
+      hsnMap[sac].totalCarats += carats;
+      hsnMap[sac].totalValue += netVal;
+      hsnMap[sac].taxableValue += taxableVal;
+      hsnMap[sac].cgst += cgst;
+      hsnMap[sac].sgst += sgst;
+      hsnMap[sac].igst += igst;
+    }
+
     const hsnSummary = Object.values(hsnMap).map((h, idx) => {
       const cgst = Math.round(h.cgst * 100) / 100;
       const sgst = Math.round(h.sgst * 100) / 100;
@@ -392,21 +637,31 @@ export class GstReportService {
       };
     });
 
-    const voucherNumbers = invoices.map((i: any) => i.voucherNumber).filter(Boolean).sort();
+    const voucherNumbers = [
+      ...invoices.map((i: any) => i.voucherNumber),
+      ...jobVouchers.map((j: any) => j.billNumber || j.voucherNumber),
+    ].filter(Boolean).sort();
+
     const docSummary = {
       id: 'doc-summary-outward',
       docType: 'Invoices for Outward Supply',
       from: voucherNumbers.length > 0 ? voucherNumbers[0] : '—',
       to: voucherNumbers.length > 0 ? voucherNumbers[voucherNumbers.length - 1] : '—',
-      totalCount: invoices.length,
+      totalCount: voucherNumbers.length,
       cancelledCount: 0,
-      netIssued: invoices.length,
+      netIssued: voucherNumbers.length,
     };
+
+    const grossTurnover = invoices.reduce((s: any, i: any) => s + Number(i.netAmount || 0), 0) +
+      jobVouchers.reduce((s: any, j: any) => {
+        const mult = j.transactionCurrency === 'USD' ? (Number(j.exchangeRate) || 1.0) : 1.0;
+        return s + Number(j.netAmount || 0) * mult;
+      }, 0);
 
     return {
       gstin: companyGstin,
       fp: `${startDate.getMonth() + 1}${startDate.getFullYear()}`,
-      grossTurnover: invoices.reduce((s: any, i: any) => s + Number(i.netAmount || 0), 0),
+      grossTurnover: Math.round(grossTurnover * 100) / 100,
       b2b,
       b2cl,
       b2cs,
@@ -424,28 +679,31 @@ export class GstReportService {
       fp: report.fp,
       gt: report.grossTurnover,
       cur_gt: report.grossTurnover,
-      b2b: report.b2b.map((item) => ({
-        ctin: item.gstin,
-        inv: [{
-          inum: item.invoiceNumber,
-          idt: new Date(item.invoiceDate).toLocaleDateString('en-GB'),
-          val: item.invoiceValue,
-          pos: item.placeOfSupply,
-          rchrg: item.reverseCharge,
-          inv_typ: 'R',
-          itms: [{
-            num: 1,
-            itm_det: {
-              txval: item.taxableValue,
-              rt: item.igst > 0 ? 0.25 : 0.25, // Diamond GST standard 0.25%
-              iamt: item.igst,
-              camt: item.cgst,
-              samt: item.sgst,
-              csamt: 0,
-            },
+      b2b: report.b2b.map((item) => {
+        const effectiveRate = item.gstRate != null && Number(item.gstRate) > 0 ? Number(item.gstRate) : (item.taxableValue > 0 && item.totalTax > 0 ? Number(((item.totalTax / item.taxableValue) * 100).toFixed(2)) : 0.25);
+        return {
+          ctin: item.gstin,
+          inv: [{
+            inum: item.invoiceNumber,
+            idt: item.invoiceDate ? new Date(item.invoiceDate).toLocaleDateString('en-GB') : '',
+            val: item.invoiceValue,
+            pos: item.placeOfSupply,
+            rchrg: item.reverseCharge || 'N',
+            inv_typ: 'R',
+            itms: [{
+              num: 1,
+              itm_det: {
+                txval: item.taxableValue,
+                rt: effectiveRate,
+                iamt: item.igst || 0,
+                camt: item.cgst || 0,
+                samt: item.sgst || 0,
+                csamt: 0,
+              },
+            }],
           }],
-        }],
-      })),
+        };
+      }),
       hsn: {
         data: report.hsnSummary.map((h, idx) => ({
           num: idx + 1,
@@ -539,6 +797,84 @@ export class GstReportService {
       netAmount: Number(inv.netAmount || 0),
     }));
 
+    // Job Work Outward & Inward Registers
+    const jobVouchers = await (this.prisma as any).jobVoucher.findMany({
+      where: {
+        companyId,
+        isDeleted: false,
+        status: 'POSTED',
+        voucherDate: { gte: startDate, lte: endDate },
+      },
+      include: { party: true, subcontractorParty: true, additionalCharges: true },
+      orderBy: { voucherDate: 'asc' },
+    });
+
+    for (const jv of jobVouchers) {
+      const mult = jv.transactionCurrency === 'USD' ? (Number(jv.exchangeRate) || 1.0) : 1.0;
+      const clientExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH');
+      const additionalClientTotal = clientExtras.reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+      const baseClient = Number(jv.totalAmount || 0) || (Number(jv.inwardRoughCarats || 0) * Number(jv.clientBilledRate || 0));
+      const taxableVal = Math.round((baseClient + additionalClientTotal) * mult * 100) / 100;
+      const cgst = Math.round(Number(jv.cgstAmount || 0) * mult * 100) / 100;
+      const sgst = Math.round(Number(jv.sgstAmount || 0) * mult * 100) / 100;
+      const igst = Math.round(Number(jv.igstAmount || 0) * mult * 100) / 100;
+      const netAmount = Math.round(Number(jv.netAmount || (taxableVal + cgst + sgst + igst)) * mult * 100) / 100;
+
+      salesRegister.push({
+        id: `jv-${jv.id}`,
+        date: jv.voucherDate ? new Date(jv.voucherDate).toLocaleDateString('en-IN') : '—',
+        voucherNumber: jv.billNumber || jv.voucherNumber,
+        invoiceNo: jv.billNumber || jv.voucherNumber,
+        billNo: jv.billNumber || jv.voucherNumber,
+        invoiceType: 'JOB_WORK',
+        partyName: jv.party?.accountName || 'Job Work Customer',
+        gstin: jv.party?.gstinNumber || 'URP',
+        partyGstin: jv.party?.gstinNumber || 'URP',
+        stateCode: jv.party?.stateCode || '24',
+        grossAmount: taxableVal,
+        taxableValue: taxableVal,
+        cgst,
+        sgst,
+        igst,
+        netAmount,
+      });
+
+      // Vendor / Subcontractor Inward if GST charged
+      const vendorExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH');
+      let vendorGst = 0;
+      let vendorTaxable = 0;
+      for (const c of vendorExtras) {
+        vendorTaxable += Number(c.amount || 0);
+        if (c.applyGst !== false) {
+          const cRate = Number(c.gstPct ?? jv.gstRate ?? 0);
+          if (cRate > 0) vendorGst += (Number(c.amount || 0) * cRate) / 100;
+        }
+      }
+      if (vendorGst > 0) {
+        const vGstInr = Math.round(vendorGst * mult * 100) / 100;
+        const vTaxableInr = Math.round(vendorTaxable * mult * 100) / 100;
+        const isSameState = (jv.subcontractorParty?.stateCode || '24') === '24';
+        purchaseRegister.push({
+          id: `jv-sub-${jv.id}`,
+          date: jv.voucherDate ? new Date(jv.voucherDate).toLocaleDateString('en-IN') : '—',
+          voucherNumber: `${jv.billNumber || jv.voucherNumber}-SUB`,
+          invoiceNo: `${jv.billNumber || jv.voucherNumber}-SUB`,
+          billNo: `${jv.billNumber || jv.voucherNumber}-SUB`,
+          invoiceType: 'JOB_WORK_EXPENSE',
+          partyName: jv.subcontractorParty?.accountName || 'Subcontractor',
+          gstin: jv.subcontractorParty?.gstinNumber || 'URP',
+          partyGstin: jv.subcontractorParty?.gstinNumber || 'URP',
+          stateCode: jv.subcontractorParty?.stateCode || '24',
+          grossAmount: vTaxableInr,
+          taxableValue: vTaxableInr,
+          cgst: isSameState ? Math.round((vGstInr / 2) * 100) / 100 : 0,
+          sgst: isSameState ? Math.round((vGstInr / 2) * 100) / 100 : 0,
+          igst: !isSameState ? vGstInr : 0,
+          netAmount: vTaxableInr + vGstInr,
+        });
+      }
+    }
+
     return {
       period: { startDate, endDate },
       inputRegister: purchaseRegister,
@@ -553,7 +889,7 @@ export class GstReportService {
     const purchaseReg = registers.purchaseRegister;
 
     const reconciledList: any[] = [];
-    const matchedBookIds = new Set<number>();
+    const matchedBookIds = new Set<string | number>();
 
     let matchedItc = 0;
     let mismatchItc = 0;
@@ -701,14 +1037,68 @@ export class GstReportService {
       },
     });
 
-    const salesTaxable = Number(salesAgg._sum?.totalGrossAmount || 0);
-    const salesIgst = Number(salesAgg._sum?.totalIgst || 0);
-    const salesCgst = Number(salesAgg._sum?.totalCgst || 0);
-    const salesSgst = Number(salesAgg._sum?.totalSgst || 0);
+    // Aggregation of Job Work Vouchers
+    const jobVouchers = await (this.prisma as any).jobVoucher.findMany({
+      where: {
+        companyId,
+        isDeleted: false,
+        status: 'POSTED',
+        voucherDate: { gte: startDate, lte: endDate },
+      },
+      include: { subcontractorParty: true, additionalCharges: true },
+    });
 
-    const purchaseIgst = Number(purchaseAgg._sum?.totalIgst || 0);
-    const purchaseCgst = Number(purchaseAgg._sum?.totalCgst || 0);
-    const purchaseSgst = Number(purchaseAgg._sum?.totalSgst || 0);
+    let jwSalesTaxable = 0;
+    let jwSalesCgst = 0;
+    let jwSalesSgst = 0;
+    let jwSalesIgst = 0;
+    let jwPurchaseTaxable = 0;
+    let jwPurchaseCgst = 0;
+    let jwPurchaseSgst = 0;
+    let jwPurchaseIgst = 0;
+
+    for (const jv of jobVouchers) {
+      const mult = jv.transactionCurrency === 'USD' ? (Number(jv.exchangeRate) || 1.0) : 1.0;
+      const clientExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH');
+      const addClient = clientExtras.reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+      const base = Number(jv.totalAmount || 0) || (Number(jv.inwardRoughCarats || 0) * Number(jv.clientBilledRate || 0));
+
+      jwSalesTaxable += (base + addClient) * mult;
+      jwSalesCgst += Number(jv.cgstAmount || 0) * mult;
+      jwSalesSgst += Number(jv.sgstAmount || 0) * mult;
+      jwSalesIgst += Number(jv.igstAmount || 0) * mult;
+
+      const vendorExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH');
+      let vGst = 0;
+      let vTax = 0;
+      for (const c of vendorExtras) {
+        vTax += Number(c.amount || 0);
+        if (c.applyGst !== false) {
+          const r = Number(c.gstPct ?? jv.gstRate ?? 0);
+          if (r > 0) vGst += (Number(c.amount || 0) * r) / 100;
+        }
+      }
+      if (vGst > 0) {
+        const vGstInr = vGst * mult;
+        jwPurchaseTaxable += vTax * mult;
+        const isSameState = (jv.subcontractorParty?.stateCode || '24') === '24';
+        if (isSameState) {
+          jwPurchaseCgst += vGstInr / 2;
+          jwPurchaseSgst += vGstInr / 2;
+        } else {
+          jwPurchaseIgst += vGstInr;
+        }
+      }
+    }
+
+    const salesTaxable = Number(salesAgg._sum?.totalGrossAmount || 0) + jwSalesTaxable;
+    const salesIgst = Number(salesAgg._sum?.totalIgst || 0) + jwSalesIgst;
+    const salesCgst = Number(salesAgg._sum?.totalCgst || 0) + jwSalesCgst;
+    const salesSgst = Number(salesAgg._sum?.totalSgst || 0) + jwSalesSgst;
+
+    const purchaseIgst = Number(purchaseAgg._sum?.totalIgst || 0) + jwPurchaseIgst;
+    const purchaseCgst = Number(purchaseAgg._sum?.totalCgst || 0) + jwPurchaseCgst;
+    const purchaseSgst = Number(purchaseAgg._sum?.totalSgst || 0) + jwPurchaseSgst;
 
     return {
       table31: {
@@ -865,11 +1255,49 @@ export class GstReportService {
     const saleItems = saleInvoices.flatMap((s: any) => s.items);
     const purchaseItems = purchaseInvoices.flatMap((p: any) => p.items);
 
+    const outwardHsn = compileHsnSummary(saleItems);
+    const outwardRate = compileRateSummary(saleItems);
+
+    // Also include Job Work in Outward HSN & Rate analytics
+    const jobVouchers = await (this.prisma as any).jobVoucher.findMany({
+      where: { companyId, isDeleted: false, status: 'POSTED' },
+      include: { party: true, additionalCharges: true },
+    });
+
+    for (const jv of jobVouchers) {
+      const mult = jv.transactionCurrency === 'USD' ? (Number(jv.exchangeRate) || 1.0) : 1.0;
+      const clientExtras = (jv.additionalCharges || []).filter((c: any) => c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH');
+      const addClient = clientExtras.reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+      const base = Number(jv.totalAmount || 0) || (Number(jv.inwardRoughCarats || 0) * Number(jv.clientBilledRate || 0));
+      const taxable = (base + addClient) * mult;
+      const tax = (Number(jv.cgstAmount || 0) + Number(jv.sgstAmount || 0) + Number(jv.igstAmount || 0)) * mult;
+
+      // HSN 9988
+      let hsnEntry = outwardHsn.find((h: any) => h.hsn === '9988');
+      if (!hsnEntry) {
+        hsnEntry = { hsn: '9988', taxable: 0, tax: 0, count: 0 };
+        outwardHsn.push(hsnEntry);
+      }
+      hsnEntry.taxable += taxable;
+      hsnEntry.tax += tax;
+      hsnEntry.count += 1;
+
+      // Rate
+      const rateStr = `${Number(jv.gstRate || 0)}%`;
+      let rateEntry = outwardRate.find((r: any) => r.rate === rateStr);
+      if (!rateEntry) {
+        rateEntry = { rate: rateStr, taxable: 0, tax: 0 };
+        outwardRate.push(rateEntry);
+      }
+      rateEntry.taxable += taxable;
+      rateEntry.tax += tax;
+    }
+
     return {
       outward: {
-        hsn: compileHsnSummary(saleItems),
+        hsn: outwardHsn,
         party: compilePartySummary(sales, true),
-        rate: compileRateSummary(saleItems),
+        rate: outwardRate,
       },
       inward: {
         hsn: compileHsnSummary(purchaseItems),
@@ -879,3 +1307,4 @@ export class GstReportService {
     };
   }
 }
+

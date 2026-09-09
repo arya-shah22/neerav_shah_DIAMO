@@ -37,6 +37,12 @@ export interface InvoiceCalcContext {
   exchangeRate: number;
   /** Sum of extra charges, already expressed in `currency`. */
   extraChargesTotal?: number;
+  /** true for purchase invoices (where TDS applies), false for sales (where TCS applies) */
+  isPurchase?: boolean;
+  tdsApplicable?: boolean;
+  tdsRate?: number | string | null;
+  tcsApplicable?: boolean;
+  tcsRate?: number | string | null;
 }
 
 export interface LineTotals {
@@ -67,6 +73,8 @@ export interface InvoiceTotals {
   totalSgst: number;
   totalIgst: number;
   taxTotal: number;
+  totalTds: number;
+  totalTcs: number;
   rawNet: number;
   roundOff: number;
   netAmount: number;
@@ -179,7 +187,18 @@ export function computeInvoiceTotals(
   const totalIgst = sum((l) => l.igst);
   const taxTotal = round2(totalCgst + totalSgst + totalIgst);
 
-  const rawNet = round2(taxableTotal + taxTotal);
+  const isPurchase = Boolean(ctx.isPurchase);
+  const tdsApplicable = Boolean(ctx.tdsApplicable);
+  const tdsRate = num(ctx.tdsRate);
+  const tcsApplicable = Boolean(ctx.tcsApplicable);
+  const tcsRate = num(ctx.tcsRate);
+
+  const totalTds = isPurchase && tdsApplicable && tdsRate > 0 ? round2((taxableTotal * tdsRate) / 100) : 0;
+  const totalTcs = !isPurchase && tcsApplicable && tcsRate > 0 ? round2(((taxableTotal + taxTotal) * tcsRate) / 100) : 0;
+
+  const rawNet = isPurchase
+    ? round2(taxableTotal + taxTotal - totalTds)
+    : round2(taxableTotal + taxTotal + totalTcs);
   const netAmount = roundNet(rawNet, ctx.currency);
 
   return {
@@ -194,6 +213,8 @@ export function computeInvoiceTotals(
     totalSgst,
     totalIgst,
     taxTotal,
+    totalTds,
+    totalTcs,
     rawNet,
     roundOff: round2(netAmount - rawNet),
     netAmount,

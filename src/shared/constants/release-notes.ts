@@ -16,6 +16,18 @@ export interface IReleaseNote {
 
 export const RELEASE_NOTES: IReleaseNote[] = [
   {
+    version: 'v1.0.11',
+    date: '2026-09-09',
+    description:
+      'TDS & TCS Statutory Compliance & Multi-Currency Job Work Suite: Added end-to-end Tax Deducted at Source (TDS) under Section 194Q (Purchase Invoices) and Section 194C (Job Work Subcontractor processing) with automated deduction formulas, net payable recalculations, and itemized deduction rows on bills and work order prints; integrated Tax Collected at Source (TCS) under Section 206C(1H) on Sale Invoices with higher penalty rate support for non-PAN parties; added TDS gross settlement recording on Cash & Bank payment vouchers; balanced double-entry GL postings to dedicated TDS/TCS Payable liability ledgers; added multi-source TDS/TCS Tax Registers and summary Dashboard telemetry; added official GST State Code 96 (Foreign Country) for international diamond work; automated zero-downtime startup database migration for client installations.',
+  },
+  {
+    version: 'v1.0.7',
+    date: '2026-09-07',
+    description:
+      'Job Work Additional Cost & Flexible Billing Suite: Added support for flat-rate additional costs during Stage 2 Receive & Bill with flexible target routing (Client, Vendor, or Both); integrated per-charge GST checkboxes with user-editable GST percentages while preserving primary job work GST rates; updated 4-Way General Ledger postings and Outstanding Bills to reflect extra charges; added itemized additional cost rows on Client Bill and Vendor Slip print templates; enhanced Financial Margin register breakdown.',
+  },
+  {
     version: 'v1.0.6',
     date: '2026-09-04',
     description:

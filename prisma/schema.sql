@@ -136,6 +136,10 @@ CREATE TABLE `accounts` (
     `tds_ledger_id` INTEGER UNSIGNED NULL,
     `tds_pct` DECIMAL(5, 2) NULL,
     `tcs_pct` DECIMAL(5, 2) NULL,
+    `tds_section` VARCHAR(10) NULL,
+    `tcs_section` VARCHAR(10) NULL,
+    `tds_applicable` BOOLEAN NOT NULL DEFAULT false,
+    `tcs_applicable` BOOLEAN NOT NULL DEFAULT false,
     `gst_pct` DECIMAL(5, 2) NULL,
     `broker_id` INTEGER UNSIGNED NULL,
     `credit_days` INTEGER UNSIGNED NOT NULL DEFAULT 0,
@@ -554,6 +558,11 @@ CREATE TABLE `cash_bank_vouchers` (
     `exchange_rate` DECIMAL(12, 4) NOT NULL DEFAULT 1.0000,
     `amount_alt` DECIMAL(18, 2) NOT NULL DEFAULT 0.00,
     `reference_bill_no` VARCHAR(50) NULL,
+    `tds_applicable` BOOLEAN NOT NULL DEFAULT false,
+    `tds_section` VARCHAR(10) NULL,
+    `tds_rate` DECIMAL(5, 2) NOT NULL DEFAULT 0.00,
+    `tds_amount` DECIMAL(18, 2) NOT NULL DEFAULT 0.00,
+    `gross_settlement_amount` DECIMAL(18, 2) NULL,
     `created_by` INTEGER UNSIGNED NULL,
     `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     `updated_by` INTEGER UNSIGNED NULL,
@@ -605,7 +614,12 @@ CREATE TABLE `job_vouchers` (
     `cgst_amount` DECIMAL(18, 2) NULL DEFAULT 0.00,
     `sgst_amount` DECIMAL(18, 2) NULL DEFAULT 0.00,
     `igst_amount` DECIMAL(18, 2) NULL DEFAULT 0.00,
+    `round_off` DECIMAL(18, 2) NULL DEFAULT 0.00,
     `net_amount` DECIMAL(18, 2) NULL DEFAULT 0.00,
+    `contractor_tds_applicable` BOOLEAN NOT NULL DEFAULT false,
+    `contractor_tds_section` VARCHAR(10) NULL DEFAULT '194C',
+    `contractor_tds_rate` DECIMAL(5, 2) NOT NULL DEFAULT 0.00,
+    `contractor_tds_amount` DECIMAL(18, 2) NOT NULL DEFAULT 0.00,
     `total_carats` DECIMAL(12, 3) NOT NULL DEFAULT 0.000,
     `total_amount` DECIMAL(18, 2) NOT NULL DEFAULT 0.00,
     `total_outward_carats` DECIMAL(12, 3) NOT NULL DEFAULT 0.000,
@@ -660,6 +674,21 @@ CREATE TABLE `job_cost_entries` (
 
     INDEX `IX_job_cost_entries_voucher`(`job_voucher_id`),
     INDEX `IX_job_cost_entries_packet`(`stock_packet_id`),
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+-- CreateTable
+CREATE TABLE `job_additional_charges` (
+    `id` INTEGER UNSIGNED NOT NULL AUTO_INCREMENT,
+    `job_voucher_id` INTEGER UNSIGNED NOT NULL,
+    `charge_target` VARCHAR(20) NOT NULL COMMENT 'CLIENT, VENDOR, or BOTH',
+    `amount` DECIMAL(18, 2) NOT NULL DEFAULT 0.00,
+    `remarks` VARCHAR(500) NULL,
+    `apply_gst` TINYINT(1) NOT NULL DEFAULT 1,
+    `gst_pct` DECIMAL(5, 2) NOT NULL DEFAULT 0.00,
+    `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+
+    INDEX `IX_job_additional_charges_voucher`(`job_voucher_id`),
     PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
@@ -1543,6 +1572,9 @@ ALTER TABLE `job_cost_entries` ADD CONSTRAINT `job_cost_entries_job_voucher_id_f
 
 -- AddForeignKey
 ALTER TABLE `job_cost_entries` ADD CONSTRAINT `job_cost_entries_stock_packet_id_fkey` FOREIGN KEY (`stock_packet_id`) REFERENCES `stock_packets`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE `job_additional_charges` ADD CONSTRAINT `job_additional_charges_job_voucher_id_fkey` FOREIGN KEY (`job_voucher_id`) REFERENCES `job_vouchers`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE `general_ledger_entries` ADD CONSTRAINT `general_ledger_entries_company_id_fkey` FOREIGN KEY (`company_id`) REFERENCES `companies`(`id`) ON DELETE RESTRICT ON UPDATE CASCADE;

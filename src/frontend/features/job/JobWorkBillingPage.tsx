@@ -4,9 +4,19 @@ import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Button, Badge, DataGrid, Column, Modal, Input, useToast } from '../../components/ui';
 import { PrintTemplate } from '../../components/ui/PrintTemplate';
 import { 
-  Briefcase, Plus, RefreshCw
+  Briefcase, Plus, RefreshCw, Info, Edit3
 } from 'lucide-react';
 import { invokeIpc } from '../../../shared/utils/ipc';
+
+export type AdditionalCostTarget = 'CLIENT' | 'VENDOR' | 'BOTH';
+
+export interface IAdditionalCost {
+  target: AdditionalCostTarget;
+  amount: number | string;
+  remarks: string;
+  applyGst: boolean;
+  gstPct: number | string;
+}
 
 export interface IJobWorkTicket {
   id: number;
@@ -24,16 +34,36 @@ export interface IJobWorkTicket {
   pieceBreakdown?: Array<{ pieceNumber: number; weight: number }>;
   status: 'IN_PROCESS' | 'COMPLETED' | 'CANCELLED';
   clientBilledRate: number;
+  clientBaseTotal: number;
   clientBilledTotal: number;
   contractorExpenseRate: number;
+  contractorBaseTotal: number;
   contractorExpenseTotal: number;
   netMarginAmount: number;
   netMarginPct: number;
   transactionCurrency: 'INR' | 'USD';
   exchangeRate: number;
   issueDate: string;
+  rawVoucherDate?: string;
+  narration?: string;
   completionDate?: string;
   stockPacketId?: string;
+  gstPct: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
+  roundOff?: number;
+  netAmount?: number;
+  additionalCostClient: number;
+  additionalCostVendor: number;
+  additionalCharges?: Array<{
+    id?: number;
+    chargeTarget: AdditionalCostTarget;
+    amount: number;
+    remarks: string | null;
+    applyGst: boolean;
+    gstPct: number;
+  }>;
 }
 
 export const JobWorkBillingPage: React.FC = () => {
@@ -43,6 +73,7 @@ export const JobWorkBillingPage: React.FC = () => {
 
   const [loading, setLoading] = useState(false);
   const [tickets, setTickets] = useState<IJobWorkTicket[]>([]);
+  const [parties, setParties] = useState<Array<{ value: string; label: string }>>([]);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'IN_PROCESS' | 'COMPLETED'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchInputText, setSearchInputText] = useState('');
@@ -55,11 +86,50 @@ export const JobWorkBillingPage: React.FC = () => {
     return () => clearTimeout(timer);
   }, [searchInputText]);
 
+  // Fetch party accounts dropdown
+  useEffect(() => {
+    if (!companyId) return;
+    invokeIpc<any[]>('account:list', { companyId }).then((res) => {
+      if (res?.success && Array.isArray(res.data)) {
+        const list = res.data.map((a: any) => ({
+          value: String(a.id),
+          label: `${a.accountName} (${a.accountGroup?.groupName || 'Account'})`,
+        }));
+        setParties(list);
+      }
+    }).catch(console.error);
+  }, [companyId]);
+
   // Receive Modal State
   const [receiveModalOpen, setReceiveModalOpen] = useState(false);
   const [selectedTicket, setSelectedTicket] = useState<IJobWorkTicket | null>(null);
-  const [outwardPcs, setOutwardPcs] = useState<number>(1);
+  const [outwardPcs, setOutwardPcs] = useState<number | string>(1);
   const [pieceWeights, setPieceWeights] = useState<Array<number | string>>(['']);
+  const [additionalCosts, setAdditionalCosts] = useState<IAdditionalCost[]>([]);
+  const [contractorTdsApplicable, setContractorTdsApplicable] = useState<boolean>(false);
+  const [contractorTdsRate, setContractorTdsRate] = useState<number | string>(1.0);
+
+  // Edit Modal State
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editingTicket, setEditingTicket] = useState<IJobWorkTicket | null>(null);
+  const [editCustomerId, setEditCustomerId] = useState<string>('');
+  const [editSubcontractorId, setEditSubcontractorId] = useState<string>('');
+  const [editVoucherDate, setEditVoucherDate] = useState<string>('');
+  const [editServiceType, setEditServiceType] = useState<string>('DIAMOND_CONVERSION');
+  const [editCurrency, setEditCurrency] = useState<'INR' | 'USD'>('INR');
+  const [editExchangeRate, setEditExchangeRate] = useState<number | string>(83.50);
+  const [editInwardRoughCarats, setEditInwardRoughCarats] = useState<number | string>(0);
+  const [editInwardPieceCount, setEditInwardPieceCount] = useState<number | string>(1);
+  const [editClientBilledRate, setEditClientBilledRate] = useState<number | string>(0);
+  const [editContractorExpenseRate, setEditContractorExpenseRate] = useState<number | string>(0);
+  const [editGstRate, setEditGstRate] = useState<number | string>(0);
+  const [editNarration, setEditNarration] = useState<string>('');
+  const [editOutwardCarats, setEditOutwardCarats] = useState<number | string>('');
+  const [editOutwardPieces, setEditOutwardPieces] = useState<number | string>('');
+  const [editAdditionalCosts, setEditAdditionalCosts] = useState<IAdditionalCost[]>([]);
+  const [editContractorTdsApplicable, setEditContractorTdsApplicable] = useState<boolean>(false);
+  const [editContractorTdsRate, setEditContractorTdsRate] = useState<number | string>(1.0);
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // DIAMO Standard Print Template State
   const [printData, setPrintData] = useState<any | null>(null);
@@ -81,8 +151,26 @@ export const JobWorkBillingPage: React.FC = () => {
           const inPcs = Number(v.inwardPieceCount) || (v.items?.[0]?.pieces || 1);
           const clientRate = Number(v.clientBilledRate) || Number(v.items?.[0]?.rate || 0);
           const contractorRate = Number(v.contractorExpenseRate) || 0;
-          const clientTotal = Number(v.totalAmount) || (inCarats * clientRate);
-          const contractorTotal = Number(v.contractorExpenseTotal) || (inCarats * contractorRate);
+          const charges: any[] = v.additionalCharges || [];
+          const addlClientTotal = charges
+            .filter((c: any) => c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH')
+            .reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+          const addlVendorTotal = charges
+            .filter((c: any) => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH')
+            .reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+
+          let addlVendorGst = 0;
+          for (const c of charges.filter((c: any) => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH')) {
+            if (c.applyGst !== false) {
+              const r = Number(c.gstPct ?? v.gstRate ?? 0);
+              if (r > 0) addlVendorGst += (Number(c.amount || 0) * r) / 100;
+            }
+          }
+
+          const baseClient = (inCarats * clientRate) || Number(v.totalAmount);
+          const baseContractor = (inCarats * contractorRate) || Number(v.contractorExpenseTotal);
+          const clientTotal = baseClient + addlClientTotal;
+          const contractorTotal = baseContractor + addlVendorTotal + addlVendorGst;
           const margin = clientTotal - contractorTotal;
 
           // Read actual outward fields (only populated after Stage 2 completion)
@@ -94,6 +182,8 @@ export const JobWorkBillingPage: React.FC = () => {
             ticketNumber: v.voucherNumber || `JW-${v.id}`,
             ticketDate: v.voucherDate ? new Date(v.voucherDate).toLocaleDateString('en-IN') : '—',
             issueDate: v.voucherDate ? new Date(v.voucherDate).toLocaleDateString('en-IN') : '—',
+            rawVoucherDate: v.voucherDate ? new Date(v.voucherDate).toISOString().split('T')[0] : '',
+            narration: v.narration || '',
             customerName: v.party?.accountName || 'Customer Party',
             customerId: v.partyId,
             subcontractorName: v.subcontractorParty?.accountName || 'Subcontractor',
@@ -105,13 +195,24 @@ export const JobWorkBillingPage: React.FC = () => {
             outwardPieceCount: outPcs,
             status: isCompleted ? 'COMPLETED' : 'IN_PROCESS',
             clientBilledRate: clientRate,
+            clientBaseTotal: baseClient,
             clientBilledTotal: clientTotal,
             contractorExpenseRate: contractorRate,
+            contractorBaseTotal: baseContractor,
             contractorExpenseTotal: contractorTotal,
             netMarginAmount: margin,
             netMarginPct: clientTotal > 0 ? (margin / clientTotal) * 100 : 0,
             transactionCurrency: (v.transactionCurrency || 'INR') as 'INR' | 'USD',
             exchangeRate: Number(v.exchangeRate) || 1.0,
+            gstPct: Number(v.gstRate || 0),
+            cgstAmount: Number(v.cgstAmount || 0),
+            sgstAmount: Number(v.sgstAmount || 0),
+            igstAmount: Number(v.igstAmount || 0),
+            roundOff: Number(v.roundOff || 0),
+            netAmount: Number(v.netAmount || 0),
+            additionalCostClient: addlClientTotal,
+            additionalCostVendor: addlVendorTotal,
+            additionalCharges: charges,
           };
         });
         setTickets(mapped);
@@ -130,12 +231,15 @@ export const JobWorkBillingPage: React.FC = () => {
   // Compute telemetry summary memoized (dual currency INR & USD)
   const { 
     totalBilledInr, totalBilledUsd, 
+    totalNetBilledInr, totalNetBilledUsd,
     totalExpenseInr, totalExpenseUsd, 
     netCommissionInr, netCommissionUsd, 
     pendingCount 
   } = React.useMemo(() => {
     let billedInr = 0;
     let billedUsd = 0;
+    let netBilledInr = 0;
+    let netBilledUsd = 0;
     let expInr = 0;
     let expUsd = 0;
     let count = 0;
@@ -143,11 +247,14 @@ export const JobWorkBillingPage: React.FC = () => {
     tickets.forEach((t) => {
       if (t.status !== 'CANCELLED') {
         const isUsd = t.transactionCurrency === 'USD';
+        const clientNet = t.netAmount && t.netAmount > 0 ? t.netAmount : t.clientBilledTotal;
         if (isUsd) {
           billedUsd += t.clientBilledTotal;
+          netBilledUsd += clientNet;
           expUsd += t.contractorExpenseTotal;
         } else {
           billedInr += t.clientBilledTotal;
+          netBilledInr += clientNet;
           expInr += t.contractorExpenseTotal;
         }
 
@@ -163,6 +270,8 @@ export const JobWorkBillingPage: React.FC = () => {
     return {
       totalBilledInr: billedInr,
       totalBilledUsd: billedUsd,
+      totalNetBilledInr: netBilledInr,
+      totalNetBilledUsd: netBilledUsd,
       totalExpenseInr: expInr,
       totalExpenseUsd: expUsd,
       netCommissionInr: commInr,
@@ -195,19 +304,42 @@ export const JobWorkBillingPage: React.FC = () => {
     setSelectedTicket(ticket);
     setOutwardPcs(1);
     setPieceWeights(['']);
+    setAdditionalCosts([]);
+    setContractorTdsApplicable(Boolean((ticket as any).contractorTdsApplicable));
+    setContractorTdsRate((ticket as any).contractorTdsRate !== null && (ticket as any).contractorTdsRate !== undefined ? Number((ticket as any).contractorTdsRate) : 1.0);
     setReceiveModalOpen(true);
   };
 
   // Handle Piece Count change
-  const handlePcsChange = (count: number) => {
-    const clamped = Math.max(1, Math.min(count, 20));
-    setOutwardPcs(clamped);
-    setPieceWeights(Array(clamped).fill(''));
+  const handlePcsChange = (raw: string | number) => {
+    if (raw === '' || raw === undefined) {
+      setOutwardPcs('');
+      setPieceWeights([]);
+      return;
+    }
+    const parsed = parseInt(String(raw), 10);
+    const val = isNaN(parsed) ? 0 : Math.max(0, parsed);
+    setOutwardPcs(val);
+    setPieceWeights(prev => {
+      const next = [...prev];
+      if (val > next.length) {
+        while (next.length < val) next.push('');
+      } else {
+        next.length = val;
+      }
+      return next;
+    });
   };
 
   // Complete & Bill Jobwork — calls backend to post 4-way GL entries in MySQL
   const handleCompleteJob = async () => {
     if (!selectedTicket || !companyId) return;
+
+    const numericPcs = Number(outwardPcs) || 0;
+    if (numericPcs <= 0) {
+      showToast('Resulting converted diamond pieces must be at least 1 to complete job', 'error');
+      return;
+    }
 
     // Strict validation: every piece must have weight > 0
     for (let i = 0; i < pieceWeights.length; i++) {
@@ -228,6 +360,17 @@ export const JobWorkBillingPage: React.FC = () => {
 
     try {
       showToast('Posting Converted Jobwork Invoice & 4-Way General Ledger entries...', 'info');
+
+      // Prepare additional costs
+      const validAdditionalCosts = additionalCosts
+        .filter(c => parseFloat(String(c.amount)) > 0)
+        .map(c => ({
+          target: c.target,
+          amount: parseFloat(String(c.amount)),
+          remarks: c.remarks ? c.remarks.trim() : '',
+          applyGst: c.applyGst,
+          gstPct: c.applyGst ? (parseFloat(String(c.gstPct)) || 0) : 0,
+        }));
       
       // Call backend to post 4-Way GL entries to MySQL
       const res = await invokeIpc<any>('job:receive-bill', {
@@ -235,8 +378,12 @@ export const JobWorkBillingPage: React.FC = () => {
         id: selectedTicket.id,
         data: {
           outwardPolishedCarats: totalOutwardWt,
-          outwardPieceCount: outwardPcs,
+          outwardPieceCount: numericPcs,
           pieceWeights: numericWeights,
+          additionalCosts: validAdditionalCosts,
+          contractorTdsApplicable,
+          contractorTdsRate: Number(contractorTdsRate) || 0,
+          contractorTdsSection: '194C',
         },
       });
 
@@ -250,6 +397,223 @@ export const JobWorkBillingPage: React.FC = () => {
       }
     } catch (err) {
       showToast('Failed to complete jobwork billing', 'error');
+    }
+  };
+
+  // Open Edit Modal for any ticket (In Process or Completed)
+  const openEditModal = (ticket: IJobWorkTicket) => {
+    setEditingTicket(ticket);
+    setEditCustomerId(String(ticket.customerId || ''));
+    setEditSubcontractorId(String(ticket.subcontractorId || ''));
+    setEditVoucherDate(ticket.rawVoucherDate || new Date().toISOString().split('T')[0]);
+    setEditServiceType(ticket.serviceType || 'DIAMOND_CONVERSION');
+    setEditCurrency(ticket.transactionCurrency || 'INR');
+    setEditExchangeRate(ticket.exchangeRate || 83.50);
+    setEditInwardRoughCarats(ticket.inwardRoughCarats || 0);
+    setEditInwardPieceCount(ticket.inwardPieceCount || 1);
+    setEditClientBilledRate(ticket.clientBilledRate || 0);
+    setEditContractorExpenseRate(ticket.contractorExpenseRate || 0);
+    setEditGstRate(ticket.gstPct || 0);
+    setEditNarration(ticket.narration || '');
+    setEditOutwardCarats(ticket.outwardPolishedCarats !== null ? ticket.outwardPolishedCarats : '');
+    setEditOutwardPieces(ticket.outwardPieceCount !== null ? ticket.outwardPieceCount : '');
+
+    if (ticket.additionalCharges && ticket.additionalCharges.length > 0) {
+      setEditAdditionalCosts(
+        ticket.additionalCharges.map(c => ({
+          target: c.chargeTarget,
+          amount: c.amount,
+          remarks: c.remarks || '',
+          applyGst: c.applyGst !== false,
+          gstPct: c.gstPct,
+        }))
+      );
+    } else {
+      setEditAdditionalCosts([]);
+    }
+    setEditContractorTdsApplicable(Boolean((ticket as any).contractorTdsApplicable));
+    setEditContractorTdsRate((ticket as any).contractorTdsRate !== null && (ticket as any).contractorTdsRate !== undefined ? Number((ticket as any).contractorTdsRate) : 1.0);
+    setEditModalOpen(true);
+  };
+
+  // Live financial preview calculation in Edit Modal
+  const editCalculations = React.useMemo(() => {
+    const inCts = Number(editInwardRoughCarats) || 0;
+    const clientRate = Number(editClientBilledRate) || 0;
+    const contractorRate = Number(editContractorExpenseRate) || 0;
+    const gstPct = Number(editGstRate) || 0;
+    const isCompleted = editingTicket?.status === 'COMPLETED';
+
+    const baseClientTotal = inCts * clientRate;
+    const baseContractorTotal = inCts * contractorRate;
+
+    const clientExtras = editAdditionalCosts.filter(c => c.target === 'CLIENT' || c.target === 'BOTH');
+    const vendorExtras = editAdditionalCosts.filter(c => c.target === 'VENDOR' || c.target === 'BOTH');
+
+    const additionalClientTotal = clientExtras.reduce((s, c) => s + (Number(c.amount) || 0), 0);
+    const additionalVendorTotal = vendorExtras.reduce((s, c) => s + (Number(c.amount) || 0), 0);
+
+    let mainGstAmount = 0;
+    if (gstPct > 0) {
+      mainGstAmount = (baseClientTotal * gstPct) / 100;
+    }
+
+    let additionalClientGst = 0;
+    for (const c of clientExtras) {
+      if (c.applyGst !== false) {
+        const r = Number(c.gstPct ?? gstPct);
+        if (r > 0) additionalClientGst += ((Number(c.amount) || 0) * r) / 100;
+      }
+    }
+
+    let additionalVendorGst = 0;
+    for (const c of vendorExtras) {
+      if (c.applyGst !== false) {
+        const r = Number(c.gstPct ?? gstPct);
+        if (r > 0) additionalVendorGst += ((Number(c.amount) || 0) * r) / 100;
+      }
+    }
+
+    const totalClientGst = mainGstAmount + additionalClientGst;
+    const adjustedClientTotal = baseClientTotal + additionalClientTotal;
+    const rawNetClientTotal = adjustedClientTotal + totalClientGst;
+    const netClientTotal = Math.round(rawNetClientTotal);
+    const clientRoundOff = Math.round((netClientTotal - rawNetClientTotal) * 100) / 100;
+
+    const rawContractorTotal = baseContractorTotal + additionalVendorTotal + additionalVendorGst;
+    const contractorBaseTaxable = baseContractorTotal + additionalVendorTotal;
+    const contractorTdsAmount = editContractorTdsApplicable && Number(editContractorTdsRate) > 0
+      ? Math.round(((contractorBaseTaxable * Number(editContractorTdsRate)) / 100) * 100) / 100
+      : 0;
+    const netContractorPayable = Math.round(rawContractorTotal - contractorTdsAmount);
+    const vendorRoundOff = Math.round((netContractorPayable - (rawContractorTotal - contractorTdsAmount)) * 100) / 100;
+
+    const netMarginAmount = (isCompleted ? netClientTotal : baseClientTotal) - (isCompleted ? netContractorPayable : baseContractorTotal);
+    const marginBasis = isCompleted ? netClientTotal : baseClientTotal;
+    const netMarginPct = marginBasis > 0 ? (netMarginAmount / marginBasis) * 100 : 0;
+
+    const currSym = editCurrency === 'USD' ? '$' : '₹';
+
+    return {
+      baseClientTotal,
+      baseContractorTotal,
+      additionalClientTotal,
+      additionalVendorTotal,
+      mainGstAmount,
+      additionalClientGst,
+      totalClientGst,
+      rawNetClientTotal,
+      netClientTotal,
+      clientRoundOff,
+      rawContractorTotal,
+      adjustedContractorTotal: netContractorPayable,
+      contractorTdsAmount,
+      netContractorPayable,
+      vendorRoundOff,
+      netMarginAmount,
+      netMarginPct,
+      currSym,
+    };
+  }, [
+    editInwardRoughCarats,
+    editClientBilledRate,
+    editContractorExpenseRate,
+    editGstRate,
+    editAdditionalCosts,
+    editCurrency,
+    editingTicket?.status,
+    editContractorTdsApplicable,
+    editContractorTdsRate,
+  ]);
+
+  // Save changes handler for Edit Modal
+  const handleSaveEdit = async () => {
+    if (!editingTicket || !companyId) return;
+
+    if (!editCustomerId) {
+      showToast('Please select a Customer / Party', 'error');
+      return;
+    }
+    if (Number(editInwardRoughCarats) <= 0) {
+      showToast('Inward rough carats must be greater than 0', 'error');
+      return;
+    }
+
+    const isCompleted = editingTicket.status === 'COMPLETED';
+
+    if (isCompleted) {
+      if (editOutwardCarats === '' || Number(editOutwardCarats) < 0) {
+        showToast('Please specify valid outward polished carats (>= 0)', 'error');
+        return;
+      }
+    }
+
+    setSavingEdit(true);
+    try {
+      showToast(
+        isCompleted
+          ? 'Updating Job Work & Synchronizing General Ledger & Payment Due...'
+          : 'Updating Job Work Ticket...',
+        'info'
+      );
+
+      const validAdditionalCosts = editAdditionalCosts
+        .filter(c => parseFloat(String(c.amount)) > 0)
+        .map(c => ({
+          target: c.target,
+          amount: parseFloat(String(c.amount)),
+          remarks: c.remarks ? c.remarks.trim() : '',
+          applyGst: c.applyGst,
+          gstPct: c.applyGst ? (parseFloat(String(c.gstPct)) || 0) : 0,
+        }));
+
+      const payloadData: Record<string, any> = {
+        partyId: Number(editCustomerId),
+        subcontractorPartyId: editSubcontractorId ? Number(editSubcontractorId) : null,
+        voucherDate: editVoucherDate,
+        serviceType: editServiceType,
+        inwardRoughCarats: Number(editInwardRoughCarats),
+        inwardPieceCount: Number(editInwardPieceCount) || 1,
+        clientBilledRate: Number(editClientBilledRate) || 0,
+        contractorExpenseRate: Number(editContractorExpenseRate) || 0,
+        gstRate: Number(editGstRate) || 0,
+        transactionCurrency: editCurrency,
+        exchangeRate: Number(editExchangeRate) || 1.0,
+        narration: editNarration,
+      };
+
+      if (isCompleted) {
+        payloadData.outwardPolishedCarats = Number(editOutwardCarats);
+        payloadData.outwardPieceCount = Number(editOutwardPieces) || 1;
+        payloadData.additionalCosts = validAdditionalCosts;
+        payloadData.contractorTdsApplicable = editContractorTdsApplicable;
+        payloadData.contractorTdsRate = Number(editContractorTdsRate) || 0;
+        payloadData.contractorTdsSection = '194C';
+        payloadData.contractorTdsAmount = editCalculations.contractorTdsAmount;
+      }
+
+      const res = await invokeIpc<any>('job:update-unified', {
+        companyId,
+        id: editingTicket.id,
+        data: payloadData,
+      });
+
+      if (res?.success) {
+        showToast(
+          isCompleted
+            ? '✅ Job Work updated! General Ledger & Payment Due successfully synchronized.'
+            : '✅ Job Work Ticket updated successfully!',
+          'success'
+        );
+        setEditModalOpen(false);
+        await fetchTickets();
+      } else {
+        showToast(`Failed to update: ${res?.error || 'Unknown error'}`, 'error');
+      }
+    } catch (err: any) {
+      showToast(`Error: ${err?.message || 'Failed to update job work ticket'}`, 'error');
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -272,7 +636,7 @@ export const JobWorkBillingPage: React.FC = () => {
     }
   };
 
-  // Open Standard DIAMO Print Preview Modal for Client Invoice (Billed to Arya Shah)
+  // Open Standard DIAMO Print Preview Modal for Client Invoice (Billed to Client)
   const handlePrintClientBill = async (ticket: IJobWorkTicket) => {
     if (companyId) {
       try {
@@ -286,6 +650,7 @@ export const JobWorkBillingPage: React.FC = () => {
         setPrintConfig(null);
       }
     }
+    const currSym = ticket.transactionCurrency === 'USD' ? '$' : '₹';
     const isCompleted = ticket.outwardPolishedCarats !== null;
     let itemDesc = `${ticket.serviceType}`;
     if (isCompleted) {
@@ -293,6 +658,70 @@ export const JobWorkBillingPage: React.FC = () => {
     } else {
       itemDesc += ` (Inward Rough: ${ticket.inwardRoughCarats.toFixed(3)} Cts / ${ticket.inwardPieceCount} Pc)`;
     }
+
+    const clientExtras = (ticket.additionalCharges || []).filter(
+      c => c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH',
+    );
+    const baseClientAmount = ticket.clientBilledRate * ticket.inwardRoughCarats;
+    const mainGstPct = Number(ticket.gstPct || 0);
+    const mainGstAmt = mainGstPct > 0 ? (baseClientAmount * mainGstPct) / 100 : 0;
+    const mainTotalWithGst = baseClientAmount + mainGstAmt;
+
+    const items: any[] = [
+      {
+        qualityName: `${itemDesc}${mainGstPct > 0 ? ` (GST ${mainGstPct}%: +${currSym}${mainGstAmt.toFixed(2)})` : ''}`,
+        description: mainGstPct > 0
+          ? `Base Price: ${currSym}${baseClientAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} | GST Rate: ${mainGstPct}% (+${currSym}${mainGstAmt.toLocaleString('en-IN', { minimumFractionDigits: 2 })}) | Total with GST: ${currSym}${mainTotalWithGst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
+          : undefined,
+        carats: ticket.inwardRoughCarats, // Actual original carats given by Party
+        pieces: ticket.inwardPieceCount,  // Actual original pieces given by Party
+        rate: ticket.clientBilledRate,
+        amount: baseClientAmount,
+        gstPct: mainGstPct,
+      }
+    ];
+
+    let totalClientExtraGst = 0;
+    for (const extra of clientExtras) {
+      const extraAmt = Number(extra.amount || 0);
+      const applyGst = extra.applyGst !== false;
+      const extraGstPct = applyGst ? Number(extra.gstPct ?? ticket.gstPct ?? 0) : 0;
+      const extraGstAmt = extraGstPct > 0 ? (extraAmt * extraGstPct) / 100 : 0;
+      totalClientExtraGst += extraGstAmt;
+      const extraTotalWithGst = extraAmt + extraGstAmt;
+
+      const gstLabel = (applyGst && extraGstPct > 0)
+        ? ` (Base: ${currSym}${extraAmt.toFixed(2)} | GST ${extraGstPct}%: +${currSym}${extraGstAmt.toFixed(2)} | Total: ${currSym}${extraTotalWithGst.toFixed(2)})`
+        : ` (Base: ${currSym}${extraAmt.toFixed(2)} | GST Exempt)`;
+
+      items.push({
+        qualityName: `Additional Charge: ${extra.remarks || 'Extra Cost'}${gstLabel}`,
+        description: (applyGst && extraGstPct > 0)
+          ? `Base Price: ${currSym}${extraAmt.toFixed(2)} | GST Rate: ${extraGstPct}% (+${currSym}${extraGstAmt.toFixed(2)}) | Total with GST: ${currSym}${extraTotalWithGst.toFixed(2)}`
+          : undefined,
+        carats: 0,
+        pieces: 0,
+        rate: extraAmt,
+        amount: extraAmt,
+        gstPct: extraGstPct,
+      });
+    }
+
+    const totalGross = baseClientAmount + clientExtras.reduce((s, c) => s + Number(c.amount || 0), 0);
+    const totalGstCalc = mainGstAmt + totalClientExtraGst;
+
+    let computedCgst = Number(ticket.cgstAmount || 0);
+    let computedSgst = Number(ticket.sgstAmount || 0);
+    let computedIgst = Number(ticket.igstAmount || 0);
+
+    if (computedCgst === 0 && computedSgst === 0 && computedIgst === 0 && totalGstCalc > 0) {
+      computedCgst = Math.round((totalGstCalc / 2) * 100) / 100;
+      computedSgst = Math.round((totalGstCalc / 2) * 100) / 100;
+    }
+
+    const rawNet = totalGross + computedCgst + computedSgst + computedIgst;
+    const finalNet = Math.round(rawNet);
+    const roundOff = Math.round((finalNet - rawNet) * 100) / 100;
 
     setPrintData({
       invoiceType: 'JOB WORK BILLING INVOICE (CLIENT COPY)',
@@ -303,22 +732,19 @@ export const JobWorkBillingPage: React.FC = () => {
         city: 'Surat',
         gstinNumber: '24AAACJ0000A1Z5',
       },
-      items: [
-        {
-          qualityName: itemDesc,
-          carats: ticket.inwardRoughCarats, // Actual original carats given by Party
-          pieces: ticket.inwardPieceCount,  // Actual original pieces given by Party
-          rate: ticket.clientBilledRate,
-          amount: ticket.clientBilledTotal,
-        }
-      ],
-      netAmount: ticket.clientBilledTotal,
+      items,
+      totalGrossAmount: totalGross,
+      totalCgst: computedCgst,
+      totalSgst: computedSgst,
+      totalIgst: computedIgst,
+      roundOff: roundOff,
+      netAmount: finalNet,
       transactionCurrency: ticket.transactionCurrency,
       exchangeRate: ticket.exchangeRate,
     });
   };
 
-  // Open Standard DIAMO Print Preview Modal for Subcontractor Slip (Issued to Jainee Jobwork)
+  // Open Standard DIAMO Print Preview Modal for Subcontractor Slip (Issued to Vendor / Subcontractor)
   const handlePrintVendorSlip = async (ticket: IJobWorkTicket) => {
     if (companyId) {
       try {
@@ -332,6 +758,7 @@ export const JobWorkBillingPage: React.FC = () => {
         setPrintConfig(null);
       }
     }
+    const currSym = ticket.transactionCurrency === 'USD' ? '$' : '₹';
     const isCompleted = ticket.outwardPolishedCarats !== null;
     let itemDesc = `${ticket.serviceType}`;
     if (isCompleted) {
@@ -339,6 +766,58 @@ export const JobWorkBillingPage: React.FC = () => {
     } else {
       itemDesc += ` (Inward Rough: ${ticket.inwardRoughCarats.toFixed(3)} Cts / ${ticket.inwardPieceCount} Pc)`;
     }
+
+    const vendorExtras = (ticket.additionalCharges || []).filter(
+      c => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH',
+    );
+    const baseVendorAmount = ticket.contractorExpenseRate * ticket.inwardRoughCarats;
+
+    const vendorItems: any[] = [
+      {
+        qualityName: itemDesc,
+        carats: ticket.inwardRoughCarats, // Actual original carats given by Party
+        pieces: ticket.inwardPieceCount,  // Actual original pieces given by Party
+        rate: ticket.contractorExpenseRate,
+        amount: baseVendorAmount,
+      }
+    ];
+
+    let totalVendorExtraGst = 0;
+    for (const extra of vendorExtras) {
+      const extraAmt = Number(extra.amount || 0);
+      const applyGst = extra.applyGst !== false;
+      const extraGstPct = applyGst ? Number(extra.gstPct ?? ticket.gstPct ?? 0) : 0;
+      const extraGstAmt = extraGstPct > 0 ? (extraAmt * extraGstPct) / 100 : 0;
+      totalVendorExtraGst += extraGstAmt;
+      const extraTotalWithGst = extraAmt + extraGstAmt;
+
+      const gstLabel = (applyGst && extraGstPct > 0)
+        ? ` (Base: ${currSym}${extraAmt.toFixed(2)} | GST ${extraGstPct}%: +${currSym}${extraGstAmt.toFixed(2)} | Total: ${currSym}${extraTotalWithGst.toFixed(2)})`
+        : ` (Base: ${currSym}${extraAmt.toFixed(2)} | GST Exempt)`;
+
+      vendorItems.push({
+        qualityName: `Additional Charge: ${extra.remarks || 'Extra Cost'}${gstLabel}`,
+        description: (applyGst && extraGstPct > 0)
+          ? `Base Price: ${currSym}${extraAmt.toFixed(2)} | GST Rate: ${extraGstPct}% (+${currSym}${extraGstAmt.toFixed(2)}) | Total with GST: ${currSym}${extraTotalWithGst.toFixed(2)}`
+          : undefined,
+        carats: 0,
+        pieces: 0,
+        rate: extraAmt,
+        amount: extraAmt,
+        gstPct: extraGstPct,
+      });
+    }
+
+    const vendorGrossTotal = baseVendorAmount + vendorExtras.reduce((s, c) => s + Number(c.amount || 0), 0);
+    let vendorCgst = 0;
+    let vendorSgst = 0;
+    if (totalVendorExtraGst > 0) {
+      vendorCgst = Math.round((totalVendorExtraGst / 2) * 100) / 100;
+      vendorSgst = Math.round((totalVendorExtraGst / 2) * 100) / 100;
+    }
+    const rawVendorNet = vendorGrossTotal + vendorCgst + vendorSgst;
+    const vendorNetTotal = Math.round(rawVendorNet);
+    const vendorRoundOff = Math.round((vendorNetTotal - rawVendorNet) * 100) / 100;
 
     setPrintData({
       invoiceType: 'JOB WORK ORDER (MANUFACTURER / SUBCONTRACTOR COPY)',
@@ -349,16 +828,13 @@ export const JobWorkBillingPage: React.FC = () => {
         city: 'Surat',
         gstinNumber: '24AAACJ0000A1Z5',
       },
-      items: [
-        {
-          qualityName: itemDesc,
-          carats: ticket.inwardRoughCarats, // Actual original carats given by Party
-          pieces: ticket.inwardPieceCount,  // Actual original pieces given by Party
-          rate: ticket.contractorExpenseRate,
-          amount: ticket.contractorExpenseTotal,
-        }
-      ],
-      netAmount: ticket.contractorExpenseTotal,
+      items: vendorItems,
+      totalGrossAmount: vendorGrossTotal,
+      totalCgst: vendorCgst,
+      totalSgst: vendorSgst,
+      totalIgst: 0,
+      roundOff: vendorRoundOff,
+      netAmount: vendorNetTotal,
       transactionCurrency: ticket.transactionCurrency,
       exchangeRate: ticket.exchangeRate,
     });
@@ -447,15 +923,54 @@ export const JobWorkBillingPage: React.FC = () => {
       header: 'FINANCIAL MARGIN',
       render: (row) => {
         const sym = row.transactionCurrency === 'USD' ? '$' : '₹';
+        const hasExtraClient = row.additionalCostClient > 0;
+        const hasExtraVendor = row.additionalCostVendor > 0;
+        const hasGst = row.netAmount && row.netAmount !== row.clientBilledTotal;
+
         return (
-          <div>
-            <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
-              Client: <strong>{sym}{row.clientBilledTotal.toLocaleString('en-IN')}</strong>
-            </div>
-            <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
-              Factory: <strong>{sym}{row.contractorExpenseTotal.toLocaleString('en-IN')}</strong>
-            </div>
-            <div style={{ fontSize: '12px', fontWeight: 700, color: '#16a34a', marginTop: '2px' }}>
+          <div style={{ lineHeight: 1.4 }}>
+            {hasExtraClient ? (
+              <div>
+                <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                  Base: <strong>{sym}{row.clientBaseTotal.toLocaleString('en-IN')}</strong>
+                </div>
+                <div style={{ fontSize: '10px', color: '#6366f1' }}>
+                  + Extra: <strong>{sym}{row.additionalCostClient.toLocaleString('en-IN')}</strong>
+                </div>
+                <div style={{ fontSize: '11px', color: 'var(--color-text-primary)', fontWeight: 600 }}>
+                  Total Taxable: <strong>{sym}{row.clientBilledTotal.toLocaleString('en-IN')}</strong>
+                  {hasGst && (
+                    <span style={{ fontSize: '10px', color: '#047857', marginLeft: '4px', fontWeight: 600 }}>
+                      (Net: {sym}{row.netAmount.toLocaleString('en-IN')})
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                Client: <strong>{sym}{row.clientBilledTotal.toLocaleString('en-IN')}</strong>
+                {hasGst && (
+                  <span style={{ fontSize: '10px', color: '#047857', marginLeft: '4px', fontWeight: 600 }}>
+                    (Net: {sym}{row.netAmount.toLocaleString('en-IN')})
+                  </span>
+                )}
+              </div>
+            )}
+
+            {hasExtraVendor ? (
+              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
+                Factory: <strong>{sym}{row.contractorExpenseTotal.toLocaleString('en-IN')}</strong>
+                <span style={{ fontSize: '10px', color: '#d97706', marginLeft: '4px' }}>
+                  (Base: {sym}{row.contractorBaseTotal.toLocaleString('en-IN')} + Extra: {sym}{row.additionalCostVendor.toLocaleString('en-IN')})
+                </span>
+              </div>
+            ) : (
+              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '3px' }}>
+                Factory: <strong>{sym}{row.contractorExpenseTotal.toLocaleString('en-IN')}</strong>
+              </div>
+            )}
+
+            <div style={{ fontSize: '12px', fontWeight: 700, color: '#16a34a', marginTop: '3px', borderTop: '1px dashed var(--color-border)', paddingTop: '2px' }}>
               Net Profit: {sym}{row.netMarginAmount.toLocaleString('en-IN')} ({row.netMarginPct.toFixed(0)}%)
             </div>
           </div>
@@ -478,6 +993,11 @@ export const JobWorkBillingPage: React.FC = () => {
           <Button size="sm" variant="secondary" onClick={() => handlePrintVendorSlip(row)}>
             🏭 Vendor Slip
           </Button>
+          {row.status !== 'CANCELLED' && (
+            <Button size="sm" variant="secondary" onClick={() => openEditModal(row)}>
+              <Edit3 size={13} style={{ marginRight: '3px' }} /> Edit
+            </Button>
+          )}
           {row.status === 'IN_PROCESS' && (
             <Button size="sm" variant="ghost" style={{ color: '#ef4444' }} onClick={() => handleCancelTicket(row.id, row.ticketNumber)}>
               Cancel
@@ -527,7 +1047,12 @@ export const JobWorkBillingPage: React.FC = () => {
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderLeft: '4px solid #0284c7', borderRadius: '12px', padding: '14px 18px' }}>
               <div style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase' }}>Billed to Clients (₹)</div>
               <div style={{ fontSize: '20px', fontWeight: 800, color: '#0284c7', marginTop: '4px' }}>₹{totalBilledInr.toLocaleString('en-IN')}</div>
-              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>Gross INR Job Income</div>
+              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>Gross Taxable Income</span>
+                {totalNetBilledInr > totalBilledInr && (
+                  <span style={{ fontWeight: 600, color: '#0369a1' }}>Net with GST: ₹{totalNetBilledInr.toLocaleString('en-IN')}</span>
+                )}
+              </div>
             </div>
 
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderLeft: '4px solid #d97706', borderRadius: '12px', padding: '14px 18px' }}>
@@ -558,7 +1083,12 @@ export const JobWorkBillingPage: React.FC = () => {
               <div style={{ fontSize: '20px', fontWeight: 800, color: '#2563eb', marginTop: '4px' }}>
                 ${totalBilledUsd.toLocaleString('en-US', { minimumFractionDigits: 2 })}
               </div>
-              <div style={{ fontSize: '11px', color: '#1d4ed8', marginTop: '2px' }}>Gross USD Export Billed</div>
+              <div style={{ fontSize: '11px', color: '#1d4ed8', marginTop: '2px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>Gross Taxable Export</span>
+                {totalNetBilledUsd > totalBilledUsd && (
+                  <span style={{ fontWeight: 600, color: '#1e40af' }}>Net: ${totalNetBilledUsd.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                )}
+              </div>
             </div>
 
             <div style={{ background: 'var(--color-surface)', border: '1px solid #fef3c7', borderLeft: '4px solid #d97706', borderRadius: '12px', padding: '14px 18px' }}>
@@ -662,10 +1192,10 @@ export const JobWorkBillingPage: React.FC = () => {
               </label>
               <Input
                 type="number"
-                min="1"
-                max="20"
+                min="0"
+                placeholder="0"
                 value={outwardPcs}
-                onChange={(e) => handlePcsChange(Number(e.target.value) || 1)}
+                onChange={(e) => handlePcsChange(e.target.value)}
               />
             </div>
 
@@ -673,27 +1203,33 @@ export const JobWorkBillingPage: React.FC = () => {
               <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '6px' }}>
                 Enter Carat Weight per Converted Piece (Cts)
               </label>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '180px', overflowY: 'auto' }}>
-                {pieceWeights.map((w, idx) => (
-                  <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                    <span style={{ fontSize: '12px', fontWeight: 600, minWidth: '75px' }}>Piece #{idx + 1}:</span>
-                    <Input
-                      type="number"
-                      step="0.001"
-                      placeholder="0.000 Cts"
-                      value={w}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setPieceWeights(prev => {
-                          const next = [...prev];
-                          next[idx] = val;
-                          return next;
-                        });
-                      }}
-                    />
-                  </div>
-                ))}
-              </div>
+              {Number(outwardPcs) <= 0 ? (
+                <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontStyle: 'italic', padding: '6px 0' }}>
+                  Piece count is 0. Enter 1 or more pieces above to record converted diamond weights.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '180px', overflowY: 'auto' }}>
+                  {pieceWeights.map((w, idx) => (
+                    <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                      <span style={{ fontSize: '12px', fontWeight: 600, minWidth: '75px' }}>Piece #{idx + 1}:</span>
+                      <Input
+                        type="number"
+                        step="0.001"
+                        placeholder="0.000 Cts"
+                        value={w}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setPieceWeights(prev => {
+                            const next = [...prev];
+                            next[idx] = val;
+                            return next;
+                          });
+                        }}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Live Yield & Loss Summary */}
@@ -701,20 +1237,943 @@ export const JobWorkBillingPage: React.FC = () => {
               const totalOut = pieceWeights.reduce<number>((s, w) => s + (parseFloat(String(w)) || 0), 0);
               const loss = Math.max(0, selectedTicket.inwardRoughCarats - totalOut);
               const yieldPct = selectedTicket.inwardRoughCarats > 0 ? (totalOut / selectedTicket.inwardRoughCarats) * 100 : 0;
+              const displayPcs = Number(outwardPcs) || 0;
 
               return (
                 <div style={{ background: '#e0f2fe', padding: '12px 16px', borderRadius: '8px', color: '#0369a1', fontSize: '12px' }}>
-                  <div><strong>Total Converted Weight:</strong> {totalOut.toFixed(3)} Cts ({outwardPcs} Pcs)</div>
+                  <div><strong>Total Converted Weight:</strong> {totalOut.toFixed(3)} Cts ({displayPcs} Pcs)</div>
                   <div><strong>Process Loss:</strong> {loss.toFixed(3)} Cts ({(100 - yieldPct).toFixed(1)}% Loss)</div>
                   <div><strong>Process Yield:</strong> <span style={{ fontWeight: 700, color: '#16a34a' }}>{yieldPct.toFixed(1)}% Yield</span></div>
                 </div>
               );
             })()}
 
+            {/* ── Additional Costs Section ── */}
+            <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '12px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                <label style={{ fontSize: '12px', fontWeight: 700 }}>
+                  Additional Costs (Flat Amount)
+                </label>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setAdditionalCosts(prev => [
+                      ...prev,
+                      {
+                        target: 'CLIENT',
+                        amount: '',
+                        remarks: '',
+                        applyGst: true,
+                        gstPct: selectedTicket.gstPct || 0,
+                      }
+                    ])
+                  }
+                >
+                  <Plus size={14} style={{ marginRight: '4px' }} /> Add Cost
+                </Button>
+              </div>
+
+              {additionalCosts.length === 0 ? (
+                <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontStyle: 'italic', padding: '4px 0' }}>
+                  No extra flat-rate costs added. Click "+ Add Cost" if extra charges apply to client, vendor, or both.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '180px', overflowY: 'auto' }}>
+                  {additionalCosts.map((cost, idx) => (
+                    <div key={idx} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      {/* 1. Target dropdown: CLIENT, VENDOR, or BOTH */}
+                      <select
+                        value={cost.target}
+                        onChange={(e) => {
+                          const val = e.target.value as AdditionalCostTarget;
+                          setAdditionalCosts(prev => {
+                            const next = [...prev];
+                            next[idx] = { ...next[idx], target: val };
+                            return next;
+                          });
+                        }}
+                        style={{
+                          width: '145px',
+                          padding: '6px 8px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--color-border)',
+                          fontSize: '12px',
+                          background: 'var(--color-background)',
+                          color: 'var(--color-text-primary)',
+                        }}
+                      >
+                        <option value="CLIENT">Client</option>
+                        <option value="VENDOR">Vendor (Mfr.)</option>
+                        <option value="BOTH">Both (Client & Vendor)</option>
+                      </select>
+
+                      {/* 2. Amount input */}
+                      <Input
+                        type="number"
+                        step="0.01"
+                        placeholder={`${selectedTicket?.transactionCurrency === 'USD' ? '$' : '₹'} Amount`}
+                        value={cost.amount}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setAdditionalCosts(prev => {
+                            const next = [...prev];
+                            next[idx] = { ...next[idx], amount: val };
+                            return next;
+                          });
+                        }}
+                        style={{ width: '105px' }}
+                      />
+
+                      {/* 3. Remarks input */}
+                      <Input
+                        type="text"
+                        placeholder="Remark (e.g. Shape cost)"
+                        value={cost.remarks}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setAdditionalCosts(prev => {
+                            const next = [...prev];
+                            next[idx] = { ...next[idx], remarks: val };
+                            return next;
+                          });
+                        }}
+                        style={{ flex: 1 }}
+                      />
+
+                      {/* 4. Apply GST checkbox */}
+                      <label style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        whiteSpace: 'nowrap',
+                        cursor: 'pointer',
+                        color: 'var(--color-text-secondary)',
+                        userSelect: 'none',
+                      }}>
+                        <input
+                          type="checkbox"
+                          checked={cost.applyGst}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setAdditionalCosts(prev => {
+                              const next = [...prev];
+                              next[idx] = {
+                                ...next[idx],
+                                applyGst: checked,
+                                gstPct: checked ? (next[idx].gstPct || selectedTicket.gstPct || 0) : 0,
+                              };
+                              return next;
+                            });
+                          }}
+                          style={{ width: '14px', height: '14px', cursor: 'pointer' }}
+                        />
+                        GST
+                      </label>
+
+                      {/* 5. Editable GST % and live calculation preview */}
+                      {cost.applyGst ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+                            <Input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              max="100"
+                              value={cost.gstPct}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setAdditionalCosts(prev => {
+                                  const next = [...prev];
+                                  next[idx] = { ...next[idx], gstPct: val };
+                                  return next;
+                                });
+                              }}
+                              style={{ width: '55px', padding: '4px 6px', textAlign: 'right', fontSize: '12px' }}
+                              title="GST % on this additional charge only (main price GST stays untouched)"
+                            />
+                            <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>%</span>
+                          </div>
+                          {Number(cost.amount) > 0 && Number(cost.gstPct || 0) > 0 && (
+                            <span
+                              style={{ fontSize: '11px', color: '#0284c7', fontWeight: 600, whiteSpace: 'nowrap' }}
+                              title="GST Addition Cost & Total Applicable Price"
+                            >
+                              (+{selectedTicket?.transactionCurrency === 'USD' ? '$' : '₹'}{((Number(cost.amount) * Number(cost.gstPct || 0)) / 100).toFixed(2)} = {selectedTicket?.transactionCurrency === 'USD' ? '$' : '₹'}{(Number(cost.amount) + (Number(cost.amount) * Number(cost.gstPct || 0)) / 100).toFixed(2)})
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <span style={{ fontSize: '10px', color: 'var(--color-text-secondary)', width: '65px', textAlign: 'center' }}>
+                          Exempt
+                        </span>
+                      )}
+
+                      {/* 6. Remove button */}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        style={{ color: '#ef4444', padding: '4px 6px' }}
+                        onClick={() =>
+                          setAdditionalCosts(prev => prev.filter((_, i) => i !== idx))
+                        }
+                      >
+                        ✕
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Live Financial Summary in Receive Modal */}
+            {(() => {
+              if (!selectedTicket) return null;
+              const sym = selectedTicket.transactionCurrency === 'USD' ? '$' : '₹';
+              const inCts = Number(selectedTicket.inwardRoughCarats) || 0;
+              const clientRate = Number(selectedTicket.clientBilledRate) || 0;
+              const contractorRate = Number(selectedTicket.contractorExpenseRate) || 0;
+              const gstPct = Number(selectedTicket.gstPct) || 0;
+
+              const baseClient = inCts * clientRate;
+              const baseContractor = inCts * contractorRate;
+
+              const clientExtras = additionalCosts.filter(c => c.target === 'CLIENT' || c.target === 'BOTH');
+              const vendorExtras = additionalCosts.filter(c => c.target === 'VENDOR' || c.target === 'BOTH');
+
+              const addlClient = clientExtras.reduce((s, c) => s + (Number(c.amount) || 0), 0);
+              const addlVendor = vendorExtras.reduce((s, c) => s + (Number(c.amount) || 0), 0);
+
+              let mainGst = 0;
+              if (gstPct > 0) mainGst = (baseClient * gstPct) / 100;
+
+              let extraClientGst = 0;
+              for (const c of clientExtras) {
+                if (c.applyGst !== false) {
+                  const r = Number(c.gstPct ?? gstPct);
+                  if (r > 0) extraClientGst += ((Number(c.amount) || 0) * r) / 100;
+                }
+              }
+
+              let extraVendorGst = 0;
+              for (const c of vendorExtras) {
+                if (c.applyGst !== false) {
+                  const r = Number(c.gstPct ?? gstPct);
+                  if (r > 0) extraVendorGst += ((Number(c.amount) || 0) * r) / 100;
+                }
+              }
+
+              const totalTaxable = baseClient + addlClient;
+              const totalGst = mainGst + extraClientGst;
+              const netInvoiceTotal = Math.round(totalTaxable + totalGst);
+
+              const totalContractor = Math.round(baseContractor + addlVendor + extraVendorGst);
+              const baseTaxableContractor = baseContractor + addlVendor;
+              const contractorTdsAmt = contractorTdsApplicable ? Math.round((baseTaxableContractor * (Number(contractorTdsRate) || 0)) / 100) : 0;
+              const netContractorPayable = totalContractor - contractorTdsAmt;
+              const netProfit = totalTaxable - totalContractor;
+
+              return (
+                <div style={{ background: 'var(--color-background-subtle, #f8fafc)', border: '1px solid var(--color-border)', borderRadius: '8px', padding: '12px 14px', fontSize: '12px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
+                    <div style={{ borderRight: '1px solid var(--color-border)', paddingRight: '12px' }}>
+                      <div style={{ fontWeight: 700, color: '#0284c7', marginBottom: '6px', textTransform: 'uppercase', fontSize: '11px' }}>Client Billing Breakdown</div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-text-secondary)', marginBottom: '3px' }}>
+                        <span>Base Price ({inCts.toFixed(3)} Cts @ {sym}{clientRate}):</span>
+                        <strong>{sym}{baseClient.toLocaleString('en-IN')}</strong>
+                      </div>
+                      {addlClient > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', color: '#6366f1', marginBottom: '3px' }}>
+                          <span>+ Extra Charges:</span>
+                          <strong>+{sym}{addlClient.toLocaleString('en-IN')}</strong>
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600, borderTop: '1px dashed var(--color-border)', marginTop: '4px', paddingTop: '4px' }}>
+                        <span>Gross Taxable Income:</span>
+                        <strong>{sym}{totalTaxable.toLocaleString('en-IN')}</strong>
+                      </div>
+                      {totalGst > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', color: '#047857', marginTop: '2px' }}>
+                          <span>+ GST ({gstPct}%):</span>
+                          <strong>+{sym}{totalGst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong>
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 800, color: '#0369a1', fontSize: '13px', marginTop: '4px', borderTop: '1px solid var(--color-border)', paddingTop: '4px' }}>
+                        <span>Net Client Invoice:</span>
+                        <span>{sym}{netInvoiceTotal.toLocaleString('en-IN')}</span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <div style={{ fontWeight: 700, color: '#d97706', marginBottom: '6px', textTransform: 'uppercase', fontSize: '11px' }}>Subcontractor & Profit</div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-text-secondary)', marginBottom: '3px' }}>
+                        <span>Base Factory ({inCts.toFixed(3)} Cts @ {sym}{contractorRate}):</span>
+                        <strong>{sym}{baseContractor.toLocaleString('en-IN')}</strong>
+                      </div>
+                      {addlVendor > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', color: '#d97706', marginBottom: '3px' }}>
+                          <span>+ Extra Vendor:</span>
+                          <strong>+{sym}{addlVendor.toLocaleString('en-IN')}</strong>
+                        </div>
+                      )}
+                      {extraVendorGst > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', color: '#d97706', marginBottom: '3px' }}>
+                          <span>+ Vendor GST:</span>
+                          <strong>+{sym}{extraVendorGst.toFixed(2)}</strong>
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600, borderTop: '1px dashed var(--color-border)', marginTop: '4px', paddingTop: '4px' }}>
+                        <span>Total Factory Cost:</span>
+                        <strong>{sym}{totalContractor.toLocaleString('en-IN')}</strong>
+                      </div>
+
+                      {/* Contractor TDS Checkbox & Calculation */}
+                      <div style={{ marginTop: '8px', padding: '6px 8px', background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '6px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={contractorTdsApplicable}
+                              onChange={(e) => setContractorTdsApplicable(e.target.checked)}
+                              style={{ width: '13px', height: '13px' }}
+                            />
+                            <strong>Deduct TDS (Sec 194C)</strong>
+                          </label>
+                          {contractorTdsApplicable && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                              <Input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                max="100"
+                                value={contractorTdsRate}
+                                onChange={(e) => setContractorTdsRate(parseFloat(e.target.value) || 0)}
+                                style={{ width: '50px', padding: '2px 4px', textAlign: 'right', fontSize: '11px' }}
+                              />
+                              <span style={{ fontSize: '11px' }}>%</span>
+                            </div>
+                          )}
+                        </div>
+                        {contractorTdsApplicable && (
+                          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#dc2626', fontSize: '11px', marginTop: '4px' }}>
+                            <span>Less: TDS (Sec 194C @ {contractorTdsRate}%):</span>
+                            <strong>-{sym}{contractorTdsAmt.toLocaleString('en-IN')}</strong>
+                          </div>
+                        )}
+                        {contractorTdsApplicable && (
+                          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#d97706', fontSize: '11px', marginTop: '2px', fontWeight: 700 }}>
+                            <span>Net Factory Payable:</span>
+                            <span>{sym}{netContractorPayable.toLocaleString('en-IN')}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 800, color: '#16a34a', fontSize: '13px', marginTop: '6px', borderTop: '1px solid var(--color-border)', paddingTop: '4px' }}>
+                        <span>Est. Net Profit:</span>
+                        <span>{sym}{netProfit.toLocaleString('en-IN')} ({totalTaxable > 0 ? ((netProfit / totalTaxable) * 100).toFixed(0) : 0}%)</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', marginTop: '12px' }}>
               <Button variant="ghost" onClick={() => setReceiveModalOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={handleCompleteJob}>
+              <Button
+                variant="primary"
+                disabled={Number(outwardPcs) <= 0}
+                title={Number(outwardPcs) <= 0 ? 'Enter at least 1 piece to complete job' : undefined}
+                onClick={handleCompleteJob}
+              >
                 Complete Job & Post GL Ledger Entries
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* ── Edit Job Work Modal ── */}
+      {editModalOpen && editingTicket && (
+        <Modal
+          isOpen={editModalOpen}
+          onClose={() => setEditModalOpen(false)}
+          title={`Edit Job Work Ticket (${editingTicket.ticketNumber})`}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', maxHeight: '80vh', overflowY: 'auto', paddingRight: '4px' }}>
+            
+            {/* Ticket Header Reference & Status Badge */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--color-background-subtle, #f8fafc)', padding: '10px 14px', borderRadius: '8px', border: '1px solid var(--color-border)' }}>
+              <div>
+                <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', textTransform: 'uppercase', fontWeight: 700 }}>
+                  Ticket Reference
+                </span>
+                <div style={{ fontSize: '14px', fontWeight: 700, color: '#0284c7' }}>
+                  {editingTicket.ticketNumber}
+                </div>
+              </div>
+              <div>
+                {editingTicket.status === 'COMPLETED' ? (
+                  <Badge variant="success">Completed & Billed</Badge>
+                ) : (
+                  <Badge variant="warning">In Process</Badge>
+                )}
+              </div>
+            </div>
+
+            {/* Accounting Sync Alert for Completed Tickets */}
+            {editingTicket.status === 'COMPLETED' && (
+              <div style={{
+                background: 'rgba(2, 132, 199, 0.08)',
+                border: '1px solid rgba(2, 132, 199, 0.25)',
+                borderRadius: '8px',
+                padding: '10px 14px',
+                fontSize: '12px',
+                color: '#0369a1',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+              }}>
+                <Info size={18} style={{ flexShrink: 0 }} />
+                <span>
+                  <strong>Automatic Accounting Synchronization:</strong> Modifying rates, weights, taxes, or additional charges will automatically update the General Ledger (GL) entries and synchronize the customer & vendor payment due balances (Outstanding Bills).
+                </span>
+              </div>
+            )}
+
+            {/* Section: Parties & Basic Details */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                  Customer / Party *
+                </label>
+                <select
+                  value={editCustomerId}
+                  onChange={(e) => setEditCustomerId(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--color-border)',
+                    fontSize: '13px',
+                    background: 'var(--color-background)',
+                    color: 'var(--color-text-primary)',
+                  }}
+                >
+                  <option value="">Select Customer Party...</option>
+                  {parties.map((p) => (
+                    <option key={p.value} value={p.value}>{p.label}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                  Subcontractor / Factory
+                </label>
+                <select
+                  value={editSubcontractorId}
+                  onChange={(e) => setEditSubcontractorId(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--color-border)',
+                    fontSize: '13px',
+                    background: 'var(--color-background)',
+                    color: 'var(--color-text-primary)',
+                  }}
+                >
+                  <option value="">None / In-House</option>
+                  {parties.map((p) => (
+                    <option key={p.value} value={p.value}>{p.label}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                  Voucher Date
+                </label>
+                <Input
+                  type="date"
+                  value={editVoucherDate}
+                  onChange={(e) => setEditVoucherDate(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                  Service Type
+                </label>
+                <select
+                  value={editServiceType}
+                  onChange={(e) => setEditServiceType(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--color-border)',
+                    fontSize: '13px',
+                    background: 'var(--color-background)',
+                    color: 'var(--color-text-primary)',
+                  }}
+                >
+                  <option value="MAKEABLE_TO_POLISH">Makeable to Polish</option>
+                  <option value="ROUGH_TO_4P">Rough to 4P</option>
+                  <option value="ROUGH_TO_POLISH">Rough to Polish</option>
+                  <option value="DIAMOND_CONVERSION">Diamond Conversion</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Section: Currency & Rates */}
+            <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '12px' }}>
+              <div style={{ fontSize: '12px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase', marginBottom: '8px' }}>
+                Currency & Financial Rates
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: editCurrency === 'USD' ? '1fr 1fr 1fr' : '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
+                <div>
+                  <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                    Transaction Currency
+                  </label>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant={editCurrency === 'INR' ? 'primary' : 'secondary'}
+                      onClick={() => setEditCurrency('INR')}
+                      style={{ flex: 1 }}
+                    >
+                      ₹ INR
+                    </Button>
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant={editCurrency === 'USD' ? 'primary' : 'secondary'}
+                      onClick={() => setEditCurrency('USD')}
+                      style={{ flex: 1 }}
+                    >
+                      $ USD
+                    </Button>
+                  </div>
+                </div>
+
+                {editCurrency === 'USD' && (
+                  <div>
+                    <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                      Exchange Rate (₹/$)
+                    </label>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      value={editExchangeRate}
+                      onChange={(e) => setEditExchangeRate(e.target.value)}
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                    GST Rate (%)
+                  </label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder="0"
+                    value={editGstRate}
+                    onChange={(e) => setEditGstRate(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '10px' }}>
+                <div>
+                  <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                    Inward Carats *
+                  </label>
+                  <Input
+                    type="number"
+                    step="0.001"
+                    min="0.001"
+                    value={editInwardRoughCarats}
+                    onChange={(e) => setEditInwardRoughCarats(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                    Inward Pieces
+                  </label>
+                  <Input
+                    type="number"
+                    min="1"
+                    value={editInwardPieceCount}
+                    onChange={(e) => setEditInwardPieceCount(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                    Client Rate ({editCalculations.currSym}/Ct)
+                  </label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    value={editClientBilledRate}
+                    onChange={(e) => setEditClientBilledRate(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                    Contractor Rate ({editCalculations.currSym}/Ct)
+                  </label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    value={editContractorExpenseRate}
+                    onChange={(e) => setEditContractorExpenseRate(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Section: Outward Converted Output (for Completed tickets) */}
+            {editingTicket.status === 'COMPLETED' && (
+              <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '12px' }}>
+                <div style={{ fontSize: '12px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase', marginBottom: '8px' }}>
+                  Outward Converted Diamond Yield
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                  <div>
+                    <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                      Outward Polished Carats (Cts)
+                    </label>
+                    <Input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      value={editOutwardCarats}
+                      onChange={(e) => setEditOutwardCarats(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                      Outward Pieces Count
+                    </label>
+                    <Input
+                      type="number"
+                      min="0"
+                      value={editOutwardPieces}
+                      onChange={(e) => setEditOutwardPieces(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Section: Additional Charges */}
+            <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '12px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                <label style={{ fontSize: '12px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase' }}>
+                  Additional Flat Charges ({editCalculations.currSym})
+                </label>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setEditAdditionalCosts(prev => [
+                      ...prev,
+                      {
+                        target: 'CLIENT',
+                        amount: '',
+                        remarks: '',
+                        applyGst: true,
+                        gstPct: editGstRate || 0,
+                      }
+                    ])
+                  }
+                >
+                  <Plus size={14} style={{ marginRight: '4px' }} /> Add Cost
+                </Button>
+              </div>
+
+              {editAdditionalCosts.length === 0 ? (
+                <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontStyle: 'italic', padding: '4px 0' }}>
+                  No extra flat-rate charges added. Click "+ Add Cost" if extra charges apply to client, vendor, or both.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '180px', overflowY: 'auto' }}>
+                  {editAdditionalCosts.map((cost, idx) => (
+                    <div key={idx} style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <select
+                        value={cost.target}
+                        onChange={(e) => {
+                          const val = e.target.value as AdditionalCostTarget;
+                          setEditAdditionalCosts(prev => {
+                            const next = [...prev];
+                            next[idx] = { ...next[idx], target: val };
+                            return next;
+                          });
+                        }}
+                        style={{
+                          width: '135px',
+                          padding: '6px 8px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--color-border)',
+                          fontSize: '12px',
+                          background: 'var(--color-background)',
+                          color: 'var(--color-text-primary)',
+                        }}
+                      >
+                        <option value="CLIENT">Client</option>
+                        <option value="VENDOR">Vendor (Mfr.)</option>
+                        <option value="BOTH">Both</option>
+                      </select>
+
+                      <Input
+                        type="number"
+                        step="0.01"
+                        placeholder={`${editCalculations.currSym} Amount`}
+                        value={cost.amount}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEditAdditionalCosts(prev => {
+                            const next = [...prev];
+                            next[idx] = { ...next[idx], amount: val };
+                            return next;
+                          });
+                        }}
+                        style={{ width: '105px' }}
+                      />
+
+                      <Input
+                        type="text"
+                        placeholder="Remark"
+                        value={cost.remarks}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEditAdditionalCosts(prev => {
+                            const next = [...prev];
+                            next[idx] = { ...next[idx], remarks: val };
+                            return next;
+                          });
+                        }}
+                        style={{ flex: 1 }}
+                      />
+
+                      <label style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '4px',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        whiteSpace: 'nowrap',
+                        cursor: 'pointer',
+                        color: 'var(--color-text-secondary)',
+                      }}>
+                        <input
+                          type="checkbox"
+                          checked={cost.applyGst}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setEditAdditionalCosts(prev => {
+                              const next = [...prev];
+                              next[idx] = {
+                                ...next[idx],
+                                applyGst: checked,
+                                gstPct: checked ? (next[idx].gstPct || editGstRate || 0) : 0,
+                              };
+                              return next;
+                            });
+                          }}
+                          style={{ width: '14px', height: '14px' }}
+                        />
+                        GST
+                      </label>
+
+                      {cost.applyGst ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }}>
+                          <Input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            max="100"
+                            value={cost.gstPct}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setEditAdditionalCosts(prev => {
+                                const next = [...prev];
+                                next[idx] = { ...next[idx], gstPct: val };
+                                return next;
+                              });
+                            }}
+                            style={{ width: '50px', padding: '4px 6px', textAlign: 'right', fontSize: '11px' }}
+                          />
+                          <span style={{ fontSize: '11px' }}>%</span>
+                        </div>
+                      ) : (
+                        <span style={{ fontSize: '10px', color: 'var(--color-text-secondary)', width: '55px', textAlign: 'center' }}>
+                          Exempt
+                        </span>
+                      )}
+
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        style={{ color: '#ef4444', padding: '4px 6px' }}
+                        onClick={() =>
+                          setEditAdditionalCosts(prev => prev.filter((_, i) => i !== idx))
+                        }
+                      >
+                        ✕
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Subcontractor TDS (Sec 194C) */}
+            <div style={{
+              background: 'var(--color-surface)',
+              border: '1px solid var(--color-border)',
+              borderRadius: '8px',
+              padding: '10px 14px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+            }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={editContractorTdsApplicable}
+                  onChange={(e) => setEditContractorTdsApplicable(e.target.checked)}
+                  style={{ width: '15px', height: '15px' }}
+                />
+                Deduct Contractor TDS (Sec 194C)
+              </label>
+
+              {editContractorTdsApplicable && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px' }}>
+                  <span>Rate:</span>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    max="100"
+                    value={editContractorTdsRate}
+                    onChange={(e) => setEditContractorTdsRate(parseFloat(e.target.value) || 0)}
+                    style={{ width: '60px', padding: '4px 6px', textAlign: 'right', fontSize: '12px' }}
+                  />
+                  <span>%</span>
+                  <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                    (1% Indv/HUF, 2% Others)
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Live Financial Preview Panel */}
+            <div style={{
+              background: 'var(--color-surface)',
+              border: '1px solid var(--color-border)',
+              borderRadius: '8px',
+              padding: '12px 16px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+            }}>
+              <div style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase' }}>
+                Live Recalculation Preview
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px', fontSize: '12px' }}>
+                <div>
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Client Gross:</span>
+                  <div style={{ fontWeight: 700, color: '#0284c7' }}>
+                    {editCalculations.currSym}{editCalculations.baseClientTotal.toFixed(2)}
+                    {editCalculations.additionalClientTotal > 0 && ` (+${editCalculations.currSym}${editCalculations.additionalClientTotal.toFixed(2)})`}
+                  </div>
+                </div>
+
+                <div>
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Contractor Cost:</span>
+                  <div style={{ fontWeight: 700, color: '#d97706' }}>
+                    {editCalculations.currSym}{editCalculations.baseContractorTotal.toFixed(2)}
+                    {editCalculations.additionalVendorTotal > 0 && ` (+${editCalculations.currSym}${editCalculations.additionalVendorTotal.toFixed(2)})`}
+                  </div>
+                  {editCalculations.contractorTdsAmount > 0 && (
+                    <div style={{ fontSize: '11px', color: '#dc2626', fontWeight: 600 }}>
+                      Less TDS (194C): -{editCalculations.currSym}{editCalculations.contractorTdsAmount.toFixed(2)}
+                    </div>
+                  )}
+                  {editCalculations.contractorTdsAmount > 0 && (
+                    <div style={{ fontSize: '11px', color: '#d97706', fontWeight: 700 }}>
+                      Net Payable: {editCalculations.currSym}{editCalculations.netContractorPayable.toFixed(2)}
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Total Client GST:</span>
+                  <div style={{ fontWeight: 700, color: '#6366f1' }}>
+                    +{editCalculations.currSym}{editCalculations.totalClientGst.toFixed(2)}
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px', fontSize: '12px', borderTop: '1px dashed var(--color-border)', paddingTop: '6px' }}>
+                <div>
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Client Round Off:</span>
+                  <div style={{ fontWeight: 600 }}>
+                    {editCalculations.clientRoundOff >= 0 ? '+' : '-'}{editCalculations.currSym}{Math.abs(editCalculations.clientRoundOff).toFixed(2)}
+                  </div>
+                </div>
+
+                <div>
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Net Client Total (Recv):</span>
+                  <div style={{ fontWeight: 800, color: '#0284c7', fontSize: '14px' }}>
+                    {editCalculations.currSym}{editCalculations.netClientTotal.toLocaleString('en-IN')}
+                  </div>
+                </div>
+
+                <div>
+                  <span style={{ color: 'var(--color-text-secondary)' }}>Net Margin / Profit:</span>
+                  <div style={{ fontWeight: 800, color: '#16a34a', fontSize: '14px' }}>
+                    {editCalculations.currSym}{editCalculations.netMarginAmount.toLocaleString('en-IN')} ({editCalculations.netMarginPct.toFixed(0)}%)
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Narration */}
+            <div>
+              <label style={{ fontSize: '12px', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                Narration / Remarks
+              </label>
+              <Input
+                type="text"
+                placeholder="Optional notes or job instructions..."
+                value={editNarration}
+                onChange={(e) => setEditNarration(e.target.value)}
+              />
+            </div>
+
+            {/* Modal Actions */}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', marginTop: '8px' }}>
+              <Button variant="ghost" onClick={() => setEditModalOpen(false)} disabled={savingEdit}>
+                Cancel
+              </Button>
+              <Button variant="primary" onClick={handleSaveEdit} disabled={savingEdit}>
+                {savingEdit ? (
+                  <>Saving & Synchronizing...</>
+                ) : editingTicket.status === 'COMPLETED' ? (
+                  <>Save & Update Ledger</>
+                ) : (
+                  <>Save Changes</>
+                )}
               </Button>
             </div>
           </div>

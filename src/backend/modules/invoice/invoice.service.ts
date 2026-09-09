@@ -714,7 +714,45 @@ export class InvoiceService {
       );
       const taxableTotal = round2(totalTaxable + extrasAdjusted);
       const taxTotal = round2(totalCgst + totalSgst + totalIgst);
-      const rawNet = round2(taxableTotal + taxTotal);
+
+      // ─── TDS & TCS Calculations ─────────────────────────
+      let totalTds = 0;
+      let tdsSection: string | null = null;
+      let tdsRate = 0;
+
+      let totalTcs = 0;
+      let tcsSection: string | null = null;
+      let tcsRate = 0;
+
+      if (isPurchase) {
+        const applyTds = data.applyTds === true || (data.applyTds === undefined && (party.tdsApplicable || Number(data.totalTds) > 0));
+        if (applyTds) {
+          tdsSection = data.tdsSection || party.tdsSection || '194Q';
+          tdsRate = data.tdsRate !== undefined && data.tdsRate !== '' ? Number(data.tdsRate) : (Number(party.tdsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 5.00));
+          if (data.totalTds !== undefined && Number(data.totalTds) > 0) {
+            totalTds = round2(Number(data.totalTds));
+          } else if (tdsRate > 0) {
+            totalTds = round2((taxableTotal * tdsRate) / 100);
+          }
+        }
+      } else {
+        const applyTcs = data.applyTcs === true || (data.applyTcs === undefined && (party.tcsApplicable || Number(data.totalTcs) > 0));
+        if (applyTcs) {
+          tcsSection = data.tcsSection || party.tcsSection || '206C(1H)';
+          tcsRate = data.tcsRate !== undefined && data.tcsRate !== '' ? Number(data.tcsRate) : (Number(party.tcsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 1.00));
+          if (data.totalTcs !== undefined && Number(data.totalTcs) > 0) {
+            totalTcs = round2(Number(data.totalTcs));
+          } else if (tcsRate > 0) {
+            const grossForTcs = taxableTotal + taxTotal;
+            totalTcs = round2((grossForTcs * tcsRate) / 100);
+          }
+        }
+      }
+
+      const rawNet = isPurchase
+        ? round2(taxableTotal + taxTotal - totalTds)
+        : round2(taxableTotal + taxTotal + totalTcs);
+
       // Whole rupees for INR (the GST convention); a USD invoice keeps its cents
       // instead of dumping up to half a dollar into Round-off.
       const netAmount = roundNet(rawNet, calcCurrency);
@@ -738,6 +776,9 @@ export class InvoiceService {
             status: InvoiceStatus.SAVED,
             paymentStatus: PaymentStatus.UNPAID,
             supplierId: partyId,
+            totalTds,
+            tdsSection,
+            tdsRate,
             supplierGstin: party.gstinNumber,
             supplierStateCode: party.stateCode,
             placeOfSupply: party.stateCode,
@@ -801,6 +842,9 @@ export class InvoiceService {
             netAmount,
             netAmountAlt,
             outstandingAmount: netAmount,
+            totalTcs,
+            tcsSection,
+            tcsRate,
             transactionCurrency,
             exchangeRate,
             referenceInvoiceId: data.referenceInvoiceId || null,
@@ -837,10 +881,14 @@ export class InvoiceService {
       const glSgst = toGl(totalSgst);
       const glIgst = toGl(totalIgst);
       const glRoundOff = toGl(roundOff);
+      const glTds = toGl(totalTds);
+      const glTcs = toGl(totalTcs);
       // The revenue leg is derived as the plug figure rather than converted on
       // its own: rounding every leg independently left USD vouchers up to 0.02
       // out of balance, so a trial balance would never tie exactly.
-      const glTaxableTotal = round2(glNetAmount - glCgst - glSgst - glIgst - glRoundOff);
+      const glTaxableTotal = isPurchase
+        ? round2(glNetAmount + glTds - glCgst - glSgst - glIgst - glRoundOff)
+        : round2(glNetAmount - glTcs - glCgst - glSgst - glIgst - glRoundOff);
 
       // Party Posting
       await tx.generalLedgerEntry.create({
@@ -989,6 +1037,50 @@ export class InvoiceService {
             sourceVoucherId: createdInvoice.id,
             sourceBillNumber: billNumber,
             narration: 'Round off adjustment',
+          },
+        });
+      }
+
+      // TDS Posting for Purchase
+      if (isPurchaseInvoice && totalTds > 0) {
+        const tdsLedgerName = `TDS Payable - Sec ${tdsSection || '194Q'}`;
+        const tdsLedgerId = await getOrCreateDefaultAccount(tx as any, companyId, tdsLedgerName, 'Duties & Taxes', 'LIABILITY');
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: tdsLedgerId,
+            voucherDate: invoiceDate,
+            debitCreditType: DebitCreditType.CREDIT,
+            amount: glTds,
+            originalCurrency: transactionCurrency,
+            originalAmount: totalTds,
+            exchangeRate: exchangeRate,
+            sourceVoucherType: invoiceType as any,
+            sourceVoucherId: createdInvoice.id,
+            sourceBillNumber: billNumber,
+            narration: `TDS under Sec ${tdsSection || '194Q'} @ ${tdsRate}% for ${billNumber}`,
+          },
+        });
+      }
+
+      // TCS Posting for Sale
+      if (isSalesBook && totalTcs > 0) {
+        const tcsLedgerName = `TCS Payable - Sec ${tcsSection || '206C(1H)'}`;
+        const tcsLedgerId = await getOrCreateDefaultAccount(tx as any, companyId, tcsLedgerName, 'Duties & Taxes', 'LIABILITY');
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: tcsLedgerId,
+            voucherDate: invoiceDate,
+            debitCreditType: DebitCreditType.CREDIT,
+            amount: glTcs,
+            originalCurrency: transactionCurrency,
+            originalAmount: totalTcs,
+            exchangeRate: exchangeRate,
+            sourceVoucherType: invoiceType as any,
+            sourceVoucherId: createdInvoice.id,
+            sourceBillNumber: billNumber,
+            narration: `TCS under Sec ${tcsSection || '206C(1H)'} @ ${tcsRate}% for ${billNumber}`,
           },
         });
       }
@@ -1681,7 +1773,45 @@ export class InvoiceService {
       );
       const taxableTotal = round2(totalTaxable + extrasAdjusted);
       const taxTotal = round2(totalCgst + totalSgst + totalIgst);
-      const rawNet = round2(taxableTotal + taxTotal);
+
+      // ─── TDS & TCS Calculations (Update) ───────────────────
+      let totalTds = 0;
+      let tdsSection: string | null = null;
+      let tdsRate = 0;
+
+      let totalTcs = 0;
+      let tcsSection: string | null = null;
+      let tcsRate = 0;
+
+      if (existingIsPurchase) {
+        const applyTds = data.applyTds === true || (data.applyTds === undefined && (party.tdsApplicable || Number(data.totalTds) > 0 || Number(existing.totalTds) > 0));
+        if (applyTds) {
+          tdsSection = data.tdsSection || (existing as any).tdsSection || party.tdsSection || '194Q';
+          tdsRate = data.tdsRate !== undefined && data.tdsRate !== '' ? Number(data.tdsRate) : (Number((existing as any).tdsRate) || Number(party.tdsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 5.00));
+          if (data.totalTds !== undefined && Number(data.totalTds) > 0) {
+            totalTds = round2(Number(data.totalTds));
+          } else if (tdsRate > 0) {
+            totalTds = round2((taxableTotal * tdsRate) / 100);
+          }
+        }
+      } else {
+        const applyTcs = data.applyTcs === true || (data.applyTcs === undefined && (party.tcsApplicable || Number(data.totalTcs) > 0 || Number(existing.totalTcs) > 0));
+        if (applyTcs) {
+          tcsSection = data.tcsSection || (existing as any).tcsSection || party.tcsSection || '206C(1H)';
+          tcsRate = data.tcsRate !== undefined && data.tcsRate !== '' ? Number(data.tcsRate) : (Number((existing as any).tcsRate) || Number(party.tcsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 1.00));
+          if (data.totalTcs !== undefined && Number(data.totalTcs) > 0) {
+            totalTcs = round2(Number(data.totalTcs));
+          } else if (tcsRate > 0) {
+            const grossForTcs = taxableTotal + taxTotal;
+            totalTcs = round2((grossForTcs * tcsRate) / 100);
+          }
+        }
+      }
+
+      const rawNet = existingIsPurchase
+        ? round2(taxableTotal + taxTotal - totalTds)
+        : round2(taxableTotal + taxTotal + totalTcs);
+
       // Whole rupees for INR (the GST convention); a USD invoice keeps its cents
       // instead of dumping up to half a dollar into Round-off.
       const netAmount = roundNet(rawNet, calcCurrency);
@@ -1774,6 +1904,9 @@ export class InvoiceService {
             roundOff,
             netAmount,
             netAmountAlt,
+            totalTds,
+            tdsSection,
+            tdsRate,
             transactionCurrency,
             exchangeRate,
             outstandingAmount: newOutstanding,
@@ -1814,6 +1947,9 @@ export class InvoiceService {
             roundOff,
             netAmount,
             netAmountAlt,
+            totalTcs,
+            tcsSection,
+            tcsRate,
             transactionCurrency,
             exchangeRate,
             outstandingAmount: newOutstanding,
@@ -1849,10 +1985,14 @@ export class InvoiceService {
       const glSgst = toGl(totalSgst);
       const glIgst = toGl(totalIgst);
       const glRoundOff = toGl(roundOff);
+      const glTds = toGl(totalTds);
+      const glTcs = toGl(totalTcs);
       // The revenue leg is derived as the plug figure rather than converted on
       // its own: rounding every leg independently left USD vouchers up to 0.02
       // out of balance, so a trial balance would never tie exactly.
-      const glTaxableTotal = round2(glNetAmount - glCgst - glSgst - glIgst - glRoundOff);
+      const glTaxableTotal = existingIsPurchase
+        ? round2(glNetAmount + glTds - glCgst - glSgst - glIgst - glRoundOff)
+        : round2(glNetAmount - glTcs - glCgst - glSgst - glIgst - glRoundOff);
 
       // Party Posting
       await tx.generalLedgerEntry.create({
@@ -1973,6 +2113,50 @@ export class InvoiceService {
             sourceVoucherId: id,
             sourceBillNumber: billNumber,
             narration: 'Round off adjustment',
+          },
+        });
+      }
+
+      // TDS Posting for Purchase (Update)
+      if (existingIsPurchase && totalTds > 0) {
+        const tdsLedgerName = `TDS Payable - Sec ${tdsSection || '194Q'}`;
+        const tdsLedgerId = await getOrCreateDefaultAccount(tx as any, companyId, tdsLedgerName, 'Duties & Taxes', 'LIABILITY');
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: tdsLedgerId,
+            voucherDate: invoiceDate,
+            debitCreditType: DebitCreditType.CREDIT,
+            amount: glTds,
+            originalCurrency: transactionCurrency,
+            originalAmount: totalTds,
+            exchangeRate: exchangeRate,
+            sourceVoucherType: invoiceType as any,
+            sourceVoucherId: id,
+            sourceBillNumber: billNumber,
+            narration: `TDS under Sec ${tdsSection || '194Q'} @ ${tdsRate}% for ${billNumber}`,
+          },
+        });
+      }
+
+      // TCS Posting for Sale (Update)
+      if (!existingIsPurchase && totalTcs > 0) {
+        const tcsLedgerName = `TCS Payable - Sec ${tcsSection || '206C(1H)'}`;
+        const tcsLedgerId = await getOrCreateDefaultAccount(tx as any, companyId, tcsLedgerName, 'Duties & Taxes', 'LIABILITY');
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: tcsLedgerId,
+            voucherDate: invoiceDate,
+            debitCreditType: DebitCreditType.CREDIT,
+            amount: glTcs,
+            originalCurrency: transactionCurrency,
+            originalAmount: totalTcs,
+            exchangeRate: exchangeRate,
+            sourceVoucherType: invoiceType as any,
+            sourceVoucherId: id,
+            sourceBillNumber: billNumber,
+            narration: `TCS under Sec ${tcsSection || '206C(1H)'} @ ${tcsRate}% for ${billNumber}`,
           },
         });
       }

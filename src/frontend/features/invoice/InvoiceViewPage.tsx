@@ -240,6 +240,18 @@ export const InvoiceViewPage: React.FC<ViewPageProps> = ({ type }) => {
                   <span>+{currSymbol}{igst.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
                 </div>
               )}
+              {Number(invoice.totalTds || 0) > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-danger)' }}>
+                  <span>Less: TDS (Sec {invoice.tdsSection || '194Q'}{invoice.tdsRate ? ` @ ${invoice.tdsRate}%` : ''}):</span>
+                  <span style={{ fontWeight: 600 }}>-{currSymbol}{Number(invoice.totalTds).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                </div>
+              )}
+              {Number(invoice.totalTcs || 0) > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-success)' }}>
+                  <span>Add: TCS (Sec {invoice.tcsSection || '206C(1H)'}{invoice.tcsRate ? ` @ ${invoice.tcsRate}%` : ''}):</span>
+                  <span style={{ fontWeight: 600 }}>+{currSymbol}{Number(invoice.totalTcs).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                </div>
+              )}
               {roundOffVal !== 0 && (
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-text-secondary)' }}>
                   <span>Round Off:</span>

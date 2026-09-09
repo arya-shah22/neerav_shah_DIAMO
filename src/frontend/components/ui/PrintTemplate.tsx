@@ -514,12 +514,37 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                             {party?.accountName || 'Cash Account'}
                           </td>
                         </tr>
-                        <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
-                          <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Amount</td>
-                          <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700, color: 'var(--color-primary)' }}>
-                            ₹{Number(data.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                          </td>
-                        </tr>
+                        {Number(data.tdsAmount || 0) > 0 ? (
+                          <>
+                            <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
+                              <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Gross Settlement Amount</td>
+                              <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700 }}>
+                                ₹{Number(data.grossSettlementAmount || (Number(data.amount || 0) + Number(data.tdsAmount || 0))).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                            <tr style={{ borderBottom: '1px solid #e2e8f0', color: '#dc2626' }}>
+                              <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>
+                                Less: TDS (Sec {data.tdsSection || '194C'}{data.tdsRate ? ` @ ${data.tdsRate}%` : ''})
+                              </td>
+                              <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700 }}>
+                                -₹{Number(data.tdsAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                            <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
+                              <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Net Disbursed / Received</td>
+                              <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700, color: 'var(--color-primary)' }}>
+                                ₹{Number(data.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                              </td>
+                            </tr>
+                          </>
+                        ) : (
+                          <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
+                            <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Amount</td>
+                            <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700, color: 'var(--color-primary)' }}>
+                              ₹{Number(data.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            </td>
+                          </tr>
+                        )}
                         {data.referenceBillNo && (
                           <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
                             <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Reference Bill Number</td>
@@ -645,6 +670,11 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                                   {cfg.itemTable.showSrNoColumn && <td style={{ padding: isCompact ? '2px' : '6px' }}>{idx + 1}</td>}
                                   <td style={{ padding: isCompact ? '2px' : '6px', fontWeight: 600 }}>
                                     {item.quality?.qualityName || item.qualityName || item.itemName || 'Item'}
+                                    {item.description && (
+                                      <div style={{ fontSize: '0.82em', color: '#475569', fontWeight: 500, marginTop: '2px' }}>
+                                        {item.description}
+                                      </div>
+                                    )}
                                     {cfg.itemTable.showPacketIdColumn && (item.stockPacket?.stockIdNumber || item.packetNo) && (
                                       <div style={{ fontSize: '0.75em', color: '#475569', fontWeight: 400, marginTop: '1px', fontFamily: 'monospace' }}>
                                         Pkt: {item.stockPacket?.stockIdNumber || item.packetNo}
@@ -653,12 +683,14 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                                   </td>
                                   {cfg.itemTable.showHsnColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'center', fontSize: '0.85em' }}>{item.hsnCode || item.hsnNumber || '—'}</td>}
                                   {cfg.itemTable.showQuantityColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{Number(item.quantity || 0) > 0 ? Number(item.quantity).toFixed(2) : '—'}</td>}
-                                  {cfg.itemTable.showPurityColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{Number(item.carats || 0).toFixed(2)}</td>}
+                                  {cfg.itemTable.showPurityColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{Number(item.carats || 0) > 0 ? Number(item.carats).toFixed(2) : '—'}</td>}
                                   <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>
                                     {item.pieces === 0 || item.pieces === null || item.pieces === undefined ? '—' : item.pieces}
                                   </td>
                                   <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>
-                                    {isDocUsd ? `$${itemRate.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : `₹${itemRate.toLocaleString('en-IN')}`}
+                                    {itemRate > 0
+                                      ? (isDocUsd ? `$${itemRate.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : `₹${itemRate.toLocaleString('en-IN')}`)
+                                      : (item.rateLabel || '—')}
                                   </td>
                                   {cfg.itemTable.showDiscountColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{item.discountPercent || 0}%</td>}
                                   <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right', fontWeight: 700 }}>
@@ -807,10 +839,36 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                                     <span style={{ fontWeight: 600, color: '#0f172a' }}>+{currSym}{igstAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
                                   </div>
                                 )}
+                                {(() => {
+                                  const tdsAmt = Number(data.totalTds || data.tdsAmount || data.contractorTdsAmount || 0);
+                                  const tdsSec = data.tdsSection || data.contractorTdsSection || '194Q';
+                                  const tdsRateVal = data.tdsRate !== undefined ? Number(data.tdsRate) : (data.contractorTdsRate !== undefined ? Number(data.contractorTdsRate) : null);
+
+                                  const tcsAmt = Number(data.totalTcs || data.tcsAmount || 0);
+                                  const tcsSec = data.tcsSection || '206C(1H)';
+                                  const tcsRateVal = data.tcsRate !== undefined ? Number(data.tcsRate) : null;
+
+                                  return (
+                                    <>
+                                      {tdsAmt > 0 && (
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', color: '#dc2626' }}>
+                                          <span>Less: TDS (Sec {tdsSec}{tdsRateVal !== null ? ` @ ${tdsRateVal}%` : ''}):</span>
+                                          <span style={{ fontWeight: 600 }}>-{currSym}{tdsAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                                        </div>
+                                      )}
+                                      {tcsAmt > 0 && (
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', color: '#16a34a' }}>
+                                          <span>Add: TCS (Sec {tcsSec}{tcsRateVal !== null ? ` @ ${tcsRateVal}%` : ''}):</span>
+                                          <span style={{ fontWeight: 600 }}>+{currSym}{tcsAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                                        </div>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                                 {roundOffAmt !== 0 && (
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', color: '#64748b' }}>
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569', fontWeight: 600 }}>
                                     <span>Round Off:</span>
-                                    <span>{roundOffAmt >= 0 ? '+' : ''}{currSym}{roundOffAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                                    <span>{roundOffAmt >= 0 ? '+' : '-'}{currSym}{Math.abs(roundOffAmt).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
                                   </div>
                                 )}
                                 <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1.5px solid #000', paddingTop: '3px', marginTop: '2px', fontSize: '1.08em', fontWeight: 800, color: '#000' }}>
