@@ -1,7 +1,9 @@
-import React from 'react';
-import { Printer, X } from 'lucide-react';
+import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Printer, Download, X, Loader2 } from 'lucide-react';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Button } from './Button';
+import { useToast } from './Toast';
 import { IPrintLayoutConfig, mergeWithDefaults } from '../../../shared/types/print-template.types';
 
 const isValidImageSrc = (src: any): src is string => {
@@ -17,8 +19,11 @@ interface PrintTemplateProps {
 }
 
 export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClose, layoutConfig: rawConfig }) => {
+  const { showToast } = useToast();
   const { activeCompany } = useActiveCompany();
   const cfg = mergeWithDefaults(rawConfig || null);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [isPrinting, setIsPrinting] = useState(false);
 
   // Resolve custom declarations and terms from bill items' qualities if configured
   const qualityDeclarations = Array.from(
@@ -141,8 +146,16 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
   // Config-driven layout variables
   const fontSizeMap = { small: '10px', medium: '12px', large: '14px' } as const;
   const marginMap = { tight: '10mm', normal: '20mm', wide: '30mm' } as const;
+  const compactMarginMap = { tight: '4mm', normal: '6mm', wide: '10mm' } as const;
   const baseFontSize = fontSizeMap[cfg.pageSettings.fontSize] || '12px';
-  const pageMargin = marginMap[cfg.pageSettings.margins] || '20mm';
+
+  const selectedSize = cfg.pageSettings.paperSize || 'A4';
+  const selectedOrientation = cfg.pageSettings.orientation || 'portrait';
+  const isA5 = selectedSize === 'A5';
+  const isLandscape = selectedOrientation === 'landscape';
+  const isTwinLayout = cfg.pageSettings.layoutMode === 'SIDE_BY_SIDE_TWIN';
+  const isCompact = isA5 || (isTwinLayout && isLandscape);
+  const pageMargin = isCompact ? (compactMarginMap[cfg.pageSettings.margins] || '6mm') : (marginMap[cfg.pageSettings.margins] || '20mm');
   const pageBorder = cfg.pageSettings.showPageBorder ? '3px double #000' : 'none';
 
   // Paper size and orientation dimensions
@@ -152,12 +165,61 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
     LETTER: { portrait: { width: '216mm', minHeight: '279mm' }, landscape: { width: '279mm', minHeight: '216mm' } },
   };
 
-  const selectedSize = cfg.pageSettings.paperSize || 'A4';
-  const selectedOrientation = cfg.pageSettings.orientation || 'portrait';
   const sheetDimensions = paperSizeMap[selectedSize]?.[selectedOrientation] || paperSizeMap.A4.portrait;
-  const isTwinLayout = cfg.pageSettings.layoutMode === 'SIDE_BY_SIDE_TWIN';
 
-  return (
+  const handlePrint = async () => {
+    try {
+      setIsPrinting(true);
+      if (window.api && typeof window.api.invoke === 'function') {
+        const res: any = await window.api.invoke('system:print-document', {
+          pageSize: selectedSize,
+          landscape: selectedOrientation === 'landscape',
+        });
+        if (res && res.error && !res.cancelled) {
+          showToast(`Print error: ${res.error}`, 'error');
+        }
+      } else {
+        window.print();
+      }
+    } catch (err: any) {
+      window.print();
+    } finally {
+      setIsPrinting(false);
+    }
+  };
+
+  const handleDownloadPdf = async () => {
+    try {
+      setIsExportingPdf(true);
+      const title = getDocTitle().replace(/[^a-zA-Z0-9_-]/g, '_');
+      const voucherNum = (data?.voucherNumber || data?.invoiceNumber || 'Document').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const filename = `${title}_${voucherNum}.pdf`;
+
+      if (window.api && typeof window.api.invoke === 'function') {
+        const res: any = await window.api.invoke('system:print-to-pdf', {
+          filename,
+          pageSize: selectedSize,
+          landscape: selectedOrientation === 'landscape',
+          margins: { marginType: 'none' },
+          preferCSSPageSize: true,
+        });
+
+        if (res?.success) {
+          showToast('PDF downloaded successfully', 'success');
+        } else if (res?.error && res.error !== 'Cancelled') {
+          showToast(`Failed to export PDF: ${res.error}`, 'error');
+        }
+      } else {
+        window.print();
+      }
+    } catch (err: any) {
+      showToast(`PDF export error: ${err.message || err}`, 'error');
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  return createPortal(
     <div className="print-modal-overlay" style={{
       position: 'fixed',
       top: 0,
@@ -169,7 +231,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
       flexDirection: 'column',
       alignItems: 'center',
       justifyContent: 'flex-start',
-      zIndex: 9999,
+      zIndex: 99999,
       padding: '40px 20px',
       overflowY: 'auto'
     }}>
@@ -180,23 +242,30 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
             size: ${selectedSize} ${selectedOrientation};
             margin: 0;
           }
-          body * {
-            visibility: hidden !important;
+          body {
+            margin: 0 !important;
+            padding: 0 !important;
+            background: #ffffff !important;
           }
-          .print-modal-overlay, .print-modal-overlay * {
-            visibility: visible !important;
+          body > *:not(.print-modal-overlay) {
+            display: none !important;
+          }
+          .print-no-display {
+            display: none !important;
           }
           .print-modal-overlay {
-            position: absolute !important;
+            display: block !important;
+            position: static !important;
             left: 0 !important;
             top: 0 !important;
+            right: auto !important;
+            bottom: auto !important;
             width: 100% !important;
             height: auto !important;
             background: none !important;
             padding: 0 !important;
-          }
-          .print-no-display {
-            display: none !important;
+            margin: 0 !important;
+            overflow: visible !important;
           }
           .print-container {
             border: none !important;
@@ -209,6 +278,26 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
             min-height: auto !important;
             height: auto !important;
             border-radius: 0 !important;
+            overflow: visible !important;
+            box-sizing: border-box !important;
+            ${isCompact ? `
+              page-break-inside: avoid !important;
+              break-inside: avoid !important;
+              page-break-after: avoid !important;
+              break-after: avoid !important;
+            ` : ''}
+          }
+          .print-copy-slip {
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
+            box-sizing: border-box !important;
+          }
+          table, tr, td, th {
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
+          }
+          .print-container * {
+            overflow: visible !important;
           }
         }
       ` }} />
@@ -230,8 +319,25 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
           Print Preview — {selectedSize} {selectedOrientation.toUpperCase()} {isTwinLayout ? '(Side-by-Side Twin Copy)' : ''}
         </span>
         <div style={{ display: 'flex', gap: '8px' }}>
-          <Button variant="primary" size="sm" onClick={() => window.print()} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <Printer size={14} /> Print Document
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleDownloadPdf}
+            disabled={isExportingPdf}
+            style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+          >
+            {isExportingPdf ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+            Download PDF
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={handlePrint}
+            disabled={isPrinting}
+            style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+          >
+            {isPrinting ? <Loader2 size={14} className="animate-spin" /> : <Printer size={14} />}
+            Print Document
           </Button>
           <Button variant="ghost" size="sm" onClick={onClose} style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#cbd5e1' }}>
             <X size={14} /> Close
@@ -251,29 +357,27 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
         display: 'flex',
         flexDirection: isTwinLayout ? 'row' : 'column',
         justifyContent: isTwinLayout ? 'space-between' : 'flex-start',
-        gap: isTwinLayout ? '16px' : '24px',
+        gap: isCompact ? '8px' : isTwinLayout ? '16px' : '24px',
         border: pageBorder !== 'none' ? pageBorder : '1px solid #cbd5e1',
         fontFamily: 'system-ui, -apple-system, sans-serif',
         fontSize: isTwinLayout ? `calc(${baseFontSize} - 1px)` : baseFontSize,
         position: 'relative',
       }}>
         {(() => {
-          const isA5 = cfg.pageSettings.paperSize === 'A5';
-          const isLandscape = cfg.pageSettings.orientation === 'landscape';
-          const isCompact = isA5 || (isTwinLayout && isLandscape);
-
           const renderSingleVoucherCopy = (copyTitle: string) => (
-            <div style={{
+            <div className="print-copy-slip" style={{
               width: isTwinLayout ? '48.5%' : '100%',
               display: 'flex',
               flexDirection: 'column',
-              gap: isCompact ? '6px' : isTwinLayout ? '12px' : '20px',
-              padding: isTwinLayout ? (isCompact ? '6px' : '12px') : '0',
+              gap: isCompact ? '4px' : isTwinLayout ? '12px' : '20px',
+              padding: isTwinLayout ? (isCompact ? '4px 6px' : '12px') : '0',
               border: isTwinLayout ? '1px solid #cbd5e1' : 'none',
               borderRadius: isTwinLayout ? '6px' : '0',
               boxSizing: 'border-box',
               position: 'relative',
               overflow: 'hidden',
+              pageBreakInside: 'avoid',
+              breakInside: 'avoid',
               zIndex: 2,
             }}>
               {/* Individual Slip Watermark Overlay */}
@@ -319,34 +423,34 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
 
               {/* Company Letterhead */}
               <div style={{
-                display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #000', paddingBottom: isCompact ? '4px' : '12px',
+                display: 'flex', justifyContent: 'space-between', borderBottom: '2px solid #000', paddingBottom: isCompact ? '2px' : '12px',
                 ...(cfg.header.headerAlignment === 'center' ? { flexDirection: 'column' as const, alignItems: 'center', textAlign: 'center' as const } : {}),
               }}>
-                <div style={{ display: 'flex', gap: isCompact ? '6px' : '12px', alignItems: 'center', ...(cfg.header.headerAlignment === 'center' ? { flexDirection: 'column' as const } : {}) }}>
+                <div style={{ display: 'flex', gap: isCompact ? '4px' : '12px', alignItems: 'center', ...(cfg.header.headerAlignment === 'center' ? { flexDirection: 'column' as const } : {}) }}>
                   {cfg.header.showCompanyLogo && isValidImageSrc(cfg.header.logoPath || activeCompany?.logoPath) && (
                     <img
                       src={cfg.header.logoPath || activeCompany?.logoPath || undefined}
                       alt="Company Logo"
                       style={{
-                        maxHeight: isCompact ? (isTwinLayout ? '24px' : '35px') : isTwinLayout ? '40px' : '60px',
+                        maxHeight: isCompact ? (isTwinLayout ? '20px' : '35px') : isTwinLayout ? '40px' : '60px',
                         maxWidth: '120px',
                         objectFit: 'contain',
-                        marginBottom: cfg.header.headerAlignment === 'center' ? (isCompact ? '4px' : '8px') : 0
+                        marginBottom: cfg.header.headerAlignment === 'center' ? (isCompact ? '2px' : '8px') : 0
                       }}
                     />
                   )}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: isCompact ? '3px' : '6px', ...(cfg.header.headerAlignment === 'center' ? { alignItems: 'center', textAlign: 'center' } : {}) }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: isCompact ? '1px' : '6px', ...(cfg.header.headerAlignment === 'center' ? { alignItems: 'center', textAlign: 'center' } : {}) }}>
                     {cfg.header.showCompanyName && (
-                      <h1 style={{ fontSize: isCompact ? (isTwinLayout ? '0.95em' : '1.2em') : isTwinLayout ? '1.3em' : '1.8em', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.5px', margin: 0, marginBottom: isCompact ? '3px' : '6px' }}>
+                      <h1 style={{ fontSize: isCompact ? (isTwinLayout ? '0.92em' : '1.2em') : isTwinLayout ? '1.3em' : '1.8em', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.5px', margin: 0, marginBottom: isCompact ? '1px' : '6px', lineHeight: 1.2 }}>
                         {activeCompany?.companyName || 'DIAMO ERP'}
                       </h1>
                     )}
                     {cfg.header.showAddress && (
-                      <span style={{ fontSize: isCompact ? '0.68em' : '0.85em', color: '#475569', lineHeight: 1.45 }}>
+                      <span style={{ fontSize: isCompact ? '0.65em' : '0.85em', color: '#475569', lineHeight: 1.3 }}>
                         {activeCompany?.addressLine1 || 'Surat, Gujarat, India'} {activeCompany?.addressLine2 || ''}
                       </span>
                     )}
-                    <span style={{ fontSize: isCompact ? '0.68em' : '0.85em', color: '#475569', lineHeight: 1.45 }}>
+                    <span style={{ fontSize: isCompact ? '0.65em' : '0.85em', color: '#475569', lineHeight: 1.3 }}>
                       {cfg.header.showGstin && `GSTIN: ${activeCompany?.gstinNumber || '24AAAAA0000A1Z0'}`}
                       {cfg.header.showGstin && cfg.header.showPan && ' | '}
                       {cfg.header.showPan && `PAN: ${activeCompany?.panNumber || 'AAAAA0000A'}`}
@@ -380,17 +484,17 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
               )}
 
               {/* Party Details & Document Meta */}
-              <div style={{ display: 'grid', gridTemplateColumns: cfg.party.showShippingAddress || cfg.party.showTransportDetails ? (isCompact ? '1fr 1fr' : '1fr 1fr 1fr') : isTwinLayout ? '1.2fr 1fr' : '1.5fr 1fr', gap: isCompact ? '4px' : '10px', fontSize: isCompact ? '0.75em' : '0.9em' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: cfg.party.showShippingAddress || cfg.party.showTransportDetails ? (isCompact ? '1fr 1fr' : '1fr 1fr 1fr') : isTwinLayout ? '1.2fr 1fr' : '1.5fr 1fr', gap: isCompact ? '4px' : '10px', fontSize: isCompact ? '0.72em' : '0.9em' }}>
                 {cfg.party.showBillingAddress && (
-                  <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '4px 6px' : '8px', borderRadius: '4px' }}>
-                    <h3 style={{ margin: '0 0 1px 0', fontSize: isCompact ? '0.7em' : '0.85em', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
+                  <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '3px 5px' : '8px', borderRadius: '4px' }}>
+                    <h3 style={{ margin: '0 0 1px 0', fontSize: isCompact ? '0.68em' : '0.85em', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
                       Party / Client
                     </h3>
-                    <div style={{ fontWeight: 700, fontSize: isCompact ? '0.85em' : '1em' }}>
+                    <div style={{ fontWeight: 700, fontSize: isCompact ? '0.85em' : '1em', lineHeight: 1.2 }}>
                       {party?.accountName || 'Cash Account'}
                     </div>
                     {party && (
-                      <div style={{ color: '#334155', fontSize: '0.75em', lineHeight: '1.2' }}>
+                      <div style={{ color: '#334155', fontSize: '0.72em', lineHeight: '1.2' }}>
                         {cfg.party.showPartyGstin && party.gstinNumber && <div>GSTIN: {party.gstinNumber}</div>}
                         {party.addressLine1 && <div>{party.addressLine1} {party.addressLine2 || ''}</div>}
                         {party.city && <div>{party.city}, {party.stateCode || ''}</div>}
@@ -401,22 +505,22 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                 )}
 
                 {cfg.party.showShippingAddress && (
-                  <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '4px 6px' : '8px', borderRadius: '4px' }}>
-                    <h3 style={{ margin: '0 0 1px 0', fontSize: isCompact ? '0.7em' : '0.85em', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
+                  <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '3px 5px' : '8px', borderRadius: '4px' }}>
+                    <h3 style={{ margin: '0 0 1px 0', fontSize: isCompact ? '0.68em' : '0.85em', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
                       Shipped To
                     </h3>
-                    <div style={{ color: '#334155', fontSize: '0.75em', lineHeight: '1.2' }}>
+                    <div style={{ color: '#334155', fontSize: '0.72em', lineHeight: '1.2' }}>
                       <div>{data.shippingAddress || party?.addressLine1 || 'Same as Billing'}</div>
                     </div>
                   </div>
                 )}
 
                 {cfg.party.showTransportDetails && (
-                  <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '4px 6px' : '8px', borderRadius: '4px' }}>
-                    <h3 style={{ margin: '0 0 1px 0', fontSize: isCompact ? '0.7em' : '0.85em', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
+                  <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '3px 5px' : '8px', borderRadius: '4px' }}>
+                    <h3 style={{ margin: '0 0 1px 0', fontSize: isCompact ? '0.68em' : '0.85em', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
                       Transport
                     </h3>
-                    <div style={{ color: '#334155', fontSize: '0.75em', lineHeight: '1.2' }}>
+                    <div style={{ color: '#334155', fontSize: '0.72em', lineHeight: '1.2' }}>
                       {data.transporterName && <div>Transporter: {data.transporterName}</div>}
                       {data.lrNumber && <div>LR: {data.lrNumber}</div>}
                       {data.vehicleNumber && <div>Vehicle: {data.vehicleNumber}</div>}
@@ -424,7 +528,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                   </div>
                 )}
 
-                <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '4px 6px' : '8px', borderRadius: '4px', fontSize: isCompact ? '0.75em' : '0.85em' }}>
+                <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '3px 5px' : '8px', borderRadius: '4px', fontSize: isCompact ? '0.72em' : '0.85em' }}>
                   <div><strong>VOUCHER NO:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{data.voucherNumber || data.invoiceNumber || '—'}</span></div>
                   <div style={{ marginTop: '1px' }}><strong>DATE:</strong> {data.voucherDate || data.invoiceDate ? new Date(data.voucherDate || data.invoiceDate).toLocaleDateString('en-IN') : new Date().toLocaleDateString('en-IN')}</div>
                   {data.expectedReturnDate && (
@@ -434,7 +538,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
               </div>
 
               {/* Items Table */}
-              <div style={{ flex: 1, overflow: 'hidden' }}>
+              <div style={{ flex: isCompact ? 'none' : 1, overflow: 'hidden' }}>
                 {type === 'LOAN' ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: isCompact ? '0.78em' : '0.95em' }}>
@@ -649,15 +753,15 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                         <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: isCompact ? '0.72em' : '0.9em' }}>
                           <thead>
                             <tr style={{ background: '#f8fafc', borderBottom: '2px solid #000' }}>
-                              {cfg.itemTable.showSrNoColumn && <th style={{ padding: isCompact ? '2px' : '6px', textAlign: 'left' }}>#</th>}
-                              <th style={{ padding: isCompact ? '2px' : '6px', textAlign: 'left' }}>Item / Quality</th>
-                              {cfg.itemTable.showHsnColumn && <th style={{ padding: isCompact ? '2px' : '6px', textAlign: 'center' }}>HSN</th>}
-                              {cfg.itemTable.showQuantityColumn && <th style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>Qty</th>}
-                              {cfg.itemTable.showPurityColumn && <th style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>Carats</th>}
-                              <th style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>Pcs</th>
-                              <th style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>Rate ({isDocUsd ? '$' : '₹'})</th>
-                              {cfg.itemTable.showDiscountColumn && <th style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>Disc %</th>}
-                              <th style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>Amount ({isDocUsd ? '$' : '₹'})</th>
+                              {cfg.itemTable.showSrNoColumn && <th style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'left' }}>#</th>}
+                              <th style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'left' }}>Item / Quality</th>
+                              {cfg.itemTable.showHsnColumn && <th style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'center' }}>HSN</th>}
+                              {cfg.itemTable.showQuantityColumn && <th style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>Qty</th>}
+                              {cfg.itemTable.showPurityColumn && <th style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>Carats</th>}
+                              <th style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>Pcs</th>
+                              <th style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>Rate ({isDocUsd ? '$' : '₹'})</th>
+                              {cfg.itemTable.showDiscountColumn && <th style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>Disc %</th>}
+                              <th style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>Amount ({isDocUsd ? '$' : '₹'})</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -667,8 +771,8 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
 
                               return (
                                 <tr key={idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                                  {cfg.itemTable.showSrNoColumn && <td style={{ padding: isCompact ? '2px' : '6px' }}>{idx + 1}</td>}
-                                  <td style={{ padding: isCompact ? '2px' : '6px', fontWeight: 600 }}>
+                                  {cfg.itemTable.showSrNoColumn && <td style={{ padding: isCompact ? '1.5px 3px' : '6px' }}>{idx + 1}</td>}
+                                  <td style={{ padding: isCompact ? '1.5px 3px' : '6px', fontWeight: 600 }}>
                                     {item.quality?.qualityName || item.qualityName || item.itemName || 'Item'}
                                     {item.description && (
                                       <div style={{ fontSize: '0.82em', color: '#475569', fontWeight: 500, marginTop: '2px' }}>
@@ -681,19 +785,19 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                                       </div>
                                     )}
                                   </td>
-                                  {cfg.itemTable.showHsnColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'center', fontSize: '0.85em' }}>{item.hsnCode || item.hsnNumber || '—'}</td>}
-                                  {cfg.itemTable.showQuantityColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{Number(item.quantity || 0) > 0 ? Number(item.quantity).toFixed(2) : '—'}</td>}
-                                  {cfg.itemTable.showPurityColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{Number(item.carats || 0) > 0 ? Number(item.carats).toFixed(2) : '—'}</td>}
-                                  <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>
+                                  {cfg.itemTable.showHsnColumn && <td style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'center', fontSize: '0.85em' }}>{item.hsnCode || item.hsnNumber || '—'}</td>}
+                                  {cfg.itemTable.showQuantityColumn && <td style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>{Number(item.quantity || 0) > 0 ? Number(item.quantity).toFixed(2) : '—'}</td>}
+                                  {cfg.itemTable.showPurityColumn && <td style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>{Number(item.carats || 0) > 0 ? Number(item.carats).toFixed(2) : '—'}</td>}
+                                  <td style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>
                                     {item.pieces === 0 || item.pieces === null || item.pieces === undefined ? '—' : item.pieces}
                                   </td>
-                                  <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>
+                                  <td style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>
                                     {itemRate > 0
                                       ? (isDocUsd ? `$${itemRate.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : `₹${itemRate.toLocaleString('en-IN')}`)
                                       : (item.rateLabel || '—')}
                                   </td>
-                                  {cfg.itemTable.showDiscountColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{item.discountPercent || 0}%</td>}
-                                  <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right', fontWeight: 700 }}>
+                                  {cfg.itemTable.showDiscountColumn && <td style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right' }}>{item.discountPercent || 0}%</td>}
+                                  <td style={{ padding: isCompact ? '1.5px 3px' : '6px', textAlign: 'right', fontWeight: 700 }}>
                                     {isDocUsd ? `$${itemAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : `₹${itemAmt.toLocaleString('en-IN')}`}
                                   </td>
                                 </tr>
@@ -776,17 +880,17 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                           const taxableVal = Math.round((grossTotal - totalDisc) * 100) / 100;
 
                           return (
-                            <div style={{ borderTop: '2px solid #000', paddingTop: isCompact ? '4px' : '8px', marginTop: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px', fontSize: isCompact ? '0.75em' : '0.88em' }}>
+                            <div style={{ borderTop: '1.5px solid #000', paddingTop: isCompact ? '2px' : '8px', marginTop: isCompact ? '3px' : '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: isCompact ? '8px' : '16px', fontSize: isCompact ? '0.72em' : '0.88em' }}>
                               {/* Left Side: Summary Meta & Words */}
-                              <div style={{ flex: 1, color: '#334155', display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                              <div style={{ flex: 1, color: '#334155', display: 'flex', flexDirection: 'column', gap: isCompact ? '1px' : '3px' }}>
                                 {(totalCarats > 0 || totalPieces > 0) && (
-                                  <div style={{ fontWeight: 600, color: '#0f172a', marginBottom: '2px' }}>
+                                  <div style={{ fontWeight: 600, color: '#0f172a', marginBottom: isCompact ? '1px' : '2px' }}>
                                     {totalCarats > 0 && <span>Total Carats: <strong>{totalCarats.toFixed(3)} ct</strong></span>}
                                     {totalCarats > 0 && totalPieces > 0 && <span style={{ margin: '0 6px' }}>|</span>}
                                     {totalPieces > 0 && <span>Total Pieces: <strong>{totalPieces}</strong></span>}
                                   </div>
                                 )}
-                                <div style={{ fontSize: '0.92em', fontWeight: 500 }}>
+                                <div style={{ fontSize: '0.92em', fontWeight: 500, lineHeight: 1.2 }}>
                                   <strong>Amount in Words:</strong> {numberToWords(finalAmt, isDocUsd ? 'USD' : 'INR')}
                                 </div>
                                 {isDocUsd && (
@@ -802,7 +906,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                               </div>
 
                               {/* Right Side: Financial Breakdown */}
-                              <div style={{ minWidth: isCompact ? '170px' : '230px', display: 'flex', flexDirection: 'column', gap: '2px', textAlign: 'right' }}>
+                              <div style={{ minWidth: isCompact ? '140px' : '230px', display: 'flex', flexDirection: 'column', gap: isCompact ? '1px' : '2px', textAlign: 'right' }}>
                                 {(hasDisc || hasTax || roundOffAmt !== 0) && (
                                   <div style={{ display: 'flex', justifyContent: 'space-between', color: '#475569' }}>
                                     <span>Gross Amount:</span>
@@ -961,13 +1065,13 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
 
               {/* Signatures */}
               {cfg.footer.showSignatureBlock && (
-                <div style={{ marginTop: 'auto', paddingTop: isCompact ? '6px' : '20px' }}>
+                <div style={{ marginTop: isCompact ? '4px' : 'auto', paddingTop: isCompact ? '3px' : '20px' }}>
                   {chunkSignatures(cfg.footer.signatures || [], cfg.footer.signatureCount || 3).map((rowSigs, rowIdx) => (
-                    <div key={rowIdx} style={{ display: 'flex', justifyContent: 'center', gap: isCompact ? '12px' : isTwinLayout ? '20px' : '50px', marginTop: rowIdx > 0 ? (isCompact ? '4px' : '16px') : '0' }}>
+                    <div key={rowIdx} style={{ display: 'flex', justifyContent: 'center', gap: isCompact ? '12px' : isTwinLayout ? '20px' : '50px', marginTop: rowIdx > 0 ? (isCompact ? '2px' : '16px') : '0' }}>
                       {rowSigs.map((label, idx) => (
-                        <div key={idx} style={{ width: isCompact ? (isTwinLayout ? '80px' : '100px') : (isTwinLayout ? '110px' : '150px'), textAlign: 'center' }}>
-                          <div style={{ height: isCompact ? '14px' : isTwinLayout ? '28px' : '45px' }} />
-                          <div style={{ borderTop: '1px dashed #64748b', paddingTop: '2px', fontSize: isCompact ? '0.7em' : '0.85em', fontWeight: 600, color: '#334155' }}>
+                        <div key={idx} style={{ width: isCompact ? (isTwinLayout ? '75px' : '100px') : (isTwinLayout ? '110px' : '150px'), textAlign: 'center' }}>
+                          <div style={{ height: isCompact ? '10px' : isTwinLayout ? '28px' : '45px' }} />
+                          <div style={{ borderTop: '1px dashed #64748b', paddingTop: '1px', fontSize: isCompact ? '0.68em' : '0.85em', fontWeight: 600, color: '#334155' }}>
                             {label || `Signatory ${rowIdx * 3 + idx + 1}`}
                           </div>
                         </div>
@@ -991,6 +1095,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
           return renderSingleVoucherCopy('ORIGINAL');
         })()}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

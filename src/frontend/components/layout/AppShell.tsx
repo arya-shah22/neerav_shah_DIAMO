@@ -98,12 +98,15 @@ export const AppShell: React.FC = () => {
             display: block !important;
             }
           main.content-area {
+            contain: none !important;
+            will-change: auto !important;
             padding: 0 !important;
             margin: 0 !important;
             background: transparent !important;
             overflow: visible !important;
             width: 100% !important;
             height: auto !important;
+            max-height: none !important;
           }
           body, html {
             background: #ffffff !important;

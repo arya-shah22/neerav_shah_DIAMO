@@ -16,6 +16,12 @@ export interface IReleaseNote {
 
 export const RELEASE_NOTES: IReleaseNote[] = [
   {
+    version: 'v1.0.12',
+    date: '2026-09-10',
+    description:
+      'Print Engine & Compact Layout Optimization Suite: Added React Portal DOM isolation for document print preview modals to prevent underlying application layout space from causing page overflow; implemented native single-page fitting for A5 Landscape Side-by-Side Twin Copy templates (including Jhanghad Trading, Job Work, and Sales/Purchase Orders) and all compact voucher prints; added dedicated one-click "Download PDF" toolbar action honoring custom paper sizes and orientation; integrated Electron native print dialog IPC handler with pre-configured A5/A4 page sizes, landscape orientation, and zero-margin hardware pass-through.',
+  },
+  {
     version: 'v1.0.11',
     date: '2026-09-09',
     description:
