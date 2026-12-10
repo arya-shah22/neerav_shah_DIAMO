@@ -11,12 +11,96 @@ export type ExportPreset = 'DIAMO' | 'RAPNET' | 'VDB' | 'NIVODA';
 export type FileType = 'CSV' | 'XLSX';
 
 /**
- * Format helper for numbers / decimals
+ * Format helper for numbers / decimals. Returns a real number (rounded) so the
+ * XLSX cells are numeric and Excel can sum/sort them (EXP-09).
  */
-function fmtNum(val: unknown, decimals: number = 2): string {
+function fmtNum(val: unknown, decimals: number = 2): number | '' {
   if (val === null || val === undefined || val === '') return '';
   const num = Number(val);
-  return isNaN(num) ? '' : num.toFixed(decimals);
+  return isNaN(num) ? '' : Number(num.toFixed(decimals));
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** YYYY-MM-DD from a stored calendar date (no time part, EXP-07). */
+function fmtDate(val: unknown): string {
+  if (!val) return '';
+  const str = String(val);
+  return /^\d{4}-\d{2}-\d{2}/.test(str) ? str.slice(0, 10) : str;
+}
+
+/** Local (not UTC) date stamp for file names (EXP-02). */
+function localDateStamp(d = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function costCurrencyOf(p: IStockPacket): 'USD' | 'INR' {
+  return ((p.costCurrency || (p as any).originalCurrency) === 'USD' ? 'USD' : 'INR');
+}
+
+/**
+ * Cost/ct and total that agree with each other (EXP-05): a packet saved with
+ * only a total gets its cost/ct derived, one saved with only cost/ct gets its
+ * total, so the export never shows "33,548.39 /ct, total 0.00".
+ */
+function consistentCost(p: IStockPacket): { perCarat: number; total: number; perCaratInr: number; totalInr: number } {
+  const carats = Number(p.caratWeight) || 0;
+  let perCarat = Number(p.costPerCarat) || 0;
+  let total = Number(p.totalCost) || 0;
+  if (perCarat > 0 && carats > 0) total = round2(perCarat * carats);
+  else if (perCarat === 0 && total > 0 && carats > 0) perCarat = round2(total / carats);
+  const rate = costCurrencyOf(p) === 'USD' ? (Number(p.costExchangeRate) || 0) : 1;
+  const perCaratInr = p.costPerCaratInr != null && Number(p.costPerCaratInr) > 0
+    ? Number(p.costPerCaratInr)
+    : round2(perCarat * rate);
+  return { perCarat, total, perCaratInr, totalInr: carats > 0 ? round2(perCaratInr * carats) : round2(total * rate) };
+}
+
+/** Marketplace asking price in USD; an INR target is converted, never relabelled as $. */
+function targetUsdPerCarat(p: IStockPacket, usdRate?: number): number | '' {
+  if (p.targetSaleRate == null || p.targetSaleRate === ('' as any)) return '';
+  const rate = Number(p.targetSaleRate);
+  if (!Number.isFinite(rate)) return '';
+  if (p.targetSaleRateCurrency === 'INR') {
+    const fx = Number(p.costExchangeRate) > 1 ? Number(p.costExchangeRate) : (usdRate && usdRate > 1 ? usdRate : 0);
+    return fx > 0 ? round2(rate / fx) : '';
+  }
+  return round2(rate);
+}
+
+/** Marketplace availability text: HOLD stays HOLD, everything listed is otherwise available. */
+function marketplaceAvailability(p: IStockPacket): string {
+  if (p.currentStatus === 'HOLD') return 'HOLD';
+  return fmtStr(p.availability) || 'AVAILABLE';
+}
+
+/** Only stock that can actually be sold goes to RapNet / VDB / Nivoda (EXP-03 / EXP-06). */
+const MARKETPLACE_STATUSES = ['AVAILABLE', 'HOLD'];
+
+export function isMarketplaceListable(p: IStockPacket): boolean {
+  return MARKETPLACE_STATUSES.includes(p.currentStatus) && Number(p.caratWeight) > 0;
+}
+
+export interface ExportPreview {
+  /** Packets that will be written. */
+  packets: IStockPacket[];
+  /** Packets left out because they are sold / processed / returned / etc. */
+  excludedCount: number;
+  /** Stock IDs without a Shape (a mandatory marketplace field, EXP-10). */
+  missingShape: string[];
+}
+
+export function prepareStockExport(packets: IStockPacket[], preset: ExportPreset): ExportPreview {
+  if (preset === 'DIAMO') {
+    return { packets, excludedCount: 0, missingShape: [] };
+  }
+  const listable = packets.filter(isMarketplaceListable);
+  return {
+    packets: listable,
+    excludedCount: packets.length - listable.length,
+    missingShape: listable.filter((p) => !fmtStr(p.shape)).map((p) => p.stockIdNumber),
+  };
 }
 
 /**
@@ -30,7 +114,11 @@ function fmtStr(val: unknown): string {
 // ── DIAMO STANDARD HEADERS & MAPPINGS ─────────────────────────────
 const DIAMO_HEADERS = [
   'Stock ID', 'Quality', 'Category', 'Shape', 'Carat Weight', 'Piece Count', 'Color', 'Clarity',
-  'Cut', 'Polish', 'Symmetry', 'Cost (₹/ct)', 'Total Cost (₹)', 'Target Sale Rate ($/ct)',
+  'Cut', 'Polish', 'Symmetry',
+  // Cost columns are in the packet's own Currency; the INR columns are the
+  // same cost converted at the packet's Exchange Rate (EXP-04).
+  'Currency', 'Exchange Rate', 'Cost (/ct)', 'Total Cost', 'Cost INR (₹/ct)', 'Total Cost INR (₹)',
+  'Target Currency', 'Target Sale Rate (/ct)',
   'Measurements', 'Length (mm)', 'Width (mm)', 'Depth (mm)', 'Total Depth %', 'Table %',
   'Fluorescence Intensity', 'Fluorescence Color', 'Rap Price ($/ct)', 'Rap Discount %',
   'Crown Angle', 'Crown Height', 'Pavilion Angle', 'Pavilion Depth', 'Girdle %',
@@ -47,6 +135,8 @@ const DIAMO_HEADERS = [
 ];
 
 function mapDiamoRow(p: IStockPacket): Record<string, unknown> {
+  const cost = consistentCost(p);
+  const currency = costCurrencyOf(p);
   return {
     'Stock ID': fmtStr(p.stockIdNumber),
     'Quality': fmtStr(p.quality?.qualityName),
@@ -59,9 +149,14 @@ function mapDiamoRow(p: IStockPacket): Record<string, unknown> {
     'Cut': fmtStr(p.cut),
     'Polish': fmtStr(p.polish),
     'Symmetry': fmtStr(p.symmetry),
-    'Cost (₹/ct)': fmtNum(p.costPerCarat, 2),
-    'Total Cost (₹)': fmtNum(p.totalCost, 2),
-    'Target Sale Rate ($/ct)': fmtNum(p.targetSaleRate, 2),
+    'Currency': currency,
+    'Exchange Rate': currency === 'USD' ? fmtNum(p.costExchangeRate, 4) : '',
+    'Cost (/ct)': fmtNum(cost.perCarat, 2),
+    'Total Cost': fmtNum(cost.total, 2),
+    'Cost INR (₹/ct)': fmtNum(cost.perCaratInr, 2),
+    'Total Cost INR (₹)': fmtNum(cost.totalInr, 2),
+    'Target Currency': p.targetSaleRate != null ? (p.targetSaleRateCurrency || currency) : '',
+    'Target Sale Rate (/ct)': fmtNum(p.targetSaleRate, 2),
     'Measurements': fmtStr(p.measurements),
     'Length (mm)': fmtNum(p.lengthMm, 2),
     'Width (mm)': fmtNum(p.widthMm, 2),
@@ -102,7 +197,7 @@ function mapDiamoRow(p: IStockPacket): Record<string, unknown> {
     'Type': fmtStr(p.diamondType),
     'Star Length': fmtNum(p.starLength, 2),
     'Origin': fmtStr(p.origin),
-    'Availability': fmtStr(p.availability || (p.currentStatus === 'HOLD' ? 'HOLD' : 'AVAILABLE')),
+    'Availability': isMarketplaceListable(p) ? marketplaceAvailability(p) : fmtStr(p.currentStatus),
     'City': fmtStr(p.city),
     'State': fmtStr(p.state),
     'Trade Show': fmtStr(p.tradeShow),
@@ -132,7 +227,7 @@ function mapDiamoRow(p: IStockPacket): Record<string, unknown> {
     'Fancy Color Intensity': fmtStr(p.fancyColorIntensity),
     'Fancy Color Overtone': fmtStr(p.fancyColorOvertone),
     'Current Status': fmtStr(p.currentStatus),
-    'Registration Date': fmtStr(p.registrationDate),
+    'Registration Date': fmtDate(p.registrationDate),
   };
 }
 
@@ -150,16 +245,17 @@ const RAPNET_HEADERS = [
   'Is Matched Pair Separable', 'Allow RapLink Feed', 'Parcel Stones', 'BGM', 'Type'
 ];
 
-function mapRapnetRow(p: IStockPacket): Record<string, unknown> {
+function mapRapnetRow(p: IStockPacket, usdRate?: number): Record<string, unknown> {
+  const priceUsd = targetUsdPerCarat(p, usdRate);
   return {
     'Stock #': fmtStr(p.stockIdNumber),
-    'Availability': fmtStr(p.availability || (p.currentStatus === 'HOLD' ? 'HOLD' : 'AVAILABLE')),
+    'Availability': marketplaceAvailability(p),
     'Shape': fmtStr(p.shape),
     'Weight': fmtNum(p.caratWeight, 3),
     'Color': fmtStr(p.color),
     'Clarity': fmtStr(p.clarity),
-    'Price/ct $': fmtNum(p.targetSaleRate, 2),
-    'Total $': p.targetSaleRate && p.caratWeight ? fmtNum(Number(p.targetSaleRate) * Number(p.caratWeight), 2) : '',
+    'Price/ct $': priceUsd,
+    'Total $': priceUsd !== '' && p.caratWeight ? fmtNum(priceUsd * Number(p.caratWeight), 2) : '',
     'Cut Grade': fmtStr(p.cut),
     'Polish': fmtStr(p.polish),
     'Symmetry': fmtStr(p.symmetry),
@@ -228,16 +324,17 @@ const VDB_HEADERS = [
   'Black Inclusion', 'Table Inclusion', 'Growth Type', 'Treatment'
 ];
 
-function mapVdbRow(p: IStockPacket): Record<string, unknown> {
+function mapVdbRow(p: IStockPacket, usdRate?: number): Record<string, unknown> {
+  const priceUsd = targetUsdPerCarat(p, usdRate);
   return {
     'Stock Id': fmtStr(p.stockIdNumber),
-    'Availability': fmtStr(p.availability || (p.currentStatus === 'HOLD' ? 'HOLD' : 'AVAILABLE')),
+    'Availability': marketplaceAvailability(p),
     'Shape': fmtStr(p.shape),
     'Carat': fmtNum(p.caratWeight, 3),
     'Color': fmtStr(p.color),
     'Clarity': fmtStr(p.clarity),
-    '$/ct': fmtNum(p.targetSaleRate, 2),
-    'Total price': p.targetSaleRate && p.caratWeight ? fmtNum(Number(p.targetSaleRate) * Number(p.caratWeight), 2) : '',
+    '$/ct': priceUsd,
+    'Total price': priceUsd !== '' && p.caratWeight ? fmtNum(priceUsd * Number(p.caratWeight), 2) : '',
     'Cut': fmtStr(p.cut),
     'Pol': fmtStr(p.polish),
     'Sym': fmtStr(p.symmetry),
@@ -292,16 +389,17 @@ const NIVODA_HEADERS = [
   'Cert comment', 'COP'
 ];
 
-function mapNivodaRow(p: IStockPacket): Record<string, unknown> {
+function mapNivodaRow(p: IStockPacket, usdRate?: number): Record<string, unknown> {
+  const priceUsd = targetUsdPerCarat(p, usdRate);
   return {
     'Stock Id': fmtStr(p.stockIdNumber),
-    'Availability': fmtStr(p.availability || (p.currentStatus === 'HOLD' ? 'HOLD' : 'AVAILABLE')),
+    'Availability': marketplaceAvailability(p),
     'Shape': fmtStr(p.shape),
     'Carat': fmtNum(p.caratWeight, 3),
     'Color': fmtStr(p.color),
     'Clarity': fmtStr(p.clarity),
-    '$/ct': fmtNum(p.targetSaleRate, 2),
-    'Total price': p.targetSaleRate && p.caratWeight ? fmtNum(Number(p.targetSaleRate) * Number(p.caratWeight), 2) : '',
+    '$/ct': priceUsd,
+    'Total price': priceUsd !== '' && p.caratWeight ? fmtNum(priceUsd * Number(p.caratWeight), 2) : '',
     'Cut': fmtStr(p.cut),
     'Pol': fmtStr(p.polish),
     'Sym': fmtStr(p.symmetry),
@@ -339,16 +437,59 @@ function mapNivodaRow(p: IStockPacket): Record<string, unknown> {
 }
 
 /**
- * Main export function to generate CSV or XLSX files
+ * Write the export through the main process so the user gets a proper
+ * "Save Stock Export" dialog with the real file name (not a blob: URL), and so
+ * the caller knows whether the file was actually saved (EXP-01).
+ * Resolves to true when saved, false when the user cancelled.
  */
-export function exportStockPackets(
+async function saveExportFile(
+  fileName: string,
+  content: string,
+  encoding: 'utf8' | 'base64',
+  fileType: FileType,
+): Promise<boolean> {
+  const api = (window as any).api;
+  if (api?.invoke) {
+    const res = (await api.invoke('stock:save-export-file', {
+      fileName,
+      content,
+      encoding,
+      fileType,
+    })) as { success: boolean; error?: string } | undefined;
+    if (res?.success) return true;
+    if (res?.error === 'Cancelled') return false;
+    throw new Error(res?.error || 'Could not save the export file');
+  }
+  // Browser fallback (no Electron bridge).
+  const blob = encoding === 'base64'
+    ? new Blob([Uint8Array.from(atob(content), (c) => c.charCodeAt(0))], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+    : new Blob([content], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.setAttribute('href', url);
+  link.setAttribute('download', fileName);
+  link.style.visibility = 'hidden';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+  return true;
+}
+
+/**
+ * Main export function to generate CSV or XLSX files.
+ * Marketplace presets only include AVAILABLE / HOLD stock (see prepareStockExport).
+ * Resolves to the number of packets written, or null if the user cancelled.
+ */
+export async function exportStockPackets(
   packets: IStockPacket[],
   preset: ExportPreset,
   fileType: FileType,
-  companyName?: string
-): void {
+  companyName?: string,
+  usdRate?: number,
+): Promise<number | null> {
   let headers: string[] = [];
-  let rowMapper: (p: IStockPacket) => Record<string, unknown>;
+  let rowMapper: (p: IStockPacket, usdRate?: number) => Record<string, unknown>;
   let presetName = 'DIAMO';
 
   switch (preset) {
@@ -375,40 +516,37 @@ export function exportStockPackets(
       break;
   }
 
-  const mappedRows = packets.map(rowMapper);
-  const fileName = `${companyName ? companyName.replace(/[^a-zA-Z0-9]/g, '_') + '_' : ''}Stock_${presetName}_${new Date().toISOString().slice(0, 10)}`;
+  const { packets: toExport } = prepareStockExport(packets, preset);
+  const mappedRows = toExport.map((p) => rowMapper(p, usdRate));
+  const fileName = `${companyName ? companyName.replace(/[^a-zA-Z0-9]/g, '_') + '_' : ''}Stock_${presetName}_${localDateStamp()}`;
 
   if (fileType === 'XLSX') {
     const worksheet = XLSX.utils.json_to_sheet(mappedRows, { header: headers });
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Stock Inventory');
-    XLSX.writeFile(workbook, `${fileName}.xlsx`);
-  } else {
-    // Generate CSV
-    const csvLines: string[] = [];
-    // Header line
-    csvLines.push(headers.map(h => `"${h.replace(/"/g, '""')}"`).join(','));
-    
-    // Data lines
-    mappedRows.forEach(row => {
-      const line = headers.map(h => {
-        const val = row[h] ?? '';
-        const strVal = String(val);
-        // Escape quotes
-        return `"${strVal.replace(/"/g, '""')}"`;
-      }).join(',');
-      csvLines.push(line);
-    });
-
-    const csvContent = csvLines.join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `${fileName}.csv`);
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const base64 = XLSX.write(workbook, { type: 'base64', bookType: 'xlsx' }) as string;
+    const saved = await saveExportFile(`${fileName}.xlsx`, base64, 'base64', fileType);
+    return saved ? toExport.length : null;
   }
+
+  // Generate CSV
+  const csvLines: string[] = [];
+  // Header line
+  csvLines.push(headers.map(h => `"${h.replace(/"/g, '""')}"`).join(','));
+
+  // Data lines
+  mappedRows.forEach(row => {
+    const line = headers.map(h => {
+      const val = row[h] ?? '';
+      const strVal = String(val);
+      // Escape quotes
+      return `"${strVal.replace(/"/g, '""')}"`;
+    }).join(',');
+    csvLines.push(line);
+  });
+
+  // UTF-8 BOM so Excel shows ₹ correctly instead of "â‚¹" (EXP-08).
+  const csvContent = '\uFEFF' + csvLines.join('\r\n');
+  const saved = await saveExportFile(`${fileName}.csv`, csvContent, 'utf8', fileType);
+  return saved ? toExport.length : null;
 }

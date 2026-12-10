@@ -107,3 +107,11 @@ export function formatTime(date: Date | string | null | undefined, use12Hour: bo
     return `${hoursStr}:${minutes}`;
   }
 }
+
+/**
+ * A date as YYYY-MM-DD in the user's local time zone (for <input type="date"> defaults).
+ * `new Date().toISOString()` gives the UTC date, which is yesterday between 00:00 and 05:30 IST.
+ */
+export function localDateInput(d: Date = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}

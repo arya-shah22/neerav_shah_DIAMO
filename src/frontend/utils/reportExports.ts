@@ -18,6 +18,9 @@ export const formatAmount = (amount: number) => {
   return isNeg ? `₹${formatted} Cr` : `₹${formatted} Dr`;
 };
 
+const csvCell = (val: any) =>
+  typeof val === 'number' && isFinite(val) ? Math.round(val * 100) / 100 : val;
+
 export const getBalanceSheetCSV = (bsData: any) => {
   const rows = [
     ['LIABILITIES & CAPITAL', '', 'ASSETS', ''],
@@ -36,7 +39,10 @@ export const getBalanceSheetCSV = (bsData: any) => {
 
   for (let i = 0; i < maxLength; i++) {
     const liab = liabList[i] || { name: '', amount: '' };
-    const asset = bsData.assets[i] || { name: '', amount: '' };
+    const assetRow = bsData.assets[i];
+    const asset = assetRow
+      ? { name: assetRow.groupName ?? assetRow.name ?? assetRow.accountName ?? '', amount: assetRow.amount }
+      : { name: '', amount: '' };
     rows.push([
       liab.name ? `"${liab.name}"` : '',
       liab.amount,
@@ -48,7 +54,7 @@ export const getBalanceSheetCSV = (bsData: any) => {
   rows.push([]);
   rows.push([
     '"Total Liabilities & Capital"',
-    bsData.totalLiabilities + bsData.totalCapital,
+    bsData.totalLiabilitiesAndCapital ?? (bsData.totalLiabilities + bsData.totalCapital),
     '"Total Assets"',
     bsData.totalAssets
   ]);
@@ -57,10 +63,10 @@ export const getBalanceSheetCSV = (bsData: any) => {
     const pl = bsData.profitLossDetails;
     rows.push([]);
     rows.push(['TRADING & PROFIT & LOSS SUMMARY']);
-    rows.push(['Opening Stock', 0, 'Sales', pl.revenue.sales]);
+    rows.push(['Opening Stock', pl.costOfGoods.openingStock || 0, 'Sales', pl.revenue.sales]);
     rows.push(['Purchases', pl.costOfGoods.purchases, 'Direct Income', pl.revenue.jobWorkIncome]);
     rows.push(['Direct Expenses', pl.costOfGoods.jobWorkExpense + pl.costOfGoods.directExpense, 'Indirect Income', pl.otherIncome]);
-    rows.push(['Indirect Expenses', pl.expenses.operatingExpense, 'Closing Stock', 0]);
+    rows.push(['Indirect Expenses', pl.expenses.operatingExpense, 'Closing Stock', pl.costOfGoods.closingStock || 0]);
     rows.push([
       pl.netProfit < 0 ? 'NET LOSS' : '',
       pl.netProfit < 0 ? Math.abs(pl.netProfit) : '',
@@ -69,13 +75,13 @@ export const getBalanceSheetCSV = (bsData: any) => {
     ]);
   }
 
-  return rows.map(e => e.join(',')).join('\n');
+  return rows.map(e => e.map(csvCell).join(',')).join('\n');
 };
 
 export const getBalanceSheetPDFHtml = (bsData: any, activeCompany: any, filterDate: string) => {
   const pl = bsData.profitLossDetails;
-  const plTotalLeft = pl ? (pl.costOfGoods.purchases + pl.costOfGoods.jobWorkExpense + pl.costOfGoods.directExpense + pl.expenses.operatingExpense + (pl.netProfit > 0 ? pl.netProfit : 0)) : 0;
-  const plTotalRight = pl ? (pl.revenue.sales + pl.revenue.jobWorkIncome + pl.otherIncome + (pl.netProfit < 0 ? Math.abs(pl.netProfit) : 0)) : 0;
+  const plTotalLeft = pl ? ((pl.costOfGoods.openingStock || 0) + pl.costOfGoods.purchases + pl.costOfGoods.jobWorkExpense + pl.costOfGoods.directExpense + pl.expenses.operatingExpense + (pl.netProfit > 0 ? pl.netProfit : 0)) : 0;
+  const plTotalRight = pl ? ((pl.costOfGoods.closingStock || 0) + pl.revenue.sales + pl.revenue.jobWorkIncome + pl.otherIncome + (pl.netProfit < 0 ? Math.abs(pl.netProfit) : 0)) : 0;
 
   return `
     <!DOCTYPE html>
@@ -197,7 +203,7 @@ export const getBalanceSheetPDFHtml = (bsData: any, activeCompany: any, filterDa
                   <div style="display: flex; flex-direction: column; gap: 8px;">
                     <div style="display: flex; justify-content: space-between;">
                       <span>Opening Stock:</span>
-                      <span>₹0.00</span>
+                      <span>₹${(pl.costOfGoods.openingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                     </div>
                     <div style="display: flex; justify-content: space-between;">
                       <span>Purchases:</span>
@@ -240,7 +246,7 @@ export const getBalanceSheetPDFHtml = (bsData: any, activeCompany: any, filterDa
                     </div>
                     <div style="display: flex; justify-content: space-between;">
                       <span>Closing Stock:</span>
-                      <span>₹0.00</span>
+                      <span>₹${(pl.costOfGoods.closingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                     </div>
                     ${pl.netProfit < 0 ? `
                       <div style="display: flex; justify-content: space-between; color: #dc2626; font-weight: 600;">
@@ -271,9 +277,11 @@ export const getProfitLossCSV = (plData: any) => {
     ['', 'Job Work Income', plData.revenue.jobWorkIncome],
     ['', 'Total Revenue (A)', plData.revenue.total],
     [],
-    ['2. COST OF SALES', 'Purchases', plData.costOfGoods.purchases],
+    ['2. COST OF SALES', 'Opening Stock', plData.costOfGoods.openingStock || 0],
+    ['', 'Purchases', plData.costOfGoods.purchases],
     ['', 'Job Work Expenses', plData.costOfGoods.jobWorkExpense],
     ['', 'Direct Expenses', plData.costOfGoods.directExpense],
+    ['', 'Less: Closing Stock', -(plData.costOfGoods.closingStock || 0)],
     ['', 'Total Cost of Sales (B)', plData.costOfGoods.total],
     [],
     ['GROSS PROFIT', 'Gross Profit (A - B)', plData.grossProfit],
@@ -286,7 +294,7 @@ export const getProfitLossCSV = (plData: any) => {
     ['NET PROFIT', 'Net Profit For The Period', plData.netProfit]
   ];
 
-  return rows.map(e => e.map(val => typeof val === 'string' ? `"${val}"` : val).join(',')).join('\n');
+  return rows.map(e => e.map(val => typeof val === 'string' ? `"${val}"` : csvCell(val)).join(',')).join('\n');
 };
 
 export const getProfitLossPDFHtml = (plData: any, activeCompany: any, startDate: string, endDate: string) => {
@@ -346,6 +354,10 @@ export const getProfitLossPDFHtml = (plData: any, activeCompany: any, startDate:
           <h3 style="font-size: 13px; font-weight: 700; margin: 0 0 8px; color: #0f172a;">2. COST OF SALES</h3>
           <div style="display: flex; flexDirection: column; gap: 6px; padding-left: 8px;">
             <div style="display: flex; justify-content: space-between;">
+              <span>Opening Stock:</span>
+              <span>₹${(plData.costOfGoods.openingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+            </div>
+            <div style="display: flex; justify-content: space-between;">
               <span>Purchases:</span>
               <span>₹${plData.costOfGoods.purchases.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
             </div>
@@ -356,6 +368,10 @@ export const getProfitLossPDFHtml = (plData: any, activeCompany: any, startDate:
             <div style="display: flex; justify-content: space-between;">
               <span>Direct Expenses:</span>
               <span>₹${plData.costOfGoods.directExpense.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+            </div>
+            <div style="display: flex; justify-content: space-between;">
+              <span>Less: Closing Stock:</span>
+              <span>₹(${(plData.costOfGoods.closingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })})</span>
             </div>
             <div style="display: flex; justify-content: space-between; border-top: 1px dashed #cbd5e1; paddingTop: 6px; fontWeight: 700;">
               <span>Total Cost of Sales (B):</span>
@@ -574,11 +590,11 @@ export const getCashFlowPDFHtml = (cfData: any, activeCompany: any, startDate: s
           <h3 style="font-size: 13px; font-weight: 700; margin: 0 0 8px; color: #0f172a;">2. INVESTING ACTIVITIES</h3>
           <div style="display: flex; flexDirection: column; gap: 6px; padding-left: 8px;">
             <div style="display: flex; justify-content: space-between;">
-              <span>Fixed Asset Disposals / Investments:</span>
+              <span>Asset Disposals / Loans &amp; Advances Recovered:</span>
               <span>${fmtCF(cfData.investing.inflow)}</span>
             </div>
             <div style="display: flex; justify-content: space-between;">
-              <span>Fixed Asset Additions / Acquisitions:</span>
+              <span>Asset Additions / Loans &amp; Advances Given:</span>
               <span>${fmtCF(-cfData.investing.outflow)}</span>
             </div>
             <div style="display: flex; justify-content: space-between; border-top: 1px dashed #cbd5e1; paddingTop: 6px; fontWeight: 700;">
@@ -751,22 +767,26 @@ export const getStockReportCSV = (reportData: any, activeTab: 'REGISTER' | 'QUAL
   let rows: any[] = [];
   
   const summary = reportData?.summary || {};
-  const totalVal = Number(summary.totalValuation ?? summary.totalValue ?? 0);
   const totalCar = Number(summary.totalCarats ?? 0);
   const totalPkts = summary.totalPackets ?? 0;
   const sb = summary.statusBreakdown || {};
+  const fmt = (v: any) => `₹${Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const onHandVal = Number(summary.activeValuation ?? ((sb.available?.value ?? 0) + (sb.reserved?.value ?? 0) + (sb.jobWork?.value ?? 0)));
+  const onHandCar = Number(summary.activeCarats ?? 0);
 
-  // Add summary header lines
+  // Valuation is stock on hand (Available + Hold + Job Work); Sold / Returned are
+  // listed for information only and are NOT part of it.
   rows.push(['STOCK REPORT SUMMARY']);
-  rows.push(['Total Packets', totalPkts, `${totalCar.toFixed(3)} Cts`]);
-  rows.push(['Total Valuation', `₹${totalVal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`]);
-  rows.push(['Available Stock', `${sb.available?.count ?? 0} Pkts`, `${(sb.available?.carats ?? 0).toFixed(3)} Cts`, `₹${sb.available?.value ?? 0}`]);
-  rows.push(['Reserved / Hold', `${sb.reserved?.count ?? 0} Pkts`, `${(sb.reserved?.carats ?? 0).toFixed(3)} Cts`, `₹${sb.reserved?.value ?? 0}`]);
-  rows.push(['In Job Work', `${sb.jobWork?.count ?? 0} Pkts`, `${(sb.jobWork?.carats ?? 0).toFixed(3)} Cts`, `₹${sb.jobWork?.value ?? 0}`]);
-  rows.push(['Transit / Created', `${sb.transit?.count ?? 0} Pkts`, `${(sb.transit?.carats ?? 0).toFixed(3)} Cts`, `₹${sb.transit?.value ?? 0}`]);
-  rows.push(['Sold', `${sb.sold?.count ?? 0} Pkts`, `${(sb.sold?.carats ?? 0).toFixed(3)} Cts`, `₹${sb.sold?.value ?? 0}`]);
-  rows.push(['Returned', `${sb.returned?.count ?? 0} Pkts`, `${(sb.returned?.carats ?? 0).toFixed(3)} Cts`, `₹${sb.returned?.value ?? 0}`]);
-  rows.push(['Damaged', `${sb.damaged?.count ?? 0} Pkts`, `${(sb.damaged?.carats ?? 0).toFixed(3)} Cts`, `₹${sb.damaged?.value ?? 0}`]);
+  rows.push(['Total Packets (all statuses)', totalPkts, `${totalCar.toFixed(3)} Cts`]);
+  rows.push(['Stock On Hand Valuation (Available + Hold + Job Work)', `"${fmt(onHandVal)}"`, `${onHandCar.toFixed(3)} Cts`]);
+  const line = (label: string, b: any) => rows.push([label, `${b?.count ?? 0} Pkts`, `${(b?.carats ?? 0).toFixed(3)} Cts`, `"${fmt(b?.value)}"`]);
+  line('Available Stock', sb.available);
+  line('Reserved / Hold', sb.reserved);
+  line('In Job Work', sb.jobWork);
+  line('Transit / Created', sb.transit);
+  line('Sold (not on hand)', sb.sold);
+  line('Returned (not on hand)', sb.returned);
+  line('Damaged', sb.damaged);
   rows.push([]); // Empty spacing line
   
   if (activeTab === 'REGISTER') {
@@ -862,7 +882,7 @@ export const getStockReportPDFHtml = (reportData: any, activeCompany: any, activ
           <strong>Total Packets:</strong> ${reportData.summary.totalPackets} (${reportData.summary.totalCarats.toFixed(3)} Cts)
         </div>
         <div>
-          <strong>Total Valuation:</strong> ₹${reportData.summary.totalValuation.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+          <strong>Stock On Hand Valuation:</strong> ₹${Number(reportData.summary.activeValuation ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
         </div>
         <div>
           <strong>Available Stock:</strong> ${reportData.summary.statusBreakdown.available.count} Pkts (${reportData.summary.statusBreakdown.available.carats.toFixed(3)} Cts | ₹${reportData.summary.statusBreakdown.available.value.toLocaleString('en-IN')})

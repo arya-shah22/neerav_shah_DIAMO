@@ -2,7 +2,7 @@
 // DIAMO ERP — Invoice Form Page (Sale / Purchase Book)
 // ═══════════════════════════════════════════════════════════════
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { useForm, useFieldArray, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -11,13 +11,23 @@ import { invoiceSchema, InvoiceFormData } from './invoice.schema';
 import { useIpc } from '../../hooks/useIpc';
 import {
   computeInvoiceTotals,
+  deriveHeaderAdjustments,
+  effectiveGstPct,
+  extraChargesTotal,
+  formatMoney,
+  FOREIGN_STATE_CODE,
+  parseExtraCharges,
+  resolveTaxRegime,
   round2,
+  stripExtraCharges,
   type CalcCurrency,
 } from '../../../shared/utils/invoice-calc';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { useCompanyStore } from '../../state/company-store';
 import { Button, Input, Combobox, FormSelect, Select, useToast } from '../../components/ui';
 import type { IInvoice, InvoiceType } from './invoice.types';
+import { localDateInput } from '../../../shared/utils/formatters';
+import { isInvoiceParty } from '../../utils/party-filter';
 
 interface FormPageProps {
   type: InvoiceType;
@@ -29,13 +39,38 @@ interface AccountObj {
   isBroker: boolean;
   stateCode: string | null;
   gstinNumber?: string | null;
+  country?: string | null;
+  gstRegType?: string | null;
+  brokerProfile?: { brokeragePct?: number | string | null } | null;
+  accountGroup?: { groupName?: string | null; nature?: string | null } | null;
 }
+
+
+type GstHistoryRow = { applyDate: string | Date; gstPct: number | string };
 
 interface QualityObj {
   id: number;
   qualityName: string;
+  hsnNumber?: string;
   isService?: boolean;
-  gstPct?: number;
+  gstPct?: number | null;
+  gstHistory?: GstHistoryRow[];
+}
+
+/** Sale-side supply type: AUTO follows the party master; the others mark an export. */
+type SupplyType = 'AUTO' | 'EXPORT_LUT' | 'EXPORT_IGST';
+
+interface MemoHold {
+  stockPacketId: number;
+  partyId: number;
+  memoNumber: string;
+}
+
+/** A party outside India defaults to dollars, an Indian party to rupees (PUR-01). */
+function defaultCurrencyForParty(party: AccountObj): 'USD' | 'INR' {
+  const country = String(party.country ?? '').trim().toLowerCase();
+  const foreign = party.stateCode === FOREIGN_STATE_CODE || (!!country && !['india', 'in', 'ind', 'bharat'].includes(country));
+  return foreign ? 'USD' : 'INR';
 }
 
 interface ExtraChargeItem {
@@ -56,6 +91,9 @@ interface IStockPacket {
   currentStatus: string;
   originalCurrency?: 'USD' | 'INR';
   transactionCurrency?: 'USD' | 'INR';
+  costCurrency?: 'USD' | 'INR' | null;
+  targetSaleRate?: any;
+  targetSaleRateCurrency?: 'USD' | 'INR' | null;
 }
 
 function formatInvoiceCurrencyDual(inv: any): string {
@@ -63,19 +101,16 @@ function formatInvoiceCurrencyDual(inv: any): string {
   const isUsd = curr === 'USD';
   const netAmt = Number(inv.netAmount || 0);
   const exRate = Number(inv.exchangeRate) || 1;
-  const netAlt = inv.netAmountAlt && Number(inv.netAmountAlt) > 0
-    ? Number(inv.netAmountAlt)
-    : (isUsd ? netAmt * exRate : (exRate > 1 ? netAmt / exRate : 0));
+  // A rupee bill saved at rate 1 has no meaningful dollar figure: showing
+  // "₹2,13,150.00 ($213,150.00)" just repeated the rupees as dollars.
+  const hasRealRate = exRate > 1;
+  const netAlt = isUsd
+    ? (Number(inv.netAmountAlt) > 0 ? Number(inv.netAmountAlt) : netAmt * exRate)
+    : (hasRealRate ? (Number(inv.netAmountAlt) > 0 ? Number(inv.netAmountAlt) : netAmt / exRate) : 0);
 
-  if (isUsd) {
-    const primaryStr = `$${netAmt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-    const altStr = netAlt > 0 ? ` (₹${netAlt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : '';
-    return `${primaryStr}${altStr}`;
-  } else {
-    const primaryStr = `₹${netAmt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-    const altStr = netAlt > 0 ? ` ($${netAlt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : '';
-    return `${primaryStr}${altStr}`;
-  }
+  const primaryStr = formatMoney(netAmt, curr);
+  const altStr = netAlt > 0 ? ` (${formatMoney(netAlt, isUsd ? 'INR' : 'USD')})` : '';
+  return `${primaryStr}${altStr}`;
 }
 
 const PRESET_CHARGES = [
@@ -119,6 +154,12 @@ const PRESET_CHARGES = [
 export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
   const { id: editId } = useParams<{ id: string }>();
   const isSale = type.startsWith('SALE');
+  // Which stock UI a line gets: a sale or a return picks an existing packet
+  // (INV-15: a purchase return used to show "Stock Packet Registration" with a
+  // new packet id); a purchase registers new packets; a debit/credit note is
+  // a price adjustment and touches no stock.
+  const usesPacketPicker = type === 'SALE_INVOICE' || type === 'SALE_RETURN' || type === 'PURCHASE_RETURN';
+  const isFinancialOnlyDoc = type === 'SALE_DEBIT_NOTE' || type === 'PURCHASE_DEBIT_NOTE';
   const isEditMode = !!editId;
   const navigate = useNavigate();
   const location = useLocation();
@@ -188,11 +229,29 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
   const [editLoaded, setEditLoaded] = useState(false);
   const [parentInvoices, setParentInvoices] = useState<IInvoice[]>([]);
   const [extraCharges, setExtraCharges] = useState<ExtraChargeItem[]>([]);
+  const [supplyType, setSupplyType] = useState<SupplyType>('AUTO');
+  // Full GST history per quality (the list carries only the latest row), so a
+  // back-dated invoice shows the rate that was in force on its date.
+  const [gstHistories, setGstHistories] = useState<Record<number, GstHistoryRow[]>>({});
+  const [memoHolds, setMemoHolds] = useState<MemoHold[]>([]);
+  // Memo (challan) this sale is being billed from; closed as CONVERTED on save.
+  const [sourceMemo, setSourceMemo] = useState<{ id: number; voucherNumber: string; partyId: number; packetIds: number[] } | null>(null);
+  // Amount already settled against the invoice being edited (payments, notes).
+  const [settledOnLoad, setSettledOnLoad] = useState(0);
+  // Last party / broker the form has seen, so defaults are applied only when
+  // the user picks a different one (not when a saved invoice is loaded).
+  const lastPartyRef = useRef<number | undefined>(undefined);
+  const lastBrokerRef = useRef<number | null | undefined>(undefined);
+  const loadedNetRef = useRef<number>(0);
 
   const { invoke: fetchAccounts } = useIpc<AccountObj[]>('account:list');
   const { invoke: fetchQualities } = useIpc<QualityObj[]>('quality:list');
+  const { invoke: fetchQuality } = useIpc<QualityObj>('quality:get');
+  const { invoke: fetchMemoHolds } = useIpc<MemoHold[]>('invoice:memo-holds');
   const { invoke: fetchPreviewNo } = useIpc<string>('invoice:preview-number');
   const { invoke: fetchInvoice } = useIpc<IInvoice>('invoice:get');
+  const { invoke: fetchChallan } = useIpc<any>('challan:get');
+  const { invoke: updateChallanStatus } = useIpc<any>('challan:update-status');
   const { invoke: fetchParentInvoices } = useIpc<IInvoice[]>('invoice:list');
   const { invoke: fetchStockPackets } = useIpc<IStockPacket[]>('stock:list');
   const { invoke: fetchPreviewId } = useIpc<string>('stock:preview-id');
@@ -214,7 +273,12 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
         setShapeOptions(res.data);
       }
     });
-  }, [companyId, fetchStockPackets, fetchShapes]);
+    if (type === 'SALE_INVOICE') {
+      fetchMemoHolds({ companyId }).then((res) => {
+        if (res.success && res.data) setMemoHolds(res.data);
+      });
+    }
+  }, [companyId, fetchStockPackets, fetchShapes, fetchMemoHolds, type]);
   const { invoke: createInvoice, loading: savingCreate } = useIpc('invoice:create');
   const { invoke: updateInvoice, loading: savingUpdate } = useIpc('invoice:update');
   const saving = savingCreate || savingUpdate;
@@ -244,8 +308,10 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       referenceBillNumber: null,
       isManualBillNumber: false,
       billNumber: '',
-      invoiceDate: new Date().toISOString().split('T')[0],
-      transactionCurrency: 'USD',
+      invoiceDate: localDateInput(),
+      // Books are kept in rupees; a new document starts in INR and switches to
+      // USD only when a foreign party is chosen (INV-20 / PUR-01).
+      transactionCurrency: 'INR',
       exchangeRate: 1,
       customerId: undefined,
       brokerId: null,
@@ -257,7 +323,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       totalSgst: 0,
       totalIgst: 0,
       narration: '',
-      items: [{ qualityId: undefined as any, hsnNumber: '71023910', quantity: 0, carats: 0, pieces: 1, rate: 0, discountPct: 0, isManualStockId: false }],
+      items: [{ qualityId: undefined as any, hsnNumber: '', quantity: 0, carats: 0, pieces: 1, rate: 0, discountPct: 0, isManualStockId: false }],
     },
   });
 
@@ -275,9 +341,6 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
   const watchedIsManual = watch('isManualBillNumber');
   const watchedAddPct = watch('addPct') || 0;
   const watchedLessPct = watch('lessPct') || 0;
-  const watchedCgst = watch('totalCgst') || 0;
-  const watchedSgst = watch('totalSgst') || 0;
-  const watchedIgst = watch('totalIgst') || 0;
   const watchedCurrency = watch('transactionCurrency');
   const watchedExchangeRate = watch('exchangeRate') || 1;
 
@@ -289,7 +352,39 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
     const exR = Number(watchedExchangeRate) || 1;
     if (!rate || exR <= 0 || packetCurrency === invCurr) return '';
     const converted = invCurr === 'INR' ? rate * exR : rate / exR;
-    return ` ≈ ${invCurr === 'USD' ? '$' : '₹'}${round2(converted).toLocaleString('en-US')}/ct`;
+    return ` ≈ ${formatMoney(converted, invCurr)}/ct`;
+  };
+
+  /** The currency a packet's cost / target rate is expressed in. */
+  const packetCurrencyOf = (p: IStockPacket): 'USD' | 'INR' =>
+    (p.costCurrency || p.originalCurrency || p.transactionCurrency || 'INR') === 'USD' ? 'USD' : 'INR';
+
+  /** Rate offered for a packet: the target sale rate on a sale, else its cost. */
+  const packetBaseRate = (p: IStockPacket): number => {
+    if (type === 'SALE_INVOICE' && p.targetSaleRate != null && Number(p.targetSaleRate) > 0) return Number(p.targetSaleRate);
+    return Number(p.costPerCarat || 0);
+  };
+
+  /** Currency of the rate packetBaseRate returns (a target rate carries its own currency, CONV-02). */
+  const packetBaseCurrencyOf = (p: IStockPacket): 'USD' | 'INR' => {
+    if (type === 'SALE_INVOICE' && p.targetSaleRate != null && Number(p.targetSaleRate) > 0 && p.targetSaleRateCurrency) {
+      return p.targetSaleRateCurrency === 'USD' ? 'USD' : 'INR';
+    }
+    return packetCurrencyOf(p);
+  };
+
+  /** The open memo a packet is out on, if it is on memo with the chosen customer. */
+  const memoHoldFor = (p: IStockPacket): MemoHold | undefined =>
+    p.currentStatus === 'HOLD'
+      ? memoHolds.find((h) => h.stockPacketId === p.id && h.partyId === Number(watchedCustomerId))
+      : undefined;
+
+  /** Packets a line may pick, by document type. */
+  const packetIsPickable = (p: IStockPacket): boolean => {
+    if (type === 'SALE_RETURN') return ['SOLD', 'AVAILABLE'].includes(p.currentStatus);
+    if (['AVAILABLE', 'CREATED', 'PURCHASED'].includes(p.currentStatus)) return true;
+    // A stone on memo can be billed to the memo party itself (INV-21).
+    return type === 'SALE_INVOICE' && !!memoHoldFor(p);
   };
   const [prevCurrency, setPrevCurrency] = useState<'USD' | 'INR'>(watchedCurrency);
   const [prevExchangeRate, setPrevExchangeRate] = useState<number>(watchedExchangeRate);
@@ -331,7 +426,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       // invoice's own currency is left alone.
       const pkt = availablePackets.find((p) => p.id === Number(it.stockPacketId));
       if (!pkt) return;
-      const pktCurrency = pkt.originalCurrency || pkt.transactionCurrency || 'INR';
+      const pktCurrency = packetCurrencyOf(pkt);
       if (pktCurrency === watchedCurrency) return;
       const scaled = watchedCurrency === 'INR'
         ? currentRate * (exRate / prevRate)
@@ -354,7 +449,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       ]);
 
       if (accRes.success && accRes.data) {
-        const filteredParties = accRes.data.filter((a) => !a.isBroker);
+        const filteredParties = accRes.data.filter(isInvoiceParty);
         setParties(filteredParties);
         setBrokers(accRes.data.filter((a) => a.isBroker));
 
@@ -392,6 +487,29 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
         if (rateRes?.success && rateRes.data?.exchangeRate) {
           setValue('exchangeRate', rateRes.data.exchangeRate);
         }
+
+        // G2B-06: the 2B document's own date, currency and rate win over today /
+        // the latest rate. Set after the rate fetch so they are not overwritten,
+        // and sync the "previous" values so the re-pricing effect leaves the
+        // prefilled rate alone.
+        const gstPrefill = location.state?.prefill;
+        if (gstPrefill) {
+          if (gstPrefill.invoiceDate) {
+            const d = new Date(gstPrefill.invoiceDate);
+            if (!isNaN(d.getTime())) setValue('invoiceDate', d.toISOString().split('T')[0]);
+          }
+          const pfCurrency: 'USD' | 'INR' | undefined =
+            gstPrefill.transactionCurrency === 'USD' ? 'USD' : gstPrefill.transactionCurrency === 'INR' ? 'INR' : undefined;
+          const pfRate = Number(gstPrefill.exchangeRate);
+          if (pfCurrency) {
+            setValue('transactionCurrency', pfCurrency);
+            setPrevCurrency(pfCurrency);
+          }
+          if (pfRate > 0) {
+            setValue('exchangeRate', pfRate);
+            setPrevExchangeRate(pfRate);
+          }
+        }
       }
 
       if (needReference && referenceType) {
@@ -412,7 +530,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
         fetchQualities({ companyId }),
       ]);
       if (accRes.success && accRes.data) {
-        setParties(accRes.data.filter((a) => !a.isBroker));
+        setParties(accRes.data.filter(isInvoiceParty));
         setBrokers(accRes.data.filter((a) => a.isBroker));
       }
       if (qlyRes.success && qlyRes.data) {
@@ -449,9 +567,30 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
         setValue('billNumber', inv.billNumber || '');
         setValue('isManualBillNumber', inv.billNumber !== inv.voucherNumber);
         setValue('invoiceDate', new Date(inv.invoiceDate).toISOString().split('T')[0]);
+        lastPartyRef.current = inv.customerId;
+        lastBrokerRef.current = inv.brokerId ?? null;
         setValue('customerId', inv.customerId);
         setValue('brokerId', inv.brokerId ?? null);
         setValue('brokeragePct', Number(inv.brokeragePct) || 0);
+        // Add % / Less % have no header column; recover them from the saved
+        // lines so an edit no longer silently drops them (INV-03).
+        const adj = deriveHeaderAdjustments(inv.items as any);
+        setValue('addPct', adj.addPct);
+        setValue('lessPct', adj.lessPct);
+        if ((inv as any).placeOfSupply === FOREIGN_STATE_CODE) {
+          setSupplyType(Number(inv.totalIgst) > 0 ? 'EXPORT_IGST' : 'EXPORT_LUT');
+        }
+        loadedNetRef.current = Number(inv.netAmount) || 0;
+        let settled = Math.max(
+          Number(inv.jamaAmount) || 0,
+          round2((Number(inv.netAmount) || 0) - (Number(inv.outstandingAmount ?? inv.netAmount) || 0)),
+        );
+        // A return / note knocked off its own bill is not a payment.
+        const isReducing = type === 'SALE_RETURN' || type === 'PURCHASE_RETURN' || type === 'PURCHASE_DEBIT_NOTE';
+        if (isReducing && inv.referenceInvoiceId && settled >= loadedNetRef.current - 0.005) {
+          settled = Math.max(0, round2(settled - loadedNetRef.current));
+        }
+        setSettledOnLoad(settled);
         const dueDays = inv.dueDate ? Math.round((new Date(inv.dueDate).getTime() - new Date(inv.invoiceDate).getTime()) / (24 * 60 * 60 * 1000)) : 0;
         setValue('creditDays', dueDays);
         // Move the conversion baseline with the loaded document, otherwise the
@@ -465,30 +604,21 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
         }
         setValue('totalCgst', Number(inv.totalCgst) || 0);
         setValue('totalSgst', Number(inv.totalSgst) || 0);
-        let cleanNarr = inv.narration || '';
-        if (cleanNarr && cleanNarr.includes('__EXTRA_CHARGES__:')) {
-          try {
-            const match = cleanNarr.match(/__EXTRA_CHARGES__:(.*?)(?:__END__|$)/);
-            if (match && match[1]) {
-              const parsed = JSON.parse(match[1]);
-              if (Array.isArray(parsed)) {
-                setExtraCharges(parsed.map((p: any, idx: number) => ({
-                  id: p.id || 'ec_' + idx,
-                  name: p.name || 'Charge',
-                  hsn: p.hsn || '9968',
-                  currency: p.currency || (inv.transactionCurrency as any) || 'USD',
-                  amount: Number(p.amount) || 0,
-                })));
-              }
-            }
-          } catch {}
-          cleanNarr = cleanNarr.replace(/__EXTRA_CHARGES__:.*?__END__/g, '').trim();
+        const savedCharges = parseExtraCharges(inv.narration);
+        if (savedCharges.length > 0) {
+          setExtraCharges(savedCharges.map((p: any, idx: number) => ({
+            id: p.id || 'ec_' + idx,
+            name: p.name || 'Charge',
+            hsn: p.hsn || '9968',
+            currency: p.currency || (inv.transactionCurrency as any) || 'INR',
+            amount: Number(p.amount) || 0,
+          })));
         }
-        setValue('narration', cleanNarr);
+        setValue('narration', stripExtraCharges(inv.narration));
         if (inv.items && inv.items.length > 0) {
           setValue('items', inv.items.map((it) => ({
             qualityId: it.qualityId,
-            hsnNumber: it.hsnNumber || '71023910',
+            hsnNumber: it.hsnNumber || '',
             quantity: 0,
             carats: Number(it.carats),
             pieces: it.pieces === 0 || it.pieces === null ? null : (it.pieces || 1),
@@ -505,6 +635,62 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
     };
     loadInvoice();
   }, [isEditMode, editId, companyId, editLoaded, fetchInvoice, setValue]);
+
+  // Bill a memo (Jhanghad): /transactions/sales/new?challanId=<id> pre-fills the
+  // party, currency, rate and the stones still out on that memo (INV-21, CH-02).
+  const challanIdParam = new URLSearchParams(location.search).get('challanId');
+  const memoLoadedRef = useRef(false);
+  useEffect(() => {
+    if (isEditMode || type !== 'SALE_INVOICE' || !companyId || !challanIdParam || memoLoadedRef.current) return;
+    memoLoadedRef.current = true;
+    fetchChallan({ id: Number(challanIdParam), companyId }).then((res) => {
+      if (!res.success || !res.data) {
+        showToast(res.error || 'Memo not found', 'error');
+        return;
+      }
+      const memo = res.data;
+      const memoCurrency: 'USD' | 'INR' = memo.transactionCurrency === 'USD' ? 'USD' : 'INR';
+      const memoRate = Number(memo.exchangeRate) > 0 ? Number(memo.exchangeRate) : 1;
+      lastPartyRef.current = memo.partyId;
+      setValue('customerId', memo.partyId);
+      // Move the conversion baseline first so the memo's rates are not re-converted.
+      setPrevCurrency(memoCurrency);
+      setPrevExchangeRate(memoRate);
+      setValue('transactionCurrency', memoCurrency);
+      setValue('exchangeRate', memoRate);
+      setValue('narration', `Against memo ${memo.voucherNumber}. `);
+      const lines = (memo.items || [])
+        .map((it: any) => ({
+          it,
+          carats: round2(Number(it.carats) - Number(it.returnedCarats || 0)) || 0,
+          pieces: Math.max(0, Number(it.pieces || 0) - Number(it.returnedPieces || 0)),
+        }))
+        .filter((l: any) => l.carats > 0);
+      if (lines.length > 0) {
+        setValue(
+          'items',
+          lines.map(({ it, carats, pieces }: any) => ({
+            qualityId: it.qualityId,
+            hsnNumber: '',
+            quantity: 0,
+            carats,
+            pieces: pieces > 0 ? pieces : null,
+            isPiecesUncounted: !(pieces > 0),
+            rate: Number(it.rate) || 0,
+            discountPct: 0,
+            stockPacketId: it.stockPacketId ?? undefined,
+            isManualStockId: false,
+          })),
+        );
+      }
+      setSourceMemo({
+        id: memo.id,
+        voucherNumber: memo.voucherNumber,
+        partyId: memo.partyId,
+        packetIds: (memo.items || []).map((it: any) => Number(it.stockPacketId)).filter((pid: number) => pid > 0),
+      });
+    });
+  }, [isEditMode, type, companyId, challanIdParam, fetchChallan, setValue, showToast]);
 
   // Sync billNumber if manual entry is unchecked
   useEffect(() => {
@@ -524,9 +710,21 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
     if (matched) {
       setValue('referenceInvoiceId', matched.id);
       setValue('referenceBillNumber', matched.voucherNumber);
+      lastPartyRef.current = matched.customerId;
+      lastBrokerRef.current = matched.brokerId ?? null;
       setValue('customerId', matched.customerId);
       setValue('brokerId', matched.brokerId ?? null);
       setValue('brokeragePct', Number(matched.brokeragePct) || 0);
+      // A return / note is priced like its bill: same Add % / Less % and the
+      // same export treatment.
+      const adj = deriveHeaderAdjustments(matched.items as any);
+      setValue('addPct', adj.addPct);
+      setValue('lessPct', adj.lessPct);
+      setSupplyType(
+        (matched as any).placeOfSupply === FOREIGN_STATE_CODE
+          ? (Number(matched.totalIgst) > 0 ? 'EXPORT_IGST' : 'EXPORT_LUT')
+          : 'AUTO',
+      );
       // Same baseline reset as loadInvoice: a credit/debit note built from an INR
       // parent would otherwise inherit inflated rates.
       setPrevCurrency(((matched.transactionCurrency as any) || 'USD') as 'USD' | 'INR');
@@ -541,7 +739,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       if (matched.items && matched.items.length > 0) {
         setValue('items', matched.items.map((it) => ({
           qualityId: it.qualityId,
-          hsnNumber: it.hsnNumber || '71023910',
+          hsnNumber: it.hsnNumber || '',
           quantity: 0,
           carats: Number(it.carats),
           pieces: it.pieces === 0 || it.pieces === null ? null : (it.pieces || 1),
@@ -622,14 +820,42 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
   })();
 
   // Compute live invoice summary totals
-  const totalExtraCharges = extraCharges.reduce((acc, c) => acc + getConvertedChargeAmount(c), 0);
+  const calcCurrency: CalcCurrency = (watchedCurrency as CalcCurrency) || 'INR';
+  const totalExtraCharges = extraChargesTotal(extraCharges, calcCurrency, Number(watchedExchangeRate) || 1);
+
+  // Tax treatment: intra/inter-state from the GSTIN, exports, unregistered
+  // suppliers -- the same function the backend runs on save (INV-04, PUR-01).
+  const taxRegime = resolveTaxRegime({
+    company: {
+      stateCode: activeCompany?.stateCode,
+      gstinNumber: activeCompany?.gstinNumber,
+      gstEnabled: activeCompany?.gstEnabled,
+    },
+    party: {
+      stateCode: selectedPartyObj?.stateCode,
+      gstinNumber: selectedPartyObj?.gstinNumber,
+      country: selectedPartyObj?.country,
+      gstRegType: selectedPartyObj?.gstRegType,
+    },
+    isPurchaseSide: !isSale,
+    forceExport: isSale && supplyType !== 'AUTO',
+    exportWithIgst: isSale && supplyType === 'EXPORT_IGST',
+  });
+
+  // Each line's GST rate from its quality's GST history on the invoice date,
+  // exactly as the backend resolves it. The quality's top-level gstPct is
+  // often null (QLT-02), which is why the form used to show zero GST (INV-01).
+  const invoiceDateObj = watchedInvoiceDate ? new Date(watchedInvoiceDate) : new Date();
+  const lineGstPct = (qualityId: unknown): number => {
+    if (!taxRegime.chargeGst) return 0;
+    const q = qualities.find((x) => x.id === Number(qualityId));
+    if (!q) return 0;
+    const history = gstHistories[q.id] ?? q.gstHistory;
+    return effectiveGstPct({ gstPct: q.gstPct, gstHistory: history }, invoiceDateObj);
+  };
 
   // Totals come from the SAME module the backend uses, so the figures on screen
-  // are exactly the ones that get saved. The two used to be hand-duplicated and
-  // had drifted: the form ignored per-line discount and rounded tax differently.
-  const isSameStateCalc =
-    !!activeCompany && !!selectedPartyObj && activeCompany.stateCode === selectedPartyObj.stateCode;
-
+  // are exactly the ones that get saved.
   const calcTotals = computeInvoiceTotals(
     (watchedItems || []).map((it) => ({
       carats: it?.carats,
@@ -637,25 +863,24 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       isPiecesUncounted: (it as any)?.isPiecesUncounted,
       rate: it?.rate,
       discountPct: (it as any)?.discountPct,
-      gstPct: qualities.find((q) => q.id === Number(it?.qualityId))?.gstPct || 0,
+      gstPct: lineGstPct(it?.qualityId),
     })),
     {
       addPct: watchedAddPct,
       lessPct: watchedLessPct,
-      isSameState: isSameStateCalc,
-      currency: (watchedCurrency as CalcCurrency) || 'INR',
+      isSameState: taxRegime.isSameState,
+      currency: calcCurrency,
       exchangeRate: Number(watchedExchangeRate) || 1,
       extraChargesTotal: totalExtraCharges,
     },
   );
 
-  const totalQty = (watchedItems || []).reduce((acc, it) => acc + (Number(it?.quantity) || 0), 0);
   const totalCrts = calcTotals.totalCarats;
-  const grossTotal = round2(calcTotals.totalGrossAmount - calcTotals.extraCharges);
+  const grossTotal = calcTotals.goodsGross;
   const itemTotals = calcTotals.lines.map((l) => ({ gross: l.gross }));
 
-  const calculatedAddValue = round2(((grossTotal + totalExtraCharges) * watchedAddPct) / 100);
-  const calculatedLessValue = round2(((grossTotal + totalExtraCharges) * watchedLessPct) / 100);
+  const calculatedAddValue = calcTotals.addAmount;
+  const calculatedLessValue = calcTotals.lessAmount;
   const taxableTotal = calcTotals.taxableTotal;
 
   const cgstTotal = calcTotals.totalCgst;
@@ -670,6 +895,50 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
     setValue('totalIgst', igstTotal);
   }, [cgstTotal, sgstTotal, igstTotal, setValue]);
 
+  // Load the full GST history of every quality used on the invoice.
+  const usedQualityKey = Array.from(
+    new Set((watchedItems || []).map((it) => Number(it?.qualityId)).filter((qid) => qid > 0)),
+  ).join(',');
+  useEffect(() => {
+    if (!companyId || !usedQualityKey) return;
+    const missing = usedQualityKey.split(',').map(Number).filter((qid) => !(qid in gstHistories));
+    if (missing.length === 0) return;
+    Promise.all(missing.map((qid) => fetchQuality({ id: qid, companyId }))).then((results) => {
+      setGstHistories((prev) => {
+        const next = { ...prev };
+        results.forEach((res, i) => {
+          if (res.success && res.data) next[missing[i]] = res.data.gstHistory || [];
+        });
+        return next;
+      });
+    });
+  }, [companyId, usedQualityKey, gstHistories, fetchQuality]);
+
+  // Picking a party sets the document currency from the party (PUR-01):
+  // rupees for an Indian party, dollars for one outside India.
+  useEffect(() => {
+    if (watchedCustomerId === lastPartyRef.current) return;
+    const party = parties.find((p) => p.id === Number(watchedCustomerId));
+    if (!party) return;
+    lastPartyRef.current = watchedCustomerId;
+    if (isEditMode || watch('referenceInvoiceId')) return;
+    const curr = defaultCurrencyForParty(party);
+    if (watch('transactionCurrency') !== curr) setValue('transactionCurrency', curr);
+  }, [watchedCustomerId, parties, isEditMode, watch, setValue]);
+
+  // Picking a broker fills Brokerage % from the broker master (INV-10).
+  const watchedBrokerId = watch('brokerId');
+  useEffect(() => {
+    const brokerId = watchedBrokerId ?? null;
+    if (brokerId === lastBrokerRef.current) return;
+    if (brokerId != null && brokers.length === 0) return;
+    lastBrokerRef.current = brokerId;
+    if (brokerId == null) return;
+    const broker = brokers.find((b) => b.id === Number(brokerId));
+    const pct = Number(broker?.brokerProfile?.brokeragePct);
+    if (Number.isFinite(pct) && pct > 0) setValue('brokeragePct', pct);
+  }, [watchedBrokerId, brokers, setValue]);
+
   const netTotal = calcTotals.netAmount;
   const roundOff = calcTotals.roundOff;
   const brokerageAmount = round2((taxableTotal * watchedBrokeragePct) / 100);
@@ -683,10 +952,22 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       cleanNarration = `${cleanNarration ? cleanNarration + ' ' : ''}__EXTRA_CHARGES__:${JSON.stringify(extraCharges)}__END__`.trim();
     }
 
+    // Editing a bill that is already (partly) settled changes what is owed;
+    // say so instead of silently re-opening it (INV-19).
+    if (isEditMode && settledOnLoad > 0.005 && Math.abs(netTotal - Number(loadedNetRef.current)) > 0.005) {
+      const ok = confirm(
+        `${formatMoney(settledOnLoad, calcCurrency)} is already settled against this document. ` +
+          `Its total changes from ${formatMoney(loadedNetRef.current, calcCurrency)} to ${formatMoney(netTotal, calcCurrency)}, ` +
+          `so its balance will be ${formatMoney(Math.max(0, netTotal - settledOnLoad), calcCurrency)}. Save anyway?`,
+      );
+      if (!ok) return;
+    }
+
     const payload = {
       ...data,
       extraCharges,
       totalExtraCharges,
+      supplyType: isSale ? supplyType : 'AUTO',
       narration: cleanNarration,
     };
 
@@ -697,6 +978,13 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       res = await createInvoice({ companyId, data: payload as any });
     }
     if (res.success) {
+      // A sale billed from a memo closes that memo as converted (CH-02).
+      if (!isEditMode && sourceMemo) {
+        const memoRes = await updateChallanStatus({ id: sourceMemo.id, companyId, status: 'CONVERTED' });
+        if (!memoRes.success) {
+          showToast(`Invoice saved, but memo ${sourceMemo.voucherNumber} could not be marked converted: ${memoRes.error || 'unknown error'}`, 'error');
+        }
+      }
       showToast(isEditMode ? 'Transaction updated successfully' : 'Transaction created successfully', 'success');
       navigate(listRoute);
     } else {
@@ -829,7 +1117,34 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
             step="0.0001"
             {...register('exchangeRate', { valueAsNumber: true })}
           />
+          {isSale ? (
+            <Select
+              label="Supply Type"
+              options={[
+                { value: 'AUTO', label: 'As per party (domestic / export)' },
+                { value: 'EXPORT_LUT', label: 'Export under LUT (no GST)' },
+                { value: 'EXPORT_IGST', label: 'Export with payment of IGST' },
+              ]}
+              value={supplyType}
+              onChange={(val) => setSupplyType(((val as SupplyType) || 'AUTO'))}
+              searchable={false}
+              clearable={false}
+            />
+          ) : (
+            <div />
+          )}
         </div>
+
+        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginBottom: '16px' }}>
+          GST treatment: <strong style={{ color: 'var(--color-primary)' }}>{taxRegime.label}</strong>
+        </div>
+
+        {isEditMode && settledOnLoad > 0.005 && (
+          <div style={{ marginBottom: '16px', padding: '10px 14px', borderRadius: 'var(--radius-md)', border: '1px solid #f59e0b', background: 'rgba(245, 158, 11, 0.08)', fontSize: '13px', color: 'var(--color-text-primary)' }}>
+            {formatMoney(settledOnLoad, calcCurrency)} has already been settled against this document. Changing its amount
+            changes the balance still due ({formatMoney(Math.max(0, netTotal - settledOnLoad), calcCurrency)} at the current total).
+          </div>
+        )}
 
         <div style={{ borderTop: '1px solid var(--color-border)', margin: '24px 0' }} />
 
@@ -842,7 +1157,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
               <th style={{ padding: '8px', fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', width: '120px' }}>CARATS *</th>
               <th style={{ padding: '8px', fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', width: '140px' }}>PIECES</th>
               <th style={{ padding: '8px', fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', width: '120px' }}>RATE *</th>
-              <th style={{ padding: '8px', fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', width: '140px', textAlign: 'right' }}>NET AMOUNT</th>
+              <th style={{ padding: '8px', fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', width: '140px', textAlign: 'right' }}>GROSS AMOUNT</th>
               <th style={{ padding: '8px', width: '50px' }}></th>
             </tr>
           </thead>
@@ -930,7 +1245,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                       <Input type="number" step="0.01" {...register(`items.${index}.rate`, { valueAsNumber: true })} />
                     </td>
                     <td style={{ padding: '8px', textAlign: 'right', fontWeight: 600, fontSize: '14px', verticalAlign: 'middle' }}>
-                      {watch('transactionCurrency') === 'USD' ? '$' : '₹'}{(itemTotals[index]?.gross || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                      {formatMoney(itemTotals[index]?.gross || 0, calcCurrency)}
                     </td>
                     <td style={{ padding: '8px', textAlign: 'center', verticalAlign: 'middle' }}>
                       {fields.length > 1 && (
@@ -941,10 +1256,10 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                     </td>
                   </tr>
 
-                  {!isServiceQuality && watchedQualityId && (
+                  {!isServiceQuality && watchedQualityId && !isFinancialOnlyDoc && (
                     <tr style={{ borderBottom: '1px solid var(--color-border)', background: 'var(--color-row-alt)' }}>
                       <td colSpan={7} style={{ padding: '8px 16px 12px 16px' }}>
-                        {isSale ? (
+                        {usesPacketPicker ? (
                           <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
                             <div style={{ flex: 1, maxWidth: '450px' }}>
                               <label style={{ fontSize: '11px', fontWeight: 600, display: 'block', marginBottom: '4px', color: 'var(--color-accent)' }}>
@@ -959,19 +1274,19 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                                 const packetOptions = availablePackets
                                   .filter((p) =>
                                     p.qualityId === Number(watchedQualityId) &&
-                                    (['AVAILABLE', 'CREATED', 'PURCHASED'].includes(p.currentStatus) || p.id === currentPktId) &&
+                                    (packetIsPickable(p) || p.id === currentPktId) &&
                                     !allSelectedPktIds.includes(p.id)
                                   )
                                   .map((p) => {
-                                    const origCurr = p.originalCurrency || p.transactionCurrency || 'INR';
-                                    const currSym = origCurr === 'USD' ? '$' : '₹';
-                                    const baseRate = isSale && (p as any).targetSaleRate != null && Number((p as any).targetSaleRate) > 0 ? Number((p as any).targetSaleRate) : Number(p.costPerCarat || 0);
+                                    const origCurr = packetBaseCurrencyOf(p);
+                                    const baseRate = packetBaseRate(p);
                                     // Show the equivalent in the invoice's currency too, so a
                                     // dollar-priced packet is comparable inside a rupee invoice.
                                     const conv = packetRateInInvoiceCurrency(origCurr, baseRate);
+                                    const memo = memoHoldFor(p);
                                     return {
                                       value: String(p.id),
-                                      label: `${p.stockIdNumber} (${Number(p.caratWeight).toFixed(3)} CTS | ${p.pieceCount} Pcs | ${currSym}${baseRate.toLocaleString('en-US')}/ct [${origCurr}]${conv})`,
+                                      label: `${p.stockIdNumber} (${Number(p.caratWeight).toFixed(3)} CTS | ${p.pieceCount} Pcs | ${formatMoney(baseRate, origCurr)}/ct [${origCurr}]${conv})${memo ? ` - on memo ${memo.memoNumber}` : ''}`,
                                     };
                                   });
 
@@ -988,23 +1303,16 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                                         setValue(`items.${index}.carats`, Number(pkt.caratWeight));
                                         setValue(`items.${index}.pieces`, Number(pkt.pieceCount));
 
-                                        const pktCurrency = pkt.originalCurrency || pkt.transactionCurrency || 'USD';
+                                        const pktCurrency = packetBaseCurrencyOf(pkt);
 
-                                        // Auto-switch invoice currency to packet's origin currency if this is the first packet being added
-                                        const existingPktIds = (watch('items') || []).map((it) => Number(it.stockPacketId)).filter((id) => id > 0);
-                                        if (isSale && pktCurrency && existingPktIds.length <= 1) {
-                                          setValue('transactionCurrency', pktCurrency as any);
-                                        }
-
-                                        const invCurrency = watch('transactionCurrency') || pktCurrency || 'USD';
+                                        // The invoice keeps its own currency: the packet's rate is
+                                        // converted into it once. Switching the invoice to the
+                                        // packet's currency here made the currency effect divide the
+                                        // rate a second time ($4,000 -> 47.62, INV-02).
+                                        const invCurrency = watch('transactionCurrency') || 'INR';
                                         const exRate = Number(watch('exchangeRate')) || 1;
 
-                                        let baseRate = 0;
-                                        if (isSale && (pkt as any).targetSaleRate != null && Number((pkt as any).targetSaleRate) > 0) {
-                                          baseRate = Number((pkt as any).targetSaleRate);
-                                        } else if (pkt.costPerCarat != null && Number(pkt.costPerCarat) > 0) {
-                                          baseRate = Number(pkt.costPerCarat);
-                                        }
+                                        const baseRate = packetBaseRate(pkt);
 
                                         let finalRate = baseRate;
                                         if (pktCurrency === 'USD' && invCurrency === 'INR') {
@@ -1024,13 +1332,12 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                               const pktVal = watch(`items.${index}.stockPacketId`);
                               const pkt = availablePackets.find((p) => p.id === Number(pktVal));
                               if (!pkt) return null;
-                              const origCurr = pkt.originalCurrency || pkt.transactionCurrency || 'INR';
-                              const currSym = origCurr === 'USD' ? '$' : '₹';
-                              const baseRate = isSale && (pkt as any).targetSaleRate != null && Number((pkt as any).targetSaleRate) > 0 ? Number((pkt as any).targetSaleRate) : Number(pkt.costPerCarat || 0);
+                              const origCurr = packetBaseCurrencyOf(pkt);
+                              const baseRate = packetBaseRate(pkt);
                               const conv = packetRateInInvoiceCurrency(origCurr, baseRate);
                               return (
                                 <span style={{ fontSize: '12px', color: 'var(--color-success)', fontWeight: 500, marginTop: '16px' }}>
-                                  Available: <strong>{Number(pkt.caratWeight).toFixed(3)} CTS</strong> / {pkt.pieceCount} Pcs — Origin: <strong>{currSym}{baseRate.toLocaleString('en-US')}/ct ({origCurr}){conv}</strong>
+                                  Available: <strong>{Number(pkt.caratWeight).toFixed(3)} CTS</strong> / {pkt.pieceCount} Pcs — Origin: <strong>{formatMoney(baseRate, origCurr)}/ct ({origCurr}){conv}</strong>
                                 </span>
                               );
                             })()}
@@ -1233,7 +1540,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
         <Button
           type="button"
           variant="secondary"
-          onClick={() => append({ qualityId: undefined as any, hsnNumber: '71023910', quantity: 0, carats: 0, pieces: 1, isPiecesUncounted: false, rate: 0, discountPct: 0, isManualStockId: false })}
+          onClick={() => append({ qualityId: undefined as any, hsnNumber: '', quantity: 0, carats: 0, pieces: 1, isPiecesUncounted: false, rate: 0, discountPct: 0, isManualStockId: false })}
           style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '24px' }}
         >
           <Plus size={14} /> Add Row
@@ -1268,7 +1575,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                 fontWeight: 700,
                 color: 'var(--color-accent)'
               }}>
-                Total Extra Charges: {watch('transactionCurrency') === 'USD' ? `$${totalExtraCharges.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : `₹${totalExtraCharges.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
+                Total Extra Charges: {formatMoney(totalExtraCharges, calcCurrency)}
               </div>
             )}
           </div>
@@ -1429,7 +1736,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                         </div>
                         {charge.currency !== watch('transactionCurrency') && (
                           <span style={{ fontSize: '10px', color: 'var(--color-accent)', fontWeight: 500 }}>
-                            ≈ {watch('transactionCurrency') === 'USD' ? '$' : '₹'}{getConvertedChargeAmount(charge).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                            ≈ {formatMoney(getConvertedChargeAmount(charge), calcCurrency)}
                           </span>
                         )}
                       </div>
@@ -1509,12 +1816,13 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', background: 'var(--color-row-alt)', padding: '16px', borderRadius: 'var(--radius-md)' }}>
             
             {(() => {
-              const currSymbol = watch('transactionCurrency') === 'USD' ? '$' : '₹';
+              const money = (v: number) => formatMoney(v, calcCurrency);
+              const pctInputStyle = { width: '60px', height: '24px', fontSize: '12px', padding: '0 4px', border: '1px solid var(--color-border)', borderRadius: '4px' };
               return (
                 <>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
-                    <span>Total Quantity:</span>
-                    <span style={{ fontWeight: 600 }}>{totalQty.toFixed(2)}</span>
+                    <span>Total Pieces:</span>
+                    <span style={{ fontWeight: 600 }}>{calcTotals.totalPieces}</span>
                   </div>
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
@@ -1524,95 +1832,67 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
                     <span>Gross Amount:</span>
-                    <span style={{ fontWeight: 600 }}>{currSymbol}{grossTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                    <span style={{ fontWeight: 600 }}>{money(grossTotal)}</span>
                   </div>
 
-                  {totalExtraCharges > 0 && (
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--color-primary)' }}>
-                      <span>Extra Charges:</span>
-                      <span style={{ fontWeight: 600 }}>+{currSymbol}{totalExtraCharges.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                  {calcTotals.lineDiscount > 0 && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                      <span>Line Discount:</span>
+                      <span style={{ color: 'var(--color-danger)' }}>-{money(calcTotals.lineDiscount)}</span>
                     </div>
                   )}
 
-                  {/* Add % and Less % Fields inside Summary Panel */}
+                  {totalExtraCharges > 0 && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--color-primary)' }}>
+                      <span>Extra Charges (not taxed):</span>
+                      <span style={{ fontWeight: 600 }}>+{money(totalExtraCharges)}</span>
+                    </div>
+                  )}
+
+                  {/* Add % and Less % apply to goods and extra charges alike */}
                   <div style={{ display: 'flex', gap: '12px', alignItems: 'center', justifyContent: 'space-between' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                       <span style={{ fontSize: '13px' }}>Add %</span>
-                      <input 
-                        type="number" 
-                        step="0.01" 
-                        {...register('addPct', { valueAsNumber: true })} 
-                        style={{ width: '60px', height: '24px', fontSize: '12px', padding: '0 4px', border: '1px solid var(--color-border)', borderRadius: '4px' }} 
-                      />
+                      <input type="number" step="0.01" {...register('addPct', { valueAsNumber: true })} style={pctInputStyle} />
                     </div>
-                    <span style={{ fontWeight: 500, fontSize: '13px' }}>+{currSymbol}{calculatedAddValue.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                    <span style={{ fontWeight: 500, fontSize: '13px' }}>+{money(calculatedAddValue)}</span>
                   </div>
 
                   <div style={{ display: 'flex', gap: '12px', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                       <span style={{ fontSize: '13px' }}>Less %</span>
-                      <input 
-                        type="number" 
-                        step="0.01" 
-                        {...register('lessPct', { valueAsNumber: true })} 
-                        style={{ width: '60px', height: '24px', fontSize: '12px', padding: '0 4px', border: '1px solid var(--color-border)', borderRadius: '4px' }} 
-                      />
+                      <input type="number" step="0.01" {...register('lessPct', { valueAsNumber: true })} style={pctInputStyle} />
                     </div>
-                    <span style={{ fontWeight: 500, fontSize: '13px', color: 'var(--color-danger)' }}>-{currSymbol}{calculatedLessValue.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                    <span style={{ fontWeight: 500, fontSize: '13px', color: 'var(--color-danger)' }}>-{money(calculatedLessValue)}</span>
                   </div>
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', fontWeight: 600, borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
                     <span>Taxable Value:</span>
-                    <span>{currSymbol}{taxableTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                    <span>{money(taxableTotal)}</span>
                   </div>
 
-                  <div style={{ display: 'flex', gap: '12px', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                      <span style={{ fontSize: '13px' }}>CGST</span>
-                      <input
-                        type="number"
-                        step="0.01"
-                        {...register('totalCgst', { valueAsNumber: true })}
-                        style={{ width: '90px', height: '24px', fontSize: '12px', padding: '0 4px', border: '1px solid var(--color-border)', borderRadius: '4px' }}
-                      />
-                    </div>
-                    <span style={{ fontWeight: 500, fontSize: '13px' }}>{currSymbol}{watchedCgst.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                  {/* GST is computed from the quality's GST rate and the tax treatment; it cannot be typed over. */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                    <span>CGST:</span>
+                    <span style={{ fontWeight: 500 }}>{money(cgstTotal)}</span>
                   </div>
-
-                  <div style={{ display: 'flex', gap: '12px', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                      <span style={{ fontSize: '13px' }}>SGST</span>
-                      <input
-                        type="number"
-                        step="0.01"
-                        {...register('totalSgst', { valueAsNumber: true })}
-                        style={{ width: '90px', height: '24px', fontSize: '12px', padding: '0 4px', border: '1px solid var(--color-border)', borderRadius: '4px' }}
-                      />
-                    </div>
-                    <span style={{ fontWeight: 500, fontSize: '13px' }}>{currSymbol}{watchedSgst.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                    <span>SGST:</span>
+                    <span style={{ fontWeight: 500 }}>{money(sgstTotal)}</span>
                   </div>
-
-                  <div style={{ display: 'flex', gap: '12px', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                      <span style={{ fontSize: '13px' }}>IGST</span>
-                      <input
-                        type="number"
-                        step="0.01"
-                        {...register('totalIgst', { valueAsNumber: true })}
-                        style={{ width: '90px', height: '24px', fontSize: '12px', padding: '0 4px', border: '1px solid var(--color-border)', borderRadius: '4px' }}
-                      />
-                    </div>
-                    <span style={{ fontWeight: 500, fontSize: '13px' }}>{currSymbol}{watchedIgst.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
+                    <span>IGST:</span>
+                    <span style={{ fontWeight: 500 }}>{money(igstTotal)}</span>
                   </div>
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-text-secondary)' }}>
                     <span>Round Off:</span>
-                    <span>{roundOff >= 0 ? '+' : ''}{currSymbol}{roundOff.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                    <span>{roundOff >= 0 ? '+' : ''}{money(roundOff)}</span>
                   </div>
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '16px', fontWeight: 700, color: 'var(--color-accent)', borderTop: '2px solid var(--color-accent)', paddingTop: '10px' }}>
                     <span>Net Total:</span>
-                    <span>{currSymbol}{netTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                    <span>{money(netTotal)}</span>
                   </div>
 
                   {selectedBrokerObj && (
@@ -1622,8 +1902,8 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                         <span style={{ fontWeight: 600 }}>{selectedBrokerObj.accountName}</span>
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span>Brokerage ({watchedBrokeragePct}%):</span>
-                        <span>{currSymbol}{brokerageAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                        <span>Brokerage ({watchedBrokeragePct}% of taxable value):</span>
+                        <span>{money(brokerageAmount)}</span>
                       </div>
                     </div>
                   )}

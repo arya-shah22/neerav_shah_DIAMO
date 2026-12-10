@@ -2,7 +2,7 @@ import type { CurrencyCode } from '../../../shared/types/exchange-rate.types';
 
 export type InvoiceType = 'SALE_INVOICE' | 'SALE_RETURN' | 'SALE_DEBIT_NOTE' | 'PURCHASE_INVOICE' | 'PURCHASE_RETURN' | 'PURCHASE_DEBIT_NOTE';
 export type InvoiceStatus = 'DRAFT' | 'SAVED' | 'APPROVED' | 'CANCELLED' | 'DELETED';
-export type PaymentStatus = 'UNPAID' | 'PARTIALLY_PAID' | 'PAID';
+export type PaymentStatus = 'UNPAID' | 'PARTIAL' | 'PARTIALLY_PAID' | 'PAID' | 'OVERDUE';
 
 export interface IInvoiceItem {
   id?: number;
@@ -13,6 +13,8 @@ export interface IInvoiceItem {
   rate: number;
   rateAlt?: number;
   discountPct?: number;
+  /** Line discount + header Less %, as stored. */
+  lessPct?: number;
   stockPacketId?: number;
   grossAmount?: number;
   gstPct?: number;
@@ -41,6 +43,7 @@ export interface IInvoice {
   customerId: number;
   customerGstin?: string | null;
   customerStateCode?: string | null;
+  placeOfSupply?: string | null;
   supplierId?: number;
   supplierGstin?: string | null;
   supplierStateCode?: string | null;

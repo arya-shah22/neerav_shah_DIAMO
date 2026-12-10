@@ -45,7 +45,8 @@ export class ReportService {
   }
 
   async getOutstanding(companyId: number, type: 'RECEIVABLE' | 'PAYABLE') {
-    return this.financialReportService.getOutstanding(companyId, type);
+    // Bill-wise, signed and INR-converted (OUT-01): see report-helpers.computeOutstanding.
+    return this.misReportService.getOutstanding(companyId, type);
   }
 
   async getDayBookSummary(companyId: number, dateStr: string) {
@@ -91,6 +92,18 @@ export class ReportService {
 
   async getGstAnalytics(companyId: number, startDateStr?: string, endDateStr?: string) {
     return this.gstReportService.getGstAnalytics(companyId, startDateStr, endDateStr);
+  }
+
+  async getGstr2bUpload(companyId: number, period: string) {
+    return this.gstReportService.getGstr2bUpload(companyId, period);
+  }
+
+  async saveGstr2bUpload(companyId: number, data: { period: string; fileName?: string; recipientGstin?: string; rows: any[] }, userId?: number) {
+    return this.gstReportService.saveGstr2bUpload(companyId, data, userId);
+  }
+
+  async deleteGstr2bUpload(companyId: number, period: string) {
+    return this.gstReportService.deleteGstr2bUpload(companyId, period);
   }
 
   // ─── TDS / TCS Reports ─────────────────────────────────────

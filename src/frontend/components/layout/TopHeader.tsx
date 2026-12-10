@@ -143,10 +143,19 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
 
   const handleCompanySelect = async (companyId: number) => {
     const company = companies.find((c) => c.id === companyId);
+    // CMP-08: close the switcher straight away; loading the company can take a moment
+    setCompanyOpen(false);
     if (company) {
+      // USR-08: remember this user's last company for the next login
+      if (user?.id) {
+        try {
+          localStorage.setItem(`diamo-last-company-${user.id}`, String(company.id));
+        } catch {
+          // storage unavailable — not critical
+        }
+      }
       await switchCompany(company);
     }
-    setCompanyOpen(false);
   };
 
   const handleFySelect = async (fy: IFinancialYear) => {
@@ -289,7 +298,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           >
             <Calendar size={12} />
             <span>
-              {activeFinancialYear
+              {activeFinancialYear && activeFinancialYear.companyId === activeCompany?.id
                 ? `FY ${formatFinancialYearLabel(activeFinancialYear)}`
                 : 'No FY'}
             </span>

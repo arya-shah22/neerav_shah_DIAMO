@@ -112,7 +112,7 @@ export const PreferencesConfig: React.FC<PreferencesConfigProps> = ({ companyId 
               <input
                 type="text"
                 readOnly
-                value={preferences.dateFormat || 'DD-MM-YYYY'}
+                value={(preferences.dateFormat || 'DD-MM-YYYY').replace(/-/g, '/')}
                 style={{
                   flex: 1,
                   padding: '10px 14px',
@@ -143,7 +143,7 @@ export const PreferencesConfig: React.FC<PreferencesConfigProps> = ({ companyId 
           </div>
 
           <span style={{ fontSize: '11px', color: '#64748b', fontStyle: 'italic', lineHeight: 1.4 }}>
-            ℹ️ Date layout is locked uniformly to <b>DD-MM-YYYY</b> across all ledgers, prints, and lists.
+            ℹ️ Dates are shown as <b>DD/MM/YYYY</b> (day, month, year) in lists, ledgers and prints. This layout is fixed.
           </span>
         </div>
 

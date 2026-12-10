@@ -16,12 +16,32 @@ export interface IDatabaseConfig {
   dbUser: string;
   dbPass: string;
   autoDiscover: boolean;
+  /** HOST: this installation's id, carried in the LAN beacon. */
+  installId?: string;
+  /** CLIENT: the installation id of the HOST this PC follows. */
+  hostInstallId?: string;
 }
 
 let mysqlProcess: ChildProcess | null = null;
 
+/** Set when database_config.json exists but could not be read; shown to the user. */
+let configLoadError: string | null = null;
+
+export function getDatabaseConfigLoadError(): string | null {
+  return configLoadError;
+}
+
 export function getDatabaseConfigPath(): string {
   return path.join(app.getPath('userData'), 'database_config.json');
+}
+
+/** Parse a config file's text. Tolerates the UTF-8 BOM that Notepad adds. */
+export function parseDatabaseConfigText(raw: string): Partial<IDatabaseConfig> {
+  const parsed = JSON.parse(raw.replace(/^﻿/, ''));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('database_config.json does not contain a settings object');
+  }
+  return parsed as Partial<IDatabaseConfig>;
 }
 
 export function getDatabaseDataDir(): string {
@@ -49,24 +69,68 @@ export function loadDatabaseConfig(): IDatabaseConfig {
     autoDiscover: true,
   };
 
-  try {
-    if (fs.existsSync(configPath)) {
-      const raw = fs.readFileSync(configPath, 'utf-8');
-      return { ...defaultConfig, ...JSON.parse(raw) };
-    }
-  } catch (err) {
-    console.error('[MySQLManager] Error loading database_config.json:', err);
+  if (!fs.existsSync(configPath)) {
+    // First run: nothing to lose, so write the defaults.
+    configLoadError = null;
+    saveDatabaseConfig(defaultConfig);
+    return defaultConfig;
   }
 
-  // Save default if not exists
-  saveDatabaseConfig(defaultConfig);
-  return defaultConfig;
+  try {
+    const parsed = parseDatabaseConfigText(fs.readFileSync(configPath, 'utf-8'));
+    configLoadError = null;
+    return { ...defaultConfig, ...parsed };
+  } catch (err) {
+    // The file exists but is unreadable (half-written, edited by hand, BOM
+    // from another editor…). Never overwrite it with defaults — that would
+    // silently turn a CLIENT into a HOST and lose the host IP/port. Keep a
+    // copy, fall back to the last good copy, and report the problem.
+    console.error('[MySQLManager] Error loading database_config.json:', err);
+    try {
+      const corruptCopy = `${configPath}.unreadable-${Date.now()}`;
+      if (!fs.existsSync(corruptCopy)) fs.copyFileSync(configPath, corruptCopy);
+    } catch {
+      // best effort
+    }
+
+    const backupPath = `${configPath}.bak`;
+    try {
+      if (fs.existsSync(backupPath)) {
+        const parsedBackup = parseDatabaseConfigText(fs.readFileSync(backupPath, 'utf-8'));
+        configLoadError =
+          'The database settings file could not be read, so the last good copy was used. Check the connection settings.';
+        return { ...defaultConfig, ...parsedBackup };
+      }
+    } catch (bakErr) {
+      console.error('[MySQLManager] Backup database_config.json.bak is unreadable too:', bakErr);
+    }
+
+    configLoadError =
+      `The database settings file (${configPath}) could not be read: ${(err as Error).message}. ` +
+      'Run the Setup wizard again to re-enter the connection settings.';
+    // Not configured → the Setup wizard opens instead of starting as a HOST.
+    return { ...defaultConfig, isConfigured: false };
+  }
 }
 
 export function saveDatabaseConfig(config: IDatabaseConfig): void {
   try {
     const configPath = getDatabaseConfigPath();
-    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
+    const text = JSON.stringify(config, null, 2);
+    // Keep the previous good file as .bak, then write atomically (temp + rename)
+    // so a crash mid-write never leaves a half-written config behind.
+    try {
+      if (fs.existsSync(configPath)) {
+        parseDatabaseConfigText(fs.readFileSync(configPath, 'utf-8'));
+        fs.copyFileSync(configPath, `${configPath}.bak`);
+      }
+    } catch {
+      // Current file is unreadable — don't let it replace the good .bak.
+    }
+    const tmpPath = `${configPath}.tmp`;
+    fs.writeFileSync(tmpPath, text, 'utf-8');
+    fs.renameSync(tmpPath, configPath);
+    configLoadError = null;
   } catch (err) {
     console.error('[MySQLManager] Error saving database_config.json:', err);
   }

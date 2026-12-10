@@ -6,10 +6,46 @@ import { Injectable, Inject, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import bcrypt from 'bcryptjs';
 
+/** One password rule for create, reset and login (USR-04). */
+const MIN_PASSWORD_LENGTH = 6;
+
+/**
+ * A session counts as live only while its app keeps reporting activity
+ * (the IPC layer stamps lastActivityAt about once a minute). Sessions of an
+ * app that was closed without logging out stop being shown as active (USR-07).
+ */
+const LIVE_SESSION_WINDOW_MS = 15 * 60 * 1000;
+const isLiveSession = (s: { isActive: boolean; lastActivityAt: Date | null; loginAt: Date }) =>
+  s.isActive && Date.now() - (s.lastActivityAt ?? s.loginAt).getTime() < LIVE_SESSION_WINDOW_MS;
+
 @Injectable()
 export class SuperAdminService {
   @Inject(PrismaService)
   private readonly prisma!: PrismaService;
+
+  /** USR-06: record administrative changes in the user activity log. */
+  private async logAdminActivity(
+    adminUserId: number,
+    action: string,
+    description: string,
+    entityId?: number,
+  ): Promise<void> {
+    try {
+      await this.prisma.activityLog.create({
+        data: {
+          userId: adminUserId,
+          action: action.slice(0, 50),
+          moduleCode: 'admin',
+          entityType: 'User',
+          entityId: entityId ?? null,
+          description: description.slice(0, 500),
+          ipAddress: '127.0.0.1',
+        },
+      });
+    } catch (error) {
+      console.error('[SuperAdminService] Failed to write activity log:', error);
+    }
+  }
 
   // Retrieve admin user profile info
   async getAdminProfile(userId: number) {
@@ -172,18 +208,15 @@ export class SuperAdminService {
       orderBy: { createdAt: 'desc' },
     });
 
-    // Query active sessions count
-    const activeSessions = await this.prisma.userSession.count({
-      where: { isActive: true },
-    });
-
-    // Fetch active sessions list
-    const sessionList = await this.prisma.userSession.findMany({
+    // Active sessions — only those whose app is still running (USR-07)
+    const openSessions = await this.prisma.userSession.findMany({
       where: { isActive: true },
       include: { user: true },
       orderBy: { lastActivityAt: 'desc' },
-      take: 10,
     });
+    const liveSessions = openSessions.filter(isLiveSession);
+    const activeSessions = liveSessions.length;
+    const sessionList = liveSessions.slice(0, 10);
 
     const formattedSessions = sessionList.map((s) => {
       const durationMs = Date.now() - s.loginAt.getTime();
@@ -330,6 +363,12 @@ export class SuperAdminService {
     }
 
     // Validations
+    if (!payload.userIdHandle || !payload.userIdHandle.trim()) {
+      throw new Error('Login Username is required.');
+    }
+    if (!payload.passwordPlain || payload.passwordPlain.length < MIN_PASSWORD_LENGTH) {
+      throw new Error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
+    }
     if (payload.employeeCode) {
       const codeExists = await this.prisma.user.findFirst({
         where: { employeeCode: payload.employeeCode, isDeleted: false },
@@ -343,7 +382,7 @@ export class SuperAdminService {
       where: { userIdHandle: payload.userIdHandle },
     });
     if (handleExists) {
-      throw new Error('Login Username is already taken.');
+      throw new Error(`Login Username "${payload.userIdHandle}" is already taken.`);
     }
 
     const emailExists = await this.prisma.user.findFirst({
@@ -378,11 +417,20 @@ export class SuperAdminService {
         data: payload.assignedCompanyIds.map((cId) => ({
           userId: user.id,
           companyId: cId,
+          grantedBy: adminUserId,
         })),
       });
     }
 
-    return user;
+    await this.logAdminActivity(
+      adminUserId,
+      'USER_CREATE',
+      `Created user ${user.userIdHandle} (${user.fullName}) with access to ${payload.assignedCompanyIds?.length || 0} company(ies).`,
+      user.id,
+    );
+
+    // Never send the password hash back to the renderer.
+    return { id: user.id, userIdHandle: user.userIdHandle, fullName: user.fullName };
   }
 
   // Update existing user account
@@ -461,11 +509,19 @@ export class SuperAdminService {
         data: payload.assignedCompanyIds.map((cId) => ({
           userId,
           companyId: cId,
+          grantedBy: adminUserId,
         })),
       });
     }
 
-    return updatedUser;
+    await this.logAdminActivity(
+      adminUserId,
+      'USER_UPDATE',
+      `Updated user ${updatedUser.userIdHandle}; company access: ${payload.assignedCompanyIds?.length || 0} company(ies).`,
+      userId,
+    );
+
+    return { id: updatedUser.id, userIdHandle: updatedUser.userIdHandle, fullName: updatedUser.fullName };
   }
 
   // Administrative password override/reset
@@ -475,14 +531,14 @@ export class SuperAdminService {
       throw new UnauthorizedException('Access restricted to Super Admin only.');
     }
 
-    if (newPass.length < 6) {
-      throw new Error('Password must be at least 6 characters.');
+    if (!newPass || newPass.length < MIN_PASSWORD_LENGTH) {
+      throw new Error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
     }
 
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(newPass, salt);
 
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id: userId },
       data: {
         passwordHash,
@@ -490,6 +546,8 @@ export class SuperAdminService {
         updatedBy: adminUserId,
       },
     });
+    await this.logAdminActivity(adminUserId, 'PASSWORD_RESET', `Reset the password of ${updated.userIdHandle}.`, userId);
+    return { id: updated.id };
   }
 
   // Toggle user Lockout
@@ -505,7 +563,7 @@ export class SuperAdminService {
     }
 
     const isLocked = targetUser.status === 'LOCKED';
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id: userId },
       data: {
         status: isLocked ? 'ACTIVE' : 'LOCKED',
@@ -513,6 +571,13 @@ export class SuperAdminService {
         updatedBy: adminUserId,
       },
     });
+    await this.logAdminActivity(
+      adminUserId,
+      isLocked ? 'USER_UNLOCK' : 'USER_LOCK',
+      `${isLocked ? 'Unlocked' : 'Locked'} user ${targetUser.userIdHandle}.`,
+      userId,
+    );
+    return { id: updated.id, status: updated.status };
   }
 
   // Toggle user status
@@ -526,13 +591,20 @@ export class SuperAdminService {
       throw new UnauthorizedException('Access restricted to Super Admin only.');
     }
 
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id: userId },
       data: {
         status,
         updatedBy: adminUserId,
       },
     });
+    await this.logAdminActivity(
+      adminUserId,
+      status === 'ACTIVE' ? 'USER_ACTIVATE' : 'USER_DEACTIVATE',
+      `Set user ${updated.userIdHandle} to ${status}.`,
+      userId,
+    );
+    return { id: updated.id, status: updated.status };
   }
 
   // Soft-delete user
@@ -553,7 +625,7 @@ export class SuperAdminService {
 
     await this.prisma.userCompanyAccess.deleteMany({ where: { userId } });
 
-    return this.prisma.user.update({
+    await this.prisma.user.update({
       where: { id: userId },
       data: {
         isDeleted: true,
@@ -561,6 +633,8 @@ export class SuperAdminService {
         deletedAt: new Date(),
       },
     });
+    await this.logAdminActivity(adminUserId, 'USER_DELETE', `Deleted user ${targetUser.userIdHandle}.`, userId);
+    return { id: userId };
   }
 
   // ─── Phase 14.4: Page Access Control ────────────────────────
@@ -610,6 +684,13 @@ export class SuperAdminService {
       });
     }
 
+    await this.logAdminActivity(
+      adminUserId,
+      'PERMISSION_CHANGE',
+      `Page access of ${targetUser.userIdHandle} set to ${allowedPages.length} page(s).`,
+      targetUserId,
+    );
+
     return { success: true, count: allowedPages.length };
   }
 
@@ -647,6 +728,13 @@ export class SuperAdminService {
         })),
       });
     }
+
+    await this.logAdminActivity(
+      adminUserId,
+      'PERMISSION_CHANGE',
+      `Copied ${sourcePerms.length} page permission(s) from user #${fromUserId} to ${toUser.userIdHandle}.`,
+      toUserId,
+    );
 
     return { success: true, copiedCount: sourcePerms.length };
   }
@@ -729,6 +817,14 @@ export class SuperAdminService {
       });
     }
 
+    const unticked = permissions.filter((p) => !p.isAllowed).map((p) => `${p.moduleCode}.${p.actionCode}`);
+    await this.logAdminActivity(
+      adminUserId,
+      'PERMISSION_CHANGE',
+      `Action permissions of ${targetUser.userIdHandle} saved${unticked.length ? `; not allowed: ${unticked.join(', ')}` : '; all actions allowed'}.`,
+      targetUserId,
+    );
+
     return { success: true, count: permissions.length };
   }
 
@@ -740,19 +836,23 @@ export class SuperAdminService {
     }
 
     if (user.isSuperAdmin) {
-      return { isSuperAdmin: true, actions: [] };
+      return { isSuperAdmin: true, actions: [], denied: [] };
     }
 
     const perms = await this.prisma.modulePermission.findMany({
-      where: { userId, isAllowed: true },
+      where: { userId },
     });
 
     return {
       isSuperAdmin: false,
-      actions: perms.map((p) => ({
-        moduleCode: p.moduleCode,
-        actionCode: p.actionCode,
-      })),
+      actions: perms
+        .filter((p) => p.isAllowed)
+        .map((p) => ({ moduleCode: p.moduleCode, actionCode: p.actionCode })),
+      // Explicitly unticked actions — the ones the UI should hide. The backend
+      // refuses the same set (see src/apps/ipc-access-guard.ts).
+      denied: perms
+        .filter((p) => !p.isAllowed)
+        .map((p) => ({ moduleCode: p.moduleCode, actionCode: p.actionCode })),
     };
   }
 
@@ -807,7 +907,10 @@ export class SuperAdminService {
       take: filters?.limit || 100,
     });
 
-    const sessions = await this.prisma.userSession.findMany({
+    // Session rows belong to the login view; a module filter (e.g. Inventory)
+    // must not return the same session rows for every module (USR-06).
+    const includeSessions = !filters?.moduleCode || ['auth', 'SESSION'].includes(filters.moduleCode);
+    const sessions = !includeSessions ? [] : await this.prisma.userSession.findMany({
       where: filters?.targetUserId ? { userId: filters.targetUserId } : {},
       include: {
         user: {
@@ -827,13 +930,18 @@ export class SuperAdminService {
 
     const combined = [
       ...sessions.map((s) => {
+        const live = isLiveSession(s);
+        // A session whose app was closed without logging out ended at its last activity.
+        const endedAt = s.logoutAt ?? (live ? null : s.lastActivityAt ?? s.loginAt);
         const loginStr = new Date(s.loginAt).toLocaleTimeString();
-        const logoutStr = s.logoutAt ? new Date(s.logoutAt).toLocaleTimeString() : 'Active Session';
-        
+        const logoutStr = endedAt
+          ? `${new Date(endedAt).toLocaleTimeString()}${s.logoutAt ? '' : ' (app closed without logout)'}`
+          : 'Active Session';
+
         // Calculate session duration string
         let durationStr = 'Active';
-        if (s.logoutAt) {
-          const diffMs = new Date(s.logoutAt).getTime() - new Date(s.loginAt).getTime();
+        if (endedAt) {
+          const diffMs = new Date(endedAt).getTime() - new Date(s.loginAt).getTime();
           const mins = Math.floor(diffMs / 60000);
           const secs = Math.floor((diffMs % 60000) / 1000);
           durationStr = `${mins}m ${secs}s`;
@@ -844,7 +952,7 @@ export class SuperAdminService {
           userId: s.userId,
           userName: s.user.fullName,
           username: s.user.userIdHandle,
-          action: s.isActive ? 'SESSION ACTIVE' : 'SESSION COMPLETED',
+          action: live ? 'SESSION ACTIVE' : 'SESSION COMPLETED',
           moduleCode: 'SESSION',
           entityType: 'UserSession',
           entityId: s.id,
@@ -852,7 +960,7 @@ export class SuperAdminService {
           ipAddress: s.ipAddress || '127.0.0.1',
           createdAt: s.loginAt,
           loginAt: s.loginAt,
-          logoutAt: s.logoutAt,
+          logoutAt: endedAt,
           durationStr,
         };
       }),
@@ -908,7 +1016,11 @@ export class SuperAdminService {
     }
 
     const totalEvents = await this.prisma.activityLog.count();
-    const activeSessionsCount = await this.prisma.userSession.count({ where: { isActive: true } });
+    const openSessions = await this.prisma.userSession.findMany({
+      where: { isActive: true },
+      select: { isActive: true, lastActivityAt: true, loginAt: true },
+    });
+    const activeSessionsCount = openSessions.filter(isLiveSession).length;
 
     // Activity counts grouped by action
     const actionGroups = await this.prisma.activityLog.groupBy({

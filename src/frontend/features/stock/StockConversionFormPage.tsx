@@ -2,7 +2,7 @@
 // DIAMO ERP — Stock Conversion Form Page (Quality Transformation)
 // ═══════════════════════════════════════════════════════════════
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Plus, Trash2, RefreshCw } from 'lucide-react';
 import { useIpc } from '../../hooks/useIpc';
@@ -140,6 +140,27 @@ const emptyRow = (): OutputRow => ({
   isExpanded: true,
 });
 
+/** Local calendar date (toISOString() gives yesterday after midnight IST). */
+function localIsoDate(d = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/**
+ * Target (asking) rate of a saved output row in rupees. The rate is stored as
+ * typed with its currency on the output packet; a $ rate is converted, not
+ * read as rupees. Falls back to the allocated INR cost when there is no
+ * target or no rate to convert with.
+ */
+function targetRateInrOf(item: any, usdRate: number): number {
+  const rate = item?.targetSaleRate != null ? Number(item.targetSaleRate) : 0;
+  if (!(rate > 0)) return Number(item?.costPerCarat) || 0;
+  if (item?.outputPacket?.targetSaleRateCurrency === 'USD') {
+    return usdRate > 1 ? rate * usdRate : Number(item?.costPerCarat) || 0;
+  }
+  return rate;
+}
+
 export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: boolean }> = ({ viewMode = false, editMode = false }) => {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -153,6 +174,7 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
   const { invoke: updateConversion } = useIpc('stock-conversion:update');
   const { invoke: fetchConversion } = useIpc<IStockConversion>('stock-conversion:get');
   const { invoke: fetchShapes } = useIpc<string[]>('stock:shapes-list');
+  const { invoke: fetchLatestRate } = useIpc<any>('exchange-rate:latest');
 
   // Masters
   const [packetsList, setPacketsList] = useState<IStockPacket[]>([]);
@@ -160,22 +182,42 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
   const [shapeOptions, setShapeOptions] = useState<string[]>([]);
 
   // Form State
-  const [conversionDate, setConversionDate] = useState(new Date().toISOString().split('T')[0]);
+  const [conversionDate, setConversionDate] = useState(localIsoDate());
   const [sourcePacketId, setSourcePacketId] = useState<number | null>(null);
   const [sourcePacket, setSourcePacket] = useState<IStockPacket | null>(null);
   const [isFullConsumption, setIsFullConsumption] = useState(true);
   const [consumedCarats, setConsumedCarats] = useState(0);
+  // Pieces taken out of the source on a partial consumption (CONV-05). Blank =
+  // let the server apportion by carats.
+  const [consumedPieces, setConsumedPieces] = useState<string>('');
   const [processingCost, setProcessingCost] = useState(0);
   const [processingCurrency, setProcessingCurrency] = useState<'USD' | 'INR'>('INR');
-  const [processingExchangeRate, setProcessingExchangeRate] = useState<number>(83.25);
+  // Rates start empty and are pre-filled from the latest stored USD->INR rate
+  // (STK-02: this screen used a hard-coded 83.25).
+  const [processingExchangeRate, setProcessingExchangeRate] = useState<number>(0);
   const [outputRateCurrency, setOutputRateCurrency] = useState<'USD' | 'INR'>('USD');
-  const [outputExchangeRate, setOutputExchangeRate] = useState<number>(83.25);
+  const [outputExchangeRate, setOutputExchangeRate] = useState<number>(0);
+  const lastRowRef = useRef<HTMLTableRowElement | null>(null);
+  const [scrollToRow, setScrollToRow] = useState<number | null>(null);
   const [narration, setNarration] = useState('');
   const [outputRows, setOutputRows] = useState<OutputRow[]>([emptyRow()]);
 
   // View Mode Currency Preview Toggle
   const [viewCurrency, setViewCurrency] = useState<'USD' | 'INR'>('INR');
-  const [viewExchangeRate, setViewExchangeRate] = useState<number>(83.25);
+  const [viewExchangeRate, setViewExchangeRate] = useState<number>(0);
+
+  useEffect(() => {
+    if (!companyId) return;
+    fetchLatestRate({ companyId }).then((res) => {
+      // The backend answers 1 when no rate was ever stored; that is not a rate.
+      const rate = Number(res?.data?.exchangeRate);
+      if (res?.success && rate > 1) {
+        setProcessingExchangeRate((prev) => prev || rate);
+        setOutputExchangeRate((prev) => prev || rate);
+        setViewExchangeRate((prev) => prev || rate);
+      }
+    });
+  }, [companyId, fetchLatestRate]);
 
   // View Mode
   const [conversionDetails, setConversionDetails] = useState<IStockConversion | null>(null);
@@ -203,7 +245,7 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
       }
       const qals = await fetchQualities({ companyId });
       if (qals.success && qals.data) {
-        setQualitiesList(qals.data);
+        setQualitiesList(qals.data.filter((q) => !q.isService));
       }
       const shps = await fetchShapes(companyId);
       if (shps.success && shps.data) {
@@ -218,7 +260,7 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
     const handleShortcutSuccess = async () => {
       const res = await fetchQualities({ companyId });
       if (res.success && res.data) {
-        setQualitiesList(res.data);
+        setQualitiesList(res.data.filter((q) => !q.isService));
       }
     };
     window.addEventListener('shortcut-master-success', handleShortcutSuccess);
@@ -234,7 +276,7 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
         setConversionDetails(res.data);
         if (editMode) {
           const conv = res.data;
-          setConversionDate(conv.conversionDate ? new Date(conv.conversionDate).toISOString().split('T')[0] : new Date().toISOString().split('T')[0]);
+          setConversionDate(conv.conversionDate ? String(conv.conversionDate).slice(0, 10) : localIsoDate());
           setSourcePacketId(conv.sourcePacketId);
           setIsFullConsumption(conv.isFullConsumption);
           setConsumedCarats(Number(conv.consumedCarats) || 0);
@@ -301,7 +343,18 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
   }, [sourcePacketId, packetsList]);
 
   // Handlers
-  const handleAddRow = () => setOutputRows([...outputRows, emptyRow()]);
+  // The new row sits below the previous row's registration panel, so bring
+  // it into view; otherwise "Add Row" looks like it did nothing (CONV-04).
+  const handleAddRow = () => {
+    setOutputRows([...outputRows, emptyRow()]);
+    setScrollToRow(outputRows.length);
+  };
+
+  useEffect(() => {
+    if (scrollToRow == null) return;
+    lastRowRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setScrollToRow(null);
+  }, [scrollToRow, outputRows.length]);
 
   const handleRemoveRow = (idx: number) => {
     if (outputRows.length === 1) return;
@@ -351,6 +404,22 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
       return;
     }
 
+    if (processingCurrency === 'USD' && processingCost > 0 && !(processingExchangeRate > 1)) {
+      showToast('Enter the exchange rate ($1 = ₹) for the USD processing cost', 'error');
+      return;
+    }
+    if (outputRateCurrency === 'USD' && !(outputExchangeRate > 1)) {
+      showToast('Enter the exchange rate ($1 = ₹) for the USD target rates', 'error');
+      return;
+    }
+    if (!isFullConsumption && consumedPieces !== '') {
+      const cp = Number(consumedPieces);
+      if (!Number.isInteger(cp) || cp < 0 || (sourcePacket && cp > Number(sourcePacket.pieceCount || 0))) {
+        showToast('Consumed pieces must be a whole number not above the source packet pieces', 'error');
+        return;
+      }
+    }
+
     const payload = {
       companyId,
       data: {
@@ -358,6 +427,7 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
         conversionDate,
         isFullConsumption,
         consumedCarats: effectiveConsumed,
+        consumedPieces: !isFullConsumption && consumedPieces !== '' ? Number(consumedPieces) : undefined,
         processingCost,
         // Currency context: the backend normalises to INR before allocating
         // cost. Without these it silently treated every figure as rupees.
@@ -437,16 +507,21 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
                 style={{ padding: '4px 8px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-border)', fontSize: '13px', fontWeight: 700, background: 'var(--color-surface)' }}
               >
                 <option value="INR">INR (₹)</option>
-                <option value="USD">USD ($)</option>
+                <option value="USD" disabled={!(viewExchangeRate > 1)}>USD ($)</option>
               </select>
-              {viewCurrency === 'USD' ? (
+              {viewCurrency === 'USD' || !(viewExchangeRate > 1) ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>Rate ($1=₹):</span>
                   <input
                     type="number"
                     step="0.01"
-                    value={viewExchangeRate}
-                    onChange={(e) => setViewExchangeRate(Number(e.target.value) || 1)}
+                    value={viewExchangeRate || ''}
+                    placeholder="₹ per $"
+                    onChange={(e) => {
+                      const v = Number(e.target.value) || 0;
+                      setViewExchangeRate(v);
+                      if (!(v > 1)) setViewCurrency('INR');
+                    }}
                     style={{ width: '75px', padding: '3px 6px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-border)', fontSize: '13px', fontWeight: 600 }}
                   />
                 </div>
@@ -500,10 +575,7 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
           {(() => {
             const totalInputCostInr = Number(d.sourceCost) + Number(d.processingCost);
             const totalOutputValueInr = d.outputItems.reduce((sum, item) => {
-              const itemVal = item.targetSaleRate != null && Number(item.targetSaleRate) > 0
-                ? Number(item.carats) * Number(item.targetSaleRate)
-                : Number(item.totalCost);
-              return sum + itemVal;
+              return sum + Number(item.carats) * targetRateInrOf(item, viewExchangeRate);
             }, 0);
             const netProfitInr = totalOutputValueInr - totalInputCostInr;
             const profitMarginPct = totalOutputValueInr > 0 ? (netProfitInr / totalOutputValueInr) * 100 : 0;
@@ -544,7 +616,7 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
             </thead>
             <tbody>
               {d.outputItems.map((item) => {
-                const targetRateInr = item.targetSaleRate != null && Number(item.targetSaleRate) > 0 ? Number(item.targetSaleRate) : Number(item.costPerCarat);
+                const targetRateInr = targetRateInrOf(item, viewExchangeRate);
                 const targetValInr = Number(item.carats) * targetRateInr;
 
                 const costPerCtDisp = viewCurrency === 'USD' ? Number(item.costPerCarat) / viewExchangeRate : Number(item.costPerCarat);
@@ -634,7 +706,18 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
           {sourcePacket && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '16px', marginTop: '16px', padding: '12px', background: 'var(--color-row-alt)', borderRadius: 'var(--radius-md)' }}>
               <div><strong style={{ fontSize: 'var(--text-small)', color: 'var(--color-text-secondary)' }}>CARATS</strong><br />{Number(sourcePacket.caratWeight).toFixed(3)} ct</div>
-              <div><strong style={{ fontSize: 'var(--text-small)', color: 'var(--color-text-secondary)' }}>TOTAL COST</strong><br />₹{Number(sourcePacket.totalCost).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</div>
+              <div>
+                <strong style={{ fontSize: 'var(--text-small)', color: 'var(--color-text-secondary)' }}>TOTAL COST</strong><br />
+                {/* Shown in the packet's own currency, plus the rupee value (CONV-01). */}
+                {sourcePacket.costCurrency === 'USD'
+                  ? `$${Number(sourcePacket.totalCost).toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+                  : `₹${Number(sourcePacket.totalCost).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
+                {sourcePacket.costCurrency === 'USD' && sourcePacket.totalCostInr != null ? (
+                  <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>
+                    (₹{Number(sourcePacket.totalCostInr).toLocaleString('en-IN', { minimumFractionDigits: 2 })})
+                  </div>
+                ) : null}
+              </div>
               <div><strong style={{ fontSize: 'var(--text-small)', color: 'var(--color-text-secondary)' }}>STATUS</strong><br />{sourcePacket.currentStatus}</div>
               <div><strong style={{ fontSize: 'var(--text-small)', color: 'var(--color-text-secondary)' }}>SHAPE</strong><br />{sourcePacket.shape || '—'}</div>
             </div>
@@ -655,7 +738,7 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
               </div>
 
               {!isFullConsumption && (
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', maxWidth: '400px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '16px', maxWidth: '600px' }}>
                   <Input
                     label="Consumed Carats *"
                     type="number"
@@ -667,6 +750,14 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
                     label="Remaining Carats"
                     value={(sourceCarats - consumedCarats).toFixed(3)}
                     disabled
+                  />
+                  <Input
+                    label={`Consumed Pieces (of ${Number(sourcePacket.pieceCount || 0)})`}
+                    type="number"
+                    step="1"
+                    value={consumedPieces}
+                    placeholder="Auto (by carats)"
+                    onChange={(e) => setConsumedPieces(e.target.value)}
                   />
                 </div>
               )}
@@ -699,8 +790,9 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
                 label="Exchange Rate ($1 = ₹) *"
                 type="number"
                 step="0.01"
-                value={processingExchangeRate}
-                onChange={(e) => setProcessingExchangeRate(Number(e.target.value) || 1)}
+                value={processingExchangeRate || ''}
+                placeholder="e.g. 84.00"
+                onChange={(e) => setProcessingExchangeRate(Number(e.target.value) || 0)}
                 hint={`Cost in ₹: ₹${(processingCost * processingExchangeRate).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
               />
             ) : null}
@@ -734,8 +826,9 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
                     <input
                       type="number"
                       step="0.01"
-                      value={outputExchangeRate}
-                      onChange={(e) => setOutputExchangeRate(Number(e.target.value) || 1)}
+                      value={outputExchangeRate || ''}
+                      placeholder="₹ per $"
+                      onChange={(e) => setOutputExchangeRate(Number(e.target.value) || 0)}
                       style={{ width: '80px', padding: '4px 6px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-border)', fontSize: '13px', fontWeight: 600, background: 'var(--color-surface)' }}
                     />
                   </div>
@@ -771,12 +864,12 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
                         <th style={{ padding: '8px 8px 4px 8px', textAlign: 'left', fontSize: 'var(--text-small)', fontWeight: 600, color: 'var(--color-text-secondary)', textTransform: 'uppercase', minWidth: '220px' }}>Quality *</th>
                         <th style={{ padding: '8px 8px 4px 8px', textAlign: 'left', fontSize: 'var(--text-small)', fontWeight: 600, color: 'var(--color-text-secondary)', textTransform: 'uppercase', width: '110px' }}>Carats *</th>
                         <th style={{ padding: '8px 8px 4px 8px', textAlign: 'left', fontSize: 'var(--text-small)', fontWeight: 600, color: 'var(--color-text-secondary)', textTransform: 'uppercase', width: '90px' }}>Pieces</th>
-                        <th style={{ padding: '8px 8px 4px 8px', textAlign: 'left', fontSize: 'var(--text-small)', fontWeight: 600, color: 'var(--color-accent)', textTransform: 'uppercase', minWidth: '180px' }}>Predicted Target Rate (₹/Ct) *</th>
+                        <th style={{ padding: '8px 8px 4px 8px', textAlign: 'left', fontSize: 'var(--text-small)', fontWeight: 600, color: 'var(--color-accent)', textTransform: 'uppercase', minWidth: '180px' }}>Predicted Target Rate ({outputRateCurrency === 'USD' ? '$/Ct' : '₹/Ct'}) *</th>
                         <th style={{ padding: '8px 8px 4px 8px', textAlign: 'right', fontSize: 'var(--text-small)', fontWeight: 600, color: 'var(--color-text-secondary)', textTransform: 'uppercase', width: '130px' }}>Target Valuation</th>
                         <th style={{ padding: '8px 8px 4px 8px', width: '45px' }}></th>
                       </tr>
                     )}
-                    <tr style={{ borderBottom: 'none' }}>
+                    <tr style={{ borderBottom: 'none' }} ref={idx === outputRows.length - 1 ? lastRowRef : undefined}>
                       <td style={{ padding: '6px', width: '35px', color: 'var(--color-text-secondary)' }}>{idx + 1}</td>
                       <td style={{ padding: '6px', minWidth: '220px' }}>
                         <Select
@@ -840,7 +933,7 @@ export const StockConversionFormPage: React.FC<{ viewMode?: boolean; editMode?: 
                                   />
                                 ) : (
                                   <div style={{ padding: '7px 8px', borderRadius: 'var(--radius-sm)', background: 'var(--color-surface)', border: '1px solid var(--color-border)', fontSize: '11.5px', color: 'var(--color-accent)', minHeight: '34px', display: 'flex', alignItems: 'center', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                                    {row.stockIdNumber ? row.stockIdNumber : 'Auto: DM/2026/000002'}
+                                    {row.stockIdNumber ? row.stockIdNumber : 'Auto (assigned on save)'}
                                   </div>
                                 )}
                               </div>

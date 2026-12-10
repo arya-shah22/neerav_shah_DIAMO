@@ -10,6 +10,18 @@ import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Input, Button } from '../../components/ui';
 import { getProfitLossCSV } from '../../utils/reportExports';
 
+/** Today's date in local time (not UTC), as YYYY-MM-DD. */
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+/** YYYY-MM-DD → DD/MM/YYYY without any time-zone shift. */
+const fmtDay = (s?: string | null) => {
+  const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})/.exec(String(s || ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : (s || '—');
+};
+
 export const ProfitLossPage: React.FC = () => {
   const { activeCompany, companyId, isReady } = useActiveCompany();
   const getDefaultStartDate = () => {
@@ -18,7 +30,7 @@ export const ProfitLossPage: React.FC = () => {
     return `${fyYear}-04-01`;
   };
   const [startDate, setStartDate] = useState(getDefaultStartDate());
-  const [endDate, setEndDate] = useState(new Date().toISOString().split('T')[0]);
+  const [endDate, setEndDate] = useState(localToday());
   const [showPrintModal, setShowPrintModal] = useState(false);
   const [showPrintPreview, setShowPrintPreview] = useState(false);
 
@@ -153,7 +165,7 @@ export const ProfitLossPage: React.FC = () => {
             </p>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '16px', fontSize: '13px', fontWeight: 600 }}>
               <span style={{ color: 'var(--color-primary)' }}>PROFIT & LOSS STATEMENT</span>
-              <span>PERIOD: {startDate || 'Inception'} TO {endDate || 'TODAY'}</span>
+              <span>PERIOD: {startDate ? fmtDay(startDate) : 'Inception'} TO {endDate ? fmtDay(endDate) : 'TODAY'}</span>
             </div>
           </div>
 
@@ -182,6 +194,10 @@ export const ProfitLossPage: React.FC = () => {
               <h3 style={{ fontSize: '13px', fontWeight: 700, margin: '0 0 8px', color: '#0f172a' }}>2. COST OF SALES</h3>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingLeft: '8px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span>Opening Stock:</span>
+                  <span>₹{Number(plData.costOfGoods.openingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>Purchases:</span>
                   <span>₹{plData.costOfGoods.purchases.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                 </div>
@@ -192,6 +208,10 @@ export const ProfitLossPage: React.FC = () => {
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>Direct Expenses:</span>
                   <span>₹{plData.costOfGoods.directExpense.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span>Less: Closing Stock:</span>
+                  <span>(₹{Number(plData.costOfGoods.closingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })})</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed #cbd5e1', paddingTop: '6px', fontWeight: 700 }}>
                   <span>Total Cost of Sales (B):</span>
@@ -232,7 +252,7 @@ export const ProfitLossPage: React.FC = () => {
 
             {/* Net Profit */}
             <div style={{ display: 'flex', justifyContent: 'space-between', background: '#ecfdf5', border: '1px solid #059669', padding: '14px 16px', borderRadius: '4px', fontWeight: 800, fontSize: '15px', color: '#047857' }}>
-              <span>NET PROFIT FOR THE PERIOD:</span>
+              <span>{Number(plData?.netProfit ?? plData?.netProfitOrLoss ?? 0) < 0 ? 'NET LOSS FOR THE PERIOD:' : 'NET PROFIT FOR THE PERIOD:'}</span>
               <span>₹{plData.netProfit.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
             </div>
           </div>
@@ -333,6 +353,15 @@ export const ProfitLossPage: React.FC = () => {
             <h3 style={{ fontSize: '15px', fontWeight: 700, borderBottom: '1px solid var(--color-border)', paddingBottom: '8px', color: 'var(--color-primary)' }}>2. COST OF SALES</h3>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px', fontSize: '13px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>Opening Stock (at cost):</span>
+                <span style={{ fontWeight: 600 }}>₹{(plData?.costOfGoods?.openingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+              </div>
+              {Number(plData?.costOfGoods?.openingStockUnposted || 0) > 0 && (
+                <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '-4px' }}>
+                  Includes ₹{Number(plData.costOfGoods.openingStockUnposted).toLocaleString('en-IN', { minimumFractionDigits: 2 })} of stock added in this period without a purchase voucher (manual entry / import), treated as opening stock.
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span>Purchases:</span>
                 <span style={{ fontWeight: 600 }}>₹{(plData?.costOfGoods?.purchases || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
               </div>
@@ -343,6 +372,10 @@ export const ProfitLossPage: React.FC = () => {
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span>Direct Expenses:</span>
                 <span style={{ fontWeight: 600 }}>₹{(plData?.costOfGoods?.directExpense || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>Less: Closing Stock (at cost):</span>
+                <span style={{ fontWeight: 600 }}>(₹{(plData?.costOfGoods?.closingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })})</span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed var(--color-border)', paddingTop: '6px', fontWeight: 700 }}>
                 <span>Total Cost of Sales (B):</span>
@@ -402,7 +435,7 @@ export const ProfitLossPage: React.FC = () => {
             color: 'var(--color-accent)',
             border: '1px solid var(--color-accent)',
           }}>
-            <span>NET PROFIT FOR THE PERIOD:</span>
+            <span>{Number(plData?.netProfit ?? plData?.netProfitOrLoss ?? 0) < 0 ? 'NET LOSS FOR THE PERIOD:' : 'NET PROFIT FOR THE PERIOD:'}</span>
             <span>₹{(plData?.netProfit || plData?.netProfitOrLoss || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
           </div>
         </div>

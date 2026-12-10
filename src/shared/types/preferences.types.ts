@@ -16,7 +16,7 @@ export interface ISystemPreferences {
 export const DEFAULT_SYSTEM_PREFERENCES: ISystemPreferences = {
   timeFormat: '12H',
   dateFormat: 'DD-MM-YYYY',
-  requireLoginOnStartup: false,
+  requireLoginOnStartup: true,
   defaultCurrency: 'USD',         // Diamond industry default
   showDualCurrency: true,
 };

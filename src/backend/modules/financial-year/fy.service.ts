@@ -51,6 +51,12 @@ export class FinancialYearService {
       throw new BadRequestException('This financial year period already exists for this company');
     }
 
+    // FY-03: the company's first FY (or any FY when none is active) becomes active
+    const activeCount = await this.prisma.financialYear.count({
+      where: { companyId, isDeleted: false, isActive: true },
+    });
+    if (activeCount === 0) data.isActive = true;
+
     // If isActive is requested, reset other active years first
     if (data.isActive) {
       await this.prisma.financialYear.updateMany({

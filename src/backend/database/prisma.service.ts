@@ -108,9 +108,21 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           }
         }
 
-        if (financialYearId) {
+        // FY-02: check the FY the voucher date actually falls in (not just the
+        // FY id stored on the record), so earlier years' locks are enforced.
+        const fyIdsToCheck = new Set<number>();
+        if (financialYearId) fyIdsToCheck.add(Number(financialYearId));
+        if (companyId && voucherDate && !isNaN(voucherDate.getTime())) {
+          const dateFy = await this.financialYear.findFirst({
+            where: { companyId: Number(companyId), fromDate: { lte: voucherDate }, toDate: { gte: voucherDate } },
+            select: { id: true },
+          });
+          if (dateFy) fyIdsToCheck.add(dateFy.id);
+        }
+
+        for (const fyId of fyIdsToCheck) {
           const fy = await this.financialYear.findUnique({
-            where: { id: financialYearId },
+            where: { id: fyId },
           });
 
           if (fy) {

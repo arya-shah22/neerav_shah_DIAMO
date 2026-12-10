@@ -1,12 +1,75 @@
 // ═══════════════════════════════════════════════════════════════
 // DIAMO ERP — Dashboard Service
 // Phase 15.1: Real-time telemetry calculations
+//
+// Definitions shared with MIS / Analytics / Outstanding (report-helpers):
+//  • Sales / Purchases = taxable value (ex-GST), net of returns and credit
+//    notes, converted to INR with each document's own exchange rate.
+//  • Receivables / Payables = bill-wise open amounts, returns and credit
+//    notes negative, opening balances included; USD documents are shown
+//    in USD on their own tile and converted (never added as-is) elsewhere.
 // ═══════════════════════════════════════════════════════════════
 
 import { Injectable, Inject } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
-import { VoucherStatus } from '@prisma/client';
 import { IDashboardKpiSummary, IBusinessAnalyticsData } from '../../../shared/types/dashboard.types';
+import {
+  POSTED_INVOICE_STATUSES,
+  r2,
+  docRate,
+  saleSign,
+  purchaseSign,
+  headerTaxable,
+  lineTaxable,
+  todayDateRange,
+  dateKey,
+  localTodayKey,
+  daysSince,
+  loadOutstandingDocs,
+  isOverdue,
+  OutstandingDoc,
+} from '../report/services/report-helpers';
+
+interface SideTotals {
+  total: number;
+  pending: number;
+  pendingCount: number;
+  done: number;
+  overdueAmount: number;
+}
+
+/** Tile figures for one side of the books, split by document currency. */
+function sideTotals(docs: OutstandingDoc[], now: Date) {
+  const blank = (): SideTotals => ({ total: 0, pending: 0, pendingCount: 0, done: 0, overdueAmount: 0 });
+  const inr = blank();
+  const usd = blank();
+  const combined = blank(); // everything in INR at document rates
+
+  for (const d of docs) {
+    const bucket = d.currency === 'USD' ? usd : inr;
+    bucket.total += d.netAmount;
+    bucket.pending += d.outstanding;
+    combined.total += d.netInr;
+    combined.pending += d.outstandingInr;
+    if (d.outstanding > 0.005 && !d.isOpening) {
+      bucket.pendingCount++;
+      combined.pendingCount++;
+    }
+    if (isOverdue(d, now)) {
+      bucket.overdueAmount += d.outstanding;
+      combined.overdueAmount += d.outstandingInr;
+    }
+  }
+  const finish = (t: SideTotals): SideTotals => ({
+    total: r2(t.total),
+    pending: r2(t.pending),
+    pendingCount: t.pendingCount,
+    done: r2(t.total - t.pending),
+    // Overdue can never exceed what is still open.
+    overdueAmount: r2(Math.max(0, Math.min(t.overdueAmount, t.pending))),
+  });
+  return { inr: finish(inr), usd: finish(usd), combined: finish(combined) };
+}
 
 @Injectable()
 export class DashboardService {
@@ -32,391 +95,54 @@ export class DashboardService {
 
     const fyLabel = fy
       ? `${new Date(fy.fromDate).getFullYear()}-${new Date(fy.toDate).getFullYear().toString().slice(-2)}`
-      : 'N/A';
+      : '—';
 
-    // Dates for "Today" queries
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    const now = new Date();
+    const todayKey = localTodayKey(now);
+    const todayRange = todayDateRange(now);
 
-    const todayEnd = new Date();
-    todayEnd.setHours(23, 59, 59, 999);
-
-    // 2. Receivables & Payables Summary (Combines OutstandingBills, SaleInvoices, and PurchaseInvoices)
-    const outstandingBills = await this.prisma.outstandingBill.findMany({
-      where: { companyId, status: { in: ['UNPAID', 'PARTIAL'] } },
-      select: {
-        id: true,
-        billType: true,
-        outstandingAmount: true,
-        dueDate: true,
-      },
-    });
-
-    let pendingReceivables = 0;
-    let pendingReceivableCount = 0;
-    let overdueReceivables = 0;
-    let totalBilledReceivables = 0;
-    let doneReceivedReceivables = 0;
-
-    let pendingPayables = 0;
-    let pendingPayableCount = 0;
-    let overduePayables = 0;
-    let totalBilledPayables = 0;
-    let donePaidPayables = 0;
-
-    const nowTime = new Date().getTime();
-
-    outstandingBills.forEach((bill: any) => {
-      const amount = Number(bill.outstandingAmount || 0);
-      const isOverdue = bill.dueDate && new Date(bill.dueDate).getTime() < nowTime;
-
-      if (bill.billType === 'DEBIT') {
-        pendingReceivables += amount;
-        pendingReceivableCount++;
-        if (isOverdue) overdueReceivables += amount;
-      } else if (bill.billType === 'CREDIT') {
-        pendingPayables += amount;
-        pendingPayableCount++;
-        if (isOverdue) overduePayables += amount;
-      }
-    });
-
-    // Query outstanding sale invoices from sale_invoices table
-    const saleInvoices = await this.prisma.saleInvoice.findMany({
-      where: { companyId, isDeleted: false, status: { not: 'CANCELLED' } },
-      select: { voucherNumber: true, billNumber: true, invoiceType: true, outstandingAmount: true, netAmount: true, jamaAmount: true, dueDate: true, transactionCurrency: true, exchangeRate: true },
-    });
-
-    // Query outstanding purchase invoices from purchase_invoices table
-    const purchaseInvoices = await this.prisma.purchaseInvoice.findMany({
-      where: { companyId, isDeleted: false, status: { not: 'CANCELLED' } },
-      select: { voucherNumber: true, billNumber: true, invoiceType: true, outstandingAmount: true, netAmount: true, jamaAmount: true, dueDate: true, transactionCurrency: true, exchangeRate: true },
-    });
-
-    // Query posted Job Vouchers for Job Work Receivables & Payables
-    const jobVouchers = await this.prisma.jobVoucher.findMany({
-      where: { companyId, isDeleted: false, status: VoucherStatus.POSTED },
-      select: {
-        id: true,
-        voucherNumber: true,
-        billNumber: true,
-        partyId: true,
-        subcontractorPartyId: true,
-        netAmount: true,
-        totalAmount: true,
-        contractorExpenseTotal: true,
-        transactionCurrency: true,
-        exchangeRate: true,
-        voucherDate: true,
-      },
-    });
-
-    const jobSettlements = await this.prisma.cashBankVoucher.findMany({
-      where: { companyId, isDeleted: false },
-      select: { partyId: true, referenceBillNo: true, amount: true },
-    });
-
-    const allJvAdjustments = await this.prisma.journalVoucher.findMany({
-      where: { companyId, isDeleted: false, status: VoucherStatus.POSTED },
-      select: { referenceId: true, totalDebit: true, transactionCurrency: true, exchangeRate: true }
-    });
-
-    // Pre-build a Map of JV settlements indexed by referenceId for O(1) lookups
-    // instead of O(n*m) loop for every invoice
-    const jvSettlementMap = new Map<string, { totalDebitBase: number; isUsd: boolean; exRate: number }[]>();
-    for (const j of allJvAdjustments) {
-      if (!j.referenceId) continue;
-      const key = j.referenceId;
-      if (!jvSettlementMap.has(key)) {
-        jvSettlementMap.set(key, []);
-      }
-      jvSettlementMap.get(key)!.push({
-        totalDebitBase: Number(j.totalDebit),
-        isUsd: j.transactionCurrency === 'USD',
-        exRate: Number(j.exchangeRate) || 1.0,
-      });
-    }
-
-    const getJvSettlement = (billNumber: string | undefined, isUsd: boolean, exRate: number) => {
-      if (!billNumber) return 0;
-      const entries = jvSettlementMap.get(billNumber);
-      if (!entries) return 0;
-      let total = 0;
-      for (const e of entries) {
-        if (isUsd) {
-          const valUsd = e.isUsd ? (e.totalDebitBase / (e.exRate || 1.0)) : (e.totalDebitBase / (exRate || 1.0));
-          total += valUsd;
-        } else {
-          total += e.totalDebitBase;
-        }
-      }
-      return total;
-    };
-
-    let totalBilledReceivablesInr = 0;
-    let pendingReceivablesInr = 0;
-    let pendingReceivableCountInr = 0;
-    let doneReceivedReceivablesInr = 0;
-    let overdueReceivablesInr = 0;
-
-    let totalBilledReceivablesUsd = 0;
-    let pendingReceivablesUsd = 0;
-    let pendingReceivableCountUsd = 0;
-    let doneReceivedReceivablesUsd = 0;
-    let overdueReceivablesUsd = 0;
-
-    let totalBilledPayablesInr = 0;
-    let pendingPayablesInr = 0;
-    let pendingPayableCountInr = 0;
-    let donePaidPayablesInr = 0;
-    let overduePayablesInr = 0;
-
-    let totalBilledPayablesUsd = 0;
-    let pendingPayablesUsd = 0;
-    let pendingPayableCountUsd = 0;
-    let donePaidPayablesUsd = 0;
-    let overduePayablesUsd = 0;
-
-    // Process sale invoices for receivables
-    saleInvoices.forEach((inv: any) => {
-      const isUsd = inv.transactionCurrency === 'USD';
-      const exRate = isUsd ? (Number(inv.exchangeRate) || 1) : 1;
-      const netBase = Number(inv.netAmount || 0) * exRate;
-      const jamaBase = Number(inv.jamaAmount || 0) * exRate;
-      const netRaw = Number(inv.netAmount || 0);
-      const jamaRaw = Number(inv.jamaAmount || 0);
-      const jvPaid = getJvSettlement(inv.voucherNumber || inv.billNumber, isUsd, exRate);
-
-      const baseOutstanding = inv.outstandingAmount !== null && inv.outstandingAmount !== undefined
-        ? Number(inv.outstandingAmount)
-        : Math.max(0, netRaw - jamaRaw);
-      const outstandingRaw = Math.max(0, baseOutstanding - jvPaid);
-      const outstandingBase = outstandingRaw * exRate;
-      
-      const isOverdue = inv.dueDate && new Date(inv.dueDate).getTime() < nowTime;
-
-      if (inv.invoiceType === 'SALE_INVOICE' || inv.invoiceType === 'SALE_DEBIT_NOTE') {
-        totalBilledReceivables += netBase;
-        doneReceivedReceivables += jamaBase;
-
-        if (isUsd) {
-          totalBilledReceivablesUsd += netRaw;
-          doneReceivedReceivablesUsd += jamaRaw + jvPaid;
-          if (outstandingRaw > 0) {
-            pendingReceivablesUsd += outstandingRaw;
-            pendingReceivableCountUsd++;
-            if (isOverdue) overdueReceivablesUsd += outstandingRaw;
-          }
-        } else {
-          totalBilledReceivablesInr += netRaw;
-          doneReceivedReceivablesInr += jamaRaw + jvPaid;
-          if (outstandingRaw > 0) {
-            pendingReceivablesInr += outstandingRaw;
-            pendingReceivableCountInr++;
-            if (isOverdue) overdueReceivablesInr += outstandingRaw;
-          }
-        }
-
-        if (outstandingBase > 0 && outstandingBills.length === 0) {
-          pendingReceivables += outstandingBase;
-          pendingReceivableCount++;
-          if (isOverdue) overdueReceivables += outstandingBase;
-        }
-      }
-    });
-
-    // Process purchase invoices for payables
-    purchaseInvoices.forEach((inv: any) => {
-      const isUsd = inv.transactionCurrency === 'USD';
-      const exRate = isUsd ? (Number(inv.exchangeRate) || 1) : 1;
-      const netBase = Number(inv.netAmount || 0) * exRate;
-      const jamaBase = Number(inv.jamaAmount || 0) * exRate;
-      const netRaw = Number(inv.netAmount || 0);
-      const jamaRaw = Number(inv.jamaAmount || 0);
-      const jvPaid = getJvSettlement(inv.voucherNumber || inv.billNumber, isUsd, exRate);
-
-      const baseOutstanding = inv.outstandingAmount !== null && inv.outstandingAmount !== undefined
-        ? Number(inv.outstandingAmount)
-        : Math.max(0, netRaw - jamaRaw);
-      const outstandingRaw = Math.max(0, baseOutstanding - jvPaid);
-      const outstandingBase = outstandingRaw * exRate;
-      
-      const isOverdue = inv.dueDate && new Date(inv.dueDate).getTime() < nowTime;
-
-      if (inv.invoiceType === 'PURCHASE_INVOICE' || inv.invoiceType === 'PURCHASE_DEBIT_NOTE') {
-        totalBilledPayables += netBase;
-        donePaidPayables += jamaBase;
-
-        if (isUsd) {
-          totalBilledPayablesUsd += netRaw;
-          donePaidPayablesUsd += jamaRaw + jvPaid;
-          if (outstandingRaw > 0) {
-            pendingPayablesUsd += outstandingRaw;
-            pendingPayableCountUsd++;
-            if (isOverdue) overduePayablesUsd += outstandingRaw;
-          }
-        } else {
-          totalBilledPayablesInr += netRaw;
-          donePaidPayablesInr += jamaRaw + jvPaid;
-          if (outstandingRaw > 0) {
-            pendingPayablesInr += outstandingRaw;
-            pendingPayableCountInr++;
-            if (isOverdue) overduePayablesInr += outstandingRaw;
-          }
-        }
-
-        if (outstandingBase > 0) {
-          pendingPayables += outstandingBase;
-          pendingPayableCount++;
-          if (isOverdue) overduePayables += outstandingBase;
-        }
-      }
-    });
-
-    // Process posted Job Vouchers for Receivables & Payables (both USD and INR)
-    jobVouchers.forEach((jv: any) => {
-      const isUsd = jv.transactionCurrency === 'USD';
-      const exRate = isUsd ? (Number(jv.exchangeRate) || 1) : 1;
-      const billNum = jv.voucherNumber || jv.billNumber;
-
-      // 1. Client Receivable (Party)
-      const clientTotalRaw = Number(jv.netAmount || jv.totalAmount || 0);
-      if (clientTotalRaw > 0) {
-        const clientSettled = jobSettlements
-          .filter((s: any) => s.partyId === jv.partyId && s.referenceBillNo === billNum)
-          .reduce((sum: number, s: any) => sum + Number(s.amount || 0), 0) + getJvSettlement(billNum, isUsd, exRate);
-        const outstandingRaw = Math.max(0, clientTotalRaw - clientSettled);
-        const outstandingBase = outstandingRaw * exRate;
-
-        if (isUsd) {
-          totalBilledReceivablesUsd += clientTotalRaw;
-          doneReceivedReceivablesUsd += clientSettled;
-          if (outstandingRaw > 0) {
-            pendingReceivablesUsd += outstandingRaw;
-            pendingReceivableCountUsd++;
-          }
-        } else {
-          totalBilledReceivablesInr += clientTotalRaw;
-          doneReceivedReceivablesInr += clientSettled;
-          if (outstandingRaw > 0) {
-            pendingReceivablesInr += outstandingRaw;
-            pendingReceivableCountInr++;
-          }
-        }
-
-        if (outstandingBase > 0) {
-          totalBilledReceivables += clientTotalRaw * exRate;
-          doneReceivedReceivables += clientSettled * exRate;
-          pendingReceivables += outstandingBase;
-          pendingReceivableCount++;
-        }
-      }
-
-      // 2. Subcontractor Payable (Factory Vendor)
-      const contractorTotalRaw = Number(jv.contractorExpenseTotal || 0);
-      if (contractorTotalRaw > 0 && jv.subcontractorPartyId) {
-        const contractorSettled = jobSettlements
-          .filter((s: any) => s.partyId === jv.subcontractorPartyId && s.referenceBillNo === billNum)
-          .reduce((sum: number, s: any) => sum + Number(s.amount || 0), 0) + getJvSettlement(billNum, isUsd, exRate);
-        const outstandingRaw = Math.max(0, contractorTotalRaw - contractorSettled);
-        const outstandingBase = outstandingRaw * exRate;
-
-        if (isUsd) {
-          totalBilledPayablesUsd += contractorTotalRaw;
-          donePaidPayablesUsd += contractorSettled;
-          if (outstandingRaw > 0) {
-            pendingPayablesUsd += outstandingRaw;
-            pendingPayableCountUsd++;
-          }
-        } else {
-          totalBilledPayablesInr += contractorTotalRaw;
-          donePaidPayablesInr += contractorSettled;
-          if (outstandingRaw > 0) {
-            pendingPayablesInr += outstandingRaw;
-            pendingPayableCountInr++;
-          }
-        }
-
-        if (outstandingBase > 0) {
-          totalBilledPayables += contractorTotalRaw * exRate;
-          donePaidPayables += contractorSettled * exRate;
-          pendingPayables += outstandingBase;
-          pendingPayableCount++;
-        }
-      }
-    });
+    // 2. Receivables & Payables (DASH-04): bill-wise, returns / credit notes
+    // negative, opening balances included, USD kept in USD on its own tile.
+    const [recv, pay] = await Promise.all([
+      loadOutstandingDocs(this.prisma, companyId, 'RECEIVABLE'),
+      loadOutstandingDocs(this.prisma, companyId, 'PAYABLE'),
+    ]);
+    const recvTotals = sideTotals(recv.docs, now);
+    const payTotals = sideTotals(pay.docs, now);
 
     // Accounts Master Count
     const accounts = await this.prisma.account.findMany({
       where: { companyId, isDeleted: false, status: 'ACTIVE' },
       select: { id: true, accountGroupId: true },
     });
-
-    const accountGroupIds = accounts.map((a: any) => a.accountGroupId);
-    const accountGroups = await this.prisma.accountGroup.findMany({
-      where: { id: { in: accountGroupIds } },
-      select: { id: true, groupName: true, nature: true },
-    });
-
-    const groupNatureMap = new Map<number, string>();
-    accountGroups.forEach((g: any) => groupNatureMap.set(g.id, `${g.groupName} ${g.nature}`.toUpperCase()));
-
     let customerCount = 0;
     let supplierCount = 0;
-
     accounts.forEach((acc: any) => {
-      const groupText = groupNatureMap.get(acc.accountGroupId) || '';
-      if (groupText.includes('DEBTOR') || groupText.includes('CUSTOMER')) {
-        customerCount++;
-      } else if (groupText.includes('CREDITOR') || groupText.includes('SUPPLIER')) {
-        supplierCount++;
-      }
+      const kind = recv.groupKinds.get(acc.accountGroupId);
+      if (kind === 'DEBTOR') customerCount++;
+      else if (kind === 'CREDITOR') supplierCount++;
     });
 
-    // Today's Sales Invoices
-    const salesToday = await this.prisma.saleInvoice.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        OR: [
-          { invoiceDate: { gte: todayStart, lte: todayEnd } },
-          { createdAt: { gte: todayStart, lte: todayEnd } },
-        ],
-      },
-      select: { netAmount: true, transactionCurrency: true, exchangeRate: true },
+    // Today's sales / purchases (DASH-01): by document date only (a back-dated
+    // bill entered today is not today's sale), ex-GST, net of returns, in INR.
+    const amountSelect = {
+      invoiceType: true, netAmount: true, totalCgst: true, totalSgst: true, totalIgst: true,
+      totalCess: true, roundOff: true, transactionCurrency: true, exchangeRate: true,
+    };
+    const salesToday: any[] = await (this.prisma as any).saleInvoice.findMany({
+      where: { companyId, isDeleted: false, status: { in: POSTED_INVOICE_STATUSES }, invoiceDate: todayRange },
+      select: amountSelect,
     });
-
-    let salesTodayValue = 0;
-    salesToday.forEach((s: any) => {
-      const exRate = s.transactionCurrency === 'USD' ? (Number(s.exchangeRate) || 1) : 1;
-      salesTodayValue += Number(s.netAmount || 0) * exRate;
+    const purchasesToday: any[] = await (this.prisma as any).purchaseInvoice.findMany({
+      where: { companyId, isDeleted: false, status: { in: POSTED_INVOICE_STATUSES }, invoiceDate: todayRange },
+      select: amountSelect,
     });
+    const salesTodayValue = r2(salesToday.reduce((s, inv) => s + saleSign(inv.invoiceType) * headerTaxable(inv) * docRate(inv), 0));
+    const purchaseTodayValue = r2(purchasesToday.reduce((s, inv) => s + purchaseSign(inv.invoiceType) * headerTaxable(inv) * docRate(inv), 0));
+    const salesTodayCount = salesToday.filter((s) => s.invoiceType === 'SALE_INVOICE').length;
+    const purchaseTodayCount = purchasesToday.filter((p) => p.invoiceType === 'PURCHASE_INVOICE').length;
 
-    // Today's Purchase Invoices
-    const purchasesToday = await this.prisma.purchaseInvoice.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        OR: [
-          { invoiceDate: { gte: todayStart, lte: todayEnd } },
-          { createdAt: { gte: todayStart, lte: todayEnd } },
-        ],
-      },
-      select: { netAmount: true, transactionCurrency: true, exchangeRate: true },
-    });
-
-    let purchaseTodayValue = 0;
-    purchasesToday.forEach((p: any) => {
-      const exRate = p.transactionCurrency === 'USD' ? (Number(p.exchangeRate) || 1) : 1;
-      purchaseTodayValue += Number(p.netAmount || 0) * exRate;
-    });
-
-    // Cash & Bank Vouchers and Account Balances
-    const allCashBankVouchers = await this.prisma.cashBankVoucher.findMany({
-      where: { companyId, isDeleted: false },
-      select: { transactionType: true, amount: true, voucherDate: true, createdAt: true },
-    });
-
+    // Cash & Bank account balances
     const cashBankAccounts = await this.prisma.account.findMany({
       where: {
         companyId,
@@ -501,43 +227,26 @@ export class DashboardService {
       }
     });
 
+    // Today's cash / bank receipts and payments (DASH-02 / DASH-03): today's
+    // vouchers only, USD vouchers converted at their own rate.
+    const todaysVouchers = await this.prisma.cashBankVoucher.findMany({
+      where: { companyId, isDeleted: false, voucherDate: todayRange },
+      select: { transactionType: true, amount: true, transactionCurrency: true, exchangeRate: true, voucherDate: true },
+    });
+
     let cashReceiptsToday = 0;
     let cashPaymentsToday = 0;
     let bankReceiptsToday = 0;
     let bankPaymentsToday = 0;
 
-    let totalCashReceipts = 0;
-    let totalCashPayments = 0;
-    let totalBankReceipts = 0;
-    let totalBankPayments = 0;
-
-    allCashBankVouchers.forEach((v: any) => {
-      const amt = Number(v.amount || 0);
-      const vDate = new Date(v.voucherDate || v.createdAt);
-      const isToday = vDate >= todayStart && vDate <= todayEnd;
-
-      if (v.transactionType === 'CASH_RECEIPT') {
-        totalCashReceipts += amt;
-        if (isToday) cashReceiptsToday += amt;
-      }
-      if (v.transactionType === 'CASH_PAYMENT') {
-        totalCashPayments += amt;
-        if (isToday) cashPaymentsToday += amt;
-      }
-      if (v.transactionType === 'BANK_RECEIPT') {
-        totalBankReceipts += amt;
-        if (isToday) bankReceiptsToday += amt;
-      }
-      if (v.transactionType === 'BANK_PAYMENT') {
-        totalBankPayments += amt;
-        if (isToday) bankPaymentsToday += amt;
-      }
+    todaysVouchers.forEach((v: any) => {
+      if (dateKey(v.voucherDate) !== todayKey) return;
+      const amt = Number(v.amount || 0) * docRate(v);
+      if (v.transactionType === 'CASH_RECEIPT') cashReceiptsToday += amt;
+      if (v.transactionType === 'CASH_PAYMENT') cashPaymentsToday += amt;
+      if (v.transactionType === 'BANK_RECEIPT') bankReceiptsToday += amt;
+      if (v.transactionType === 'BANK_PAYMENT') bankPaymentsToday += amt;
     });
-
-    const displayCashReceipts = cashReceiptsToday > 0 || cashPaymentsToday > 0 ? cashReceiptsToday : totalCashReceipts;
-    const displayCashPayments = cashReceiptsToday > 0 || cashPaymentsToday > 0 ? cashPaymentsToday : totalCashPayments;
-    const displayBankReceipts = bankReceiptsToday > 0 || bankPaymentsToday > 0 ? bankReceiptsToday : totalBankReceipts;
-    const displayBankPayments = bankReceiptsToday > 0 || bankPaymentsToday > 0 ? bankPaymentsToday : totalBankPayments;
 
     // 3. Stock Telemetry
     // Valuation reads the packet's own base-currency cost. It used to rebuild
@@ -556,18 +265,24 @@ export class DashboardService {
         totalCostInr: true,
         costExchangeRate: true,
         costCurrency: true,
+        currentOwnership: true,
       },
     });
 
     let totalCarats = 0;
-    let totalPackets = packets.length;
+    let totalPackets = 0;
     let availablePackets = 0;
     let heldPackets = 0;
     let certifiedCount = 0;
     let nonCertifiedCount = 0;
     let totalValuation = 0;
 
-    packets.forEach((p: any) => {
+    // On hand = Available + Hold + Job Work, company-owned (same as the Stock Report, STK-11).
+    const onHandPackets = (packets as any[]).filter(
+      (p) => ['AVAILABLE', 'HOLD', 'ON_HOLD', 'JOB_WORK'].includes(p.currentStatus) && p.currentOwnership !== 'SUPPLIER_MEMO',
+    );
+    totalPackets = onHandPackets.length;
+    onHandPackets.forEach((p: any) => {
       const wt = Number(p.caratWeight || 0);
       // Prefer the stored base-currency cost; fall back to converting the
       // as-entered figure for packets written before the currency columns.
@@ -596,56 +311,56 @@ export class DashboardService {
 
     return {
       header: {
-        companyName: company?.companyName || 'DIAMO ERP Enterprise',
+        companyName: company?.companyName || '',
         companyLogo: company?.logoPath || undefined,
-        userName: user?.fullName || 'Administrator',
-        userRole: user?.isSuperAdmin ? 'Super Administrator' : user?.designation || 'Chief Operator',
+        userName: user?.fullName || '',
+        userRole: user?.isSuperAdmin ? 'Super Administrator' : user?.designation || '',
         financialYearLabel: fyLabel,
         lastLoginAt: user?.lastLoginAt || undefined,
       },
       receivables: {
-        total: totalBilledReceivables,
-        pending: pendingReceivables,
-        pendingCount: pendingReceivableCount,
-        doneReceived: doneReceivedReceivables,
-        receivedToday: cashReceiptsToday + bankReceiptsToday,
-        overdueAmount: overdueReceivables,
+        total: recvTotals.combined.total,
+        pending: recvTotals.combined.pending,
+        pendingCount: recvTotals.combined.pendingCount,
+        doneReceived: recvTotals.combined.done,
+        receivedToday: r2(cashReceiptsToday + bankReceiptsToday),
+        overdueAmount: recvTotals.combined.overdueAmount,
       },
       receivablesInr: {
-        total: totalBilledReceivablesInr,
-        pending: pendingReceivablesInr,
-        pendingCount: pendingReceivableCountInr,
-        doneReceived: doneReceivedReceivablesInr,
-        overdueAmount: overdueReceivablesInr,
+        total: recvTotals.inr.total,
+        pending: recvTotals.inr.pending,
+        pendingCount: recvTotals.inr.pendingCount,
+        doneReceived: recvTotals.inr.done,
+        overdueAmount: recvTotals.inr.overdueAmount,
       },
       receivablesUsd: {
-        total: totalBilledReceivablesUsd,
-        pending: pendingReceivablesUsd,
-        pendingCount: pendingReceivableCountUsd,
-        doneReceived: doneReceivedReceivablesUsd,
-        overdueAmount: overdueReceivablesUsd,
+        total: recvTotals.usd.total,
+        pending: recvTotals.usd.pending,
+        pendingCount: recvTotals.usd.pendingCount,
+        doneReceived: recvTotals.usd.done,
+        overdueAmount: recvTotals.usd.overdueAmount,
       },
       payables: {
-        total: totalBilledPayables,
-        pending: pendingPayables,
-        pendingCount: pendingPayableCount,
-        donePaid: donePaidPayables,
-        paidToday: cashPaymentsToday + bankPaymentsToday,
-        overdueAmount: overduePayables,
+        total: payTotals.combined.total,
+        pending: payTotals.combined.pending,
+        pendingCount: payTotals.combined.pendingCount,
+        donePaid: payTotals.combined.done,
+        paidToday: r2(cashPaymentsToday + bankPaymentsToday),
+        overdueAmount: payTotals.combined.overdueAmount,
       },
       payablesInr: {
-        total: totalBilledPayablesInr,
-        pending: pendingPayablesInr,
-        pendingCount: pendingPayableCountInr,
-        donePaid: donePaidPayablesInr,
-        overdueAmount: overduePayablesInr,
+        total: payTotals.inr.total,
+        pending: payTotals.inr.pending,
+        pendingCount: payTotals.inr.pendingCount,
+        donePaid: payTotals.inr.done,
+        overdueAmount: payTotals.inr.overdueAmount,
       },
       payablesUsd: {
-        total: totalBilledPayablesUsd,
-        pending: pendingPayablesUsd,
-        pendingCount: pendingPayableCountUsd,
-        donePaid: donePaidPayablesUsd,
-        overdueAmount: overduePayablesUsd,
+        total: payTotals.usd.total,
+        pending: payTotals.usd.pending,
+        pendingCount: payTotals.usd.pendingCount,
+        donePaid: payTotals.usd.done,
+        overdueAmount: payTotals.usd.overdueAmount,
       },
       stock: {
         totalCarats: Number(totalCarats.toFixed(2)),
@@ -658,23 +373,27 @@ export class DashboardService {
       },
       todaySales: {
         totalValue: salesTodayValue,
-        invoiceCount: salesToday.length,
+        invoiceCount: salesTodayCount,
+        noteCount: salesToday.length - salesTodayCount,
       },
       todayPurchases: {
         totalValue: purchaseTodayValue,
-        billCount: purchasesToday.length,
+        billCount: purchaseTodayCount,
+        noteCount: purchasesToday.length - purchaseTodayCount,
       },
       todayCash: {
-        receipts: displayCashReceipts,
-        payments: displayCashPayments,
-        netBalance: finalCashNetBalance,
-        usdBalance: finalCashUsdBalance,
+        receipts: r2(cashReceiptsToday),
+        payments: r2(cashPaymentsToday),
+        netFlow: r2(cashReceiptsToday - cashPaymentsToday),
+        netBalance: r2(finalCashNetBalance),
+        usdBalance: r2(finalCashUsdBalance),
       },
       todayBank: {
-        receipts: displayBankReceipts,
-        payments: displayBankPayments,
-        netBalance: finalBankNetBalance,
-        usdBalance: finalBankUsdBalance,
+        receipts: r2(bankReceiptsToday),
+        payments: r2(bankPaymentsToday),
+        netFlow: r2(bankReceiptsToday - bankPaymentsToday),
+        netBalance: r2(finalBankNetBalance),
+        usdBalance: r2(finalBankUsdBalance),
       },
       businessSummary: {
         customerCount,
@@ -692,31 +411,47 @@ export class DashboardService {
 
     // 1. Fetch Sales Invoices & Items
     const salesInvoices = await this.prisma.saleInvoice.findMany({
-      where: { companyId, isDeleted: false, status: { not: 'CANCELLED' } },
+      where: { companyId, isDeleted: false, status: { in: POSTED_INVOICE_STATUSES as any[] } },
       include: { customer: true, items: { include: { quality: true } } },
     });
 
-    // 2. Fetch Purchase Invoices & Items
+    // 2. Fetch Purchase Invoices
     const purchaseInvoices = await this.prisma.purchaseInvoice.findMany({
-      where: { companyId, isDeleted: false, status: { not: 'CANCELLED' } },
-      include: { supplier: true, items: { include: { quality: true } } },
+      where: { companyId, isDeleted: false, status: { in: POSTED_INVOICE_STATUSES as any[] } },
+      include: { supplier: true },
     });
 
-    // 3. Fetch Stock Packets for Aging Profile
+    // 3. Fetch Stock Packets (aging profile, and the cost of the goods sold)
     const stockPackets = await this.prisma.stockPacket.findMany({
       where: { companyId, isDeleted: false },
-      select: { createdAt: true, caratWeight: true, totalCost: true, currentStatus: true },
+      select: {
+        id: true, createdAt: true, caratWeight: true, totalCost: true, totalCostInr: true,
+        costCurrency: true, costExchangeRate: true, costPerCarat: true, costPerCaratInr: true, currentStatus: true, currentOwnership: true,
+      },
     });
+    const packetCostPerCt = new Map<number, number>();
+    for (const p of stockPackets as any[]) {
+      const perCt =
+        p.costPerCaratInr != null
+          ? Number(p.costPerCaratInr)
+          : Number(p.costPerCarat || 0) * (p.costCurrency === 'USD' ? Number(p.costExchangeRate) || 1 : 1);
+      packetCostPerCt.set(p.id, perCt);
+    }
 
     // Monthly aggregates map for past rolling months (6 or 12)
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const monthlySalesMap = new Map<string, { sales: number; count: number }>();
+    const monthKeyOf = (d: Date | string) => {
+      const k = dateKey(d);
+      const [y, m] = k.split('-').map(Number);
+      return `${monthNames[m - 1]} ${String(y).slice(-2)}`;
+    };
+    const monthlySalesMap = new Map<string, { sales: number; count: number; cogs: number }>();
     const monthlyPurchaseMap = new Map<string, { purchases: number; count: number }>();
 
     for (let i = count - 1; i >= 0; i--) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
       const mKey = `${monthNames[d.getMonth()]} ${d.getFullYear().toString().slice(-2)}`;
-      monthlySalesMap.set(mKey, { sales: 0, count: 0 });
+      monthlySalesMap.set(mKey, { sales: 0, count: 0, cogs: 0 });
       monthlyPurchaseMap.set(mKey, { purchases: 0, count: 0 });
     }
 
@@ -724,31 +459,41 @@ export class DashboardService {
     const qualityMap = new Map<string, { carats: number; salesValue: number }>();
 
     salesInvoices.forEach((inv: any) => {
-      const d = new Date(inv.invoiceDate || inv.createdAt);
-      const mKey = `${monthNames[d.getMonth()]} ${d.getFullYear().toString().slice(-2)}`;
-      const exRate = inv.transactionCurrency === 'USD' ? (Number(inv.exchangeRate) || 1) : 1;
-      const net = Number(inv.netAmount || 0) * exRate;
+      const mKey = monthKeyOf(inv.invoiceDate || inv.createdAt);
+      const sign = saleSign(inv.invoiceType);
+      const rate = docRate(inv);
+      // Ex-GST, net of returns, INR (same definition as the Dashboard).
+      const net = sign * headerTaxable(inv) * rate;
+      const isInvoice = inv.invoiceType === 'SALE_INVOICE';
+
+      // Cost of the packets sold (returns put the cost back).
+      let cogs = 0;
+      (inv.items || []).forEach((it: any) => {
+        if (it.stockPacketId && packetCostPerCt.has(it.stockPacketId)) {
+          cogs += sign * Number(it.carats || 0) * (packetCostPerCt.get(it.stockPacketId) || 0);
+        }
+      });
 
       if (monthlySalesMap.has(mKey)) {
         const curr = monthlySalesMap.get(mKey)!;
         curr.sales += net;
-        curr.count += 1;
+        curr.cogs += cogs;
+        if (isInvoice) curr.count += 1;
       }
 
       // Customer stats
-      const custName = inv.customer?.accountName || 'Walk-in Party';
+      const custName = inv.customer?.accountName || '—';
       const custObj = customerMap.get(custName) || { name: custName, spent: 0, count: 0 };
       custObj.spent += net;
-      custObj.count += 1;
+      if (isInvoice) custObj.count += 1;
       customerMap.set(custName, custObj);
 
       // Quality stats
       (inv.items || []).forEach((it: any) => {
-        const qName = it.quality?.qualityName || it.qualityName || 'Standard';
+        const qName = it.quality?.qualityName || '—';
         const qObj = qualityMap.get(qName) || { carats: 0, salesValue: 0 };
-        const itemValInr = Number(it.netAmount || it.amount || it.grossAmount || 0) * exRate;
-        qObj.carats += Number(it.carats || 0);
-        qObj.salesValue += itemValInr;
+        qObj.carats += sign * Number(it.carats || 0);
+        qObj.salesValue += sign * lineTaxable(it) * rate;
         qualityMap.set(qName, qObj);
       });
     });
@@ -756,52 +501,54 @@ export class DashboardService {
     const supplierMap = new Map<string, { name: string; purchased: number; count: number }>();
 
     purchaseInvoices.forEach((inv: any) => {
-      const d = new Date(inv.invoiceDate || inv.createdAt);
-      const mKey = `${monthNames[d.getMonth()]} ${d.getFullYear().toString().slice(-2)}`;
-      const exRate = inv.transactionCurrency === 'USD' ? (Number(inv.exchangeRate) || 1) : 1;
-      const net = Number(inv.netAmount || 0) * exRate;
+      const mKey = monthKeyOf(inv.invoiceDate || inv.createdAt);
+      const net = purchaseSign(inv.invoiceType) * headerTaxable(inv) * docRate(inv);
+      const isBill = inv.invoiceType === 'PURCHASE_INVOICE';
 
       if (monthlyPurchaseMap.has(mKey)) {
         const curr = monthlyPurchaseMap.get(mKey)!;
         curr.purchases += net;
-        curr.count += 1;
+        if (isBill) curr.count += 1;
       }
 
       // Supplier stats
-      const suppName = inv.supplier?.accountName || 'Direct Vendor';
+      const suppName = inv.supplier?.accountName || '—';
       const suppObj = supplierMap.get(suppName) || { name: suppName, purchased: 0, count: 0 };
       suppObj.purchased += net;
-      suppObj.count += 1;
+      if (isBill) suppObj.count += 1;
       supplierMap.set(suppName, suppObj);
     });
 
     // Build array structures
     const monthlySalesTrend = Array.from(monthlySalesMap.entries()).map(([month, val]) => ({
       month,
-      sales: val.sales,
+      sales: r2(val.sales),
       invoices: val.count,
     }));
 
     const monthlyPurchaseTrend = Array.from(monthlyPurchaseMap.entries()).map(([month, val]) => ({
       month,
-      purchases: val.purchases,
+      purchases: r2(val.purchases),
       bills: val.count,
     }));
 
-    const monthlyProfitTrend = monthlySalesTrend.map((s, idx) => {
-      const p = monthlyPurchaseTrend[idx]?.purchases || 0;
-      const profit = Math.max(0, s.sales - p);
-      const marginPct = s.sales > 0 ? (profit / s.sales) * 100 : 0;
+    // Gross profit = ex-GST sales minus the cost of the packets sold (ANA-01).
+    // It used to be max(0, sales - purchases), so a month in which more stock
+    // was bought than sold always showed ₹0 / 0%.
+    const monthlyProfitTrend = Array.from(monthlySalesMap.entries()).map(([month, val], idx) => {
+      const profit = val.sales - val.cogs;
+      const marginPct = val.sales !== 0 ? (profit / val.sales) * 100 : 0;
       return {
-        month: s.month,
-        grossRevenue: s.sales,
-        purchaseCost: p,
-        grossProfit: profit,
+        month,
+        grossRevenue: r2(val.sales),
+        purchaseCost: monthlyPurchaseTrend[idx]?.purchases || 0,
+        costOfSales: r2(val.cogs),
+        grossProfit: r2(profit),
         marginPct: Number(marginPct.toFixed(1)),
       };
     });
 
-    // Stock Aging breakdown
+    // Stock Aging breakdown (unsold stock, valued in INR)
     const agingBuckets = {
       '0-30 Days': { carats: 0, count: 0, value: 0 },
       '31-60 Days': { carats: 0, count: 0, value: 0 },
@@ -809,52 +556,45 @@ export class DashboardService {
       '90+ Days': { carats: 0, count: 0, value: 0 },
     };
 
-    const nowTs = now.getTime();
     stockPackets.forEach((pkt: any) => {
-      if (pkt.currentStatus === 'SOLD') return;
-      const ageDays = Math.floor((nowTs - new Date(pkt.createdAt).getTime()) / (1000 * 60 * 60 * 24));
+      if (!['AVAILABLE', 'HOLD', 'JOB_WORK'].includes(pkt.currentStatus) || pkt.currentOwnership === 'SUPPLIER_MEMO') return;
+      const ageDays = Math.max(0, daysSince(pkt.createdAt, now));
       const c = Number(pkt.caratWeight || 0);
-      const v = Number(pkt.totalCost || 0);
+      const v =
+        pkt.totalCostInr != null
+          ? Number(pkt.totalCostInr)
+          : Number(pkt.totalCost || 0) * (pkt.costCurrency === 'USD' ? Number(pkt.costExchangeRate) || 1 : 1);
 
-      if (ageDays <= 30) {
-        agingBuckets['0-30 Days'].carats += c;
-        agingBuckets['0-30 Days'].count += 1;
-        agingBuckets['0-30 Days'].value += v;
-      } else if (ageDays <= 60) {
-        agingBuckets['31-60 Days'].carats += c;
-        agingBuckets['31-60 Days'].count += 1;
-        agingBuckets['31-60 Days'].value += v;
-      } else if (ageDays <= 90) {
-        agingBuckets['61-90 Days'].carats += c;
-        agingBuckets['61-90 Days'].count += 1;
-        agingBuckets['61-90 Days'].value += v;
-      } else {
-        agingBuckets['90+ Days'].carats += c;
-        agingBuckets['90+ Days'].count += 1;
-        agingBuckets['90+ Days'].value += v;
-      }
+      const bucket =
+        ageDays <= 30 ? agingBuckets['0-30 Days']
+        : ageDays <= 60 ? agingBuckets['31-60 Days']
+        : ageDays <= 90 ? agingBuckets['61-90 Days']
+        : agingBuckets['90+ Days'];
+      bucket.carats += c;
+      bucket.count += 1;
+      bucket.value += v;
     });
 
     const stockAgingProfile = Object.entries(agingBuckets).map(([range, val]) => ({
       range,
       carats: Number(val.carats.toFixed(2)),
       count: val.count,
-      value: val.value,
+      value: r2(val.value),
     }));
 
     const qualityWiseShare = Array.from(qualityMap.entries()).map(([qualityName, val]) => ({
       qualityName,
       carats: Number(val.carats.toFixed(2)),
-      salesValue: val.salesValue,
+      salesValue: r2(val.salesValue),
     })).sort((a, b) => b.salesValue - a.salesValue);
 
     const topCustomers = Array.from(customerMap.values())
-      .map((c) => ({ customerName: c.name, totalSpent: c.spent, invoiceCount: c.count }))
+      .map((c) => ({ customerName: c.name, totalSpent: r2(c.spent), invoiceCount: c.count }))
       .sort((a, b) => b.totalSpent - a.totalSpent)
       .slice(0, 5);
 
     const topSuppliers = Array.from(supplierMap.values())
-      .map((s) => ({ supplierName: s.name, totalPurchased: s.purchased, billCount: s.count }))
+      .map((s) => ({ supplierName: s.name, totalPurchased: r2(s.purchased), billCount: s.count }))
       .sort((a, b) => b.totalPurchased - a.totalPurchased)
       .slice(0, 5);
 

@@ -430,8 +430,13 @@ export const AdminConsolePage: React.FC = () => {
       return;
     }
 
-    if (modalMode === 'create' && !staffPassword) {
-      showToast('Password is required when creating a new user account.', 'warning');
+    if (modalMode === 'create' && (!staffPassword || staffPassword.length < 6)) {
+      showToast('Password must be at least 6 characters (the same rule as the login screen).', 'warning');
+      return;
+    }
+
+    if (staffCompanies.length === 0) {
+      showToast('Tick at least one company for this user, otherwise they cannot open any company.', 'warning');
       return;
     }
 
@@ -479,11 +484,7 @@ export const AdminConsolePage: React.FC = () => {
   };
 
   const toggleCompanySelection = (id: number) => {
-    if (staffCompanies.includes(id)) {
-      setStaffCompanies(staffCompanies.filter((cid) => cid !== id));
-    } else {
-      setStaffCompanies([...staffCompanies, id]);
-    }
+    setStaffCompanies((prev) => (prev.includes(id) ? prev.filter((cid) => cid !== id) : [...prev, id]));
   };
 
   // Password reset operations
@@ -1387,37 +1388,42 @@ export const AdminConsolePage: React.FC = () => {
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '12px', padding: '16px 20px' }}>
               <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>DATABASE LATENCY</div>
               <div style={{ fontSize: '20px', fontWeight: 800, color: '#16a34a', marginTop: '4px' }}>
-                {healthStatus?.database?.dbLatencyMs !== undefined ? `${healthStatus.database.dbLatencyMs} ms` : '12 ms'}
+                {healthStatus?.database?.dbLatencyMs !== undefined ? `${healthStatus.database.dbLatencyMs} ms` : '—'}
               </div>
-              <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '2px' }}>Response Speed: Super Fast</div>
+              <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
+                {healthStatus?.database?.dbLatencyMs === undefined ? 'Not measured yet' : healthStatus.database.dbLatencyMs > 250 ? 'Response Speed: Slow' : 'Response Speed: Normal'}
+              </div>
             </div>
 
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '12px', padding: '16px 20px' }}>
               <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>DATABASE SIZE</div>
               <div style={{ fontSize: '20px', fontWeight: 800, color: '#0284c7', marginTop: '4px' }}>
-                {healthStatus?.database?.dbSizeMb !== undefined ? `${healthStatus.database.dbSizeMb} MB` : '14.2 MB'}
+                {healthStatus?.database?.dbSizeMb !== undefined && healthStatus?.database?.dbSizeMb !== null ? `${healthStatus.database.dbSizeMb} MB` : '—'}
               </div>
               <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
-                {healthStatus?.database?.tableCount || 34} Active MySQL Tables
+                {healthStatus?.database?.tableCount ? `${healthStatus.database.tableCount} MySQL Tables` : '—'}
               </div>
             </div>
 
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '12px', padding: '16px 20px' }}>
               <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>MEMORY UTILIZATION</div>
               <div style={{ fontSize: '20px', fontWeight: 800, color: '#8b5cf6', marginTop: '4px' }}>
-                {healthStatus?.system?.ramUsagePct !== undefined ? `${healthStatus.system.ramUsagePct}%` : '42%'}
+                {healthStatus?.system?.ramUsagePct !== undefined ? `${healthStatus.system.ramUsagePct}%` : '—'}
               </div>
               <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
-                Free RAM: {healthStatus?.system?.diskFreeGb !== undefined ? `${healthStatus.system.diskFreeGb} GB` : '48 GB'}
+                Free RAM: {healthStatus?.system?.freeRamGb !== undefined && healthStatus?.system?.freeRamGb !== null ? `${healthStatus.system.freeRamGb} GB` : '—'}
+                {' · '}Free disk: {healthStatus?.system?.diskFreeGb !== undefined && healthStatus?.system?.diskFreeGb !== null ? `${healthStatus.system.diskFreeGb} GB` : 'unknown'}
               </div>
             </div>
 
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '12px', padding: '16px 20px' }}>
               <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>OVERALL SYSTEM HEALTH</div>
               <div style={{ fontSize: '20px', fontWeight: 800, color: '#16a34a', marginTop: '4px' }}>
-                {healthStatus?.statusRating || 'EXCELLENT'} (100%)
+                {healthStatus?.statusRating || '—'}
               </div>
-              <div style={{ fontSize: '11px', color: '#16a34a', fontWeight: 600, marginTop: '2px' }}>✓ All Services Healthy</div>
+              <div style={{ fontSize: '11px', color: 'var(--color-text-muted)', fontWeight: 600, marginTop: '2px' }}>
+                {healthStatus?.statusRating ? 'Based on DB latency, CPU and disk space' : 'Not measured yet'}
+              </div>
             </div>
           </div>
 
@@ -1453,16 +1459,19 @@ export const AdminConsolePage: React.FC = () => {
             <hr style={{ border: 0, borderTop: '1px solid var(--color-border)', margin: 0 }} />
             <div>
               <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: '8px' }}>
-                🧹 1-Click Cache Eviction Targets
+                🧹 Application Cache
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginBottom: '8px' }}>
+                Clears the app window's browser cache and leftover print-preview temp files. Your data is not touched.
               </div>
               <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                {['Dashboard', 'Reports', 'Print Layouts', 'Temporary Workspace', 'All Caches'].map((target) => (
+                {['App'].map((target) => (
                   <button
                     key={target}
                     onClick={async () => {
-                      const res = await clearCache({ target });
+                      const res = await clearCache({});
                       if (res.success) {
-                        showToast(`Cleared ${target} cache successfully!`, 'success');
+                        showToast(res.data?.message || res.message || 'Application cache cleared.', 'success');
                       } else {
                         showToast(res.error || 'Failed to clear cache.', 'error');
                       }
@@ -1482,7 +1491,7 @@ export const AdminConsolePage: React.FC = () => {
                       gap: '6px',
                     }}
                   >
-                    <Zap size={13} /> Clear {target} Cache
+                    <Zap size={13} /> Clear Application Cache
                   </button>
                 ))}
               </div>
@@ -1506,7 +1515,11 @@ export const AdminConsolePage: React.FC = () => {
                   const res = await runIntegrityAudit({ companyId: activeCompany?.id || 1 });
                   if (res.success && res.data) {
                     setIntegrityAuditResult(res.data);
-                    showToast('🔍 Data consistency audit completed successfully!', 'success');
+                    const issues = Number(res.data.issueCount || 0);
+                    showToast(
+                      issues > 0 ? `Data audit finished: ${issues} issue(s) found.` : 'Data audit finished: no issues found.',
+                      issues > 0 ? 'warning' : 'success',
+                    );
                   } else {
                     showToast(res.error || 'Audit failed.', 'error');
                   }

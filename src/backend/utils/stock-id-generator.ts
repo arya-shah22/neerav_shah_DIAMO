@@ -86,12 +86,20 @@ async function nextStockSequenceNumber(
   return run(client);
 }
 
-export async function generateStockIdNumber(
+interface ResolvedStockIdContext {
+  fyId?: number;
+  year: number;
+  activeConfig: StockIdConfig;
+  maxSeq: number;
+}
+
+/** Resolve FY, numbering config and the highest sequence already used for the pattern. */
+async function resolveStockIdContext(
   prisma: PrismaClient,
   companyId: number,
-  config: StockIdConfig = {},
+  config: StockIdConfig,
   financialYearId?: number,
-): Promise<string> {
+): Promise<ResolvedStockIdContext> {
   let year = new Date().getFullYear();
   // Resolve a financial year to key the atomic stock-number sequence on. When the
   // caller doesn't pass one, fall back to the company's active (then latest) FY.
@@ -145,8 +153,8 @@ export async function generateStockIdNumber(
   const pattern = datePart ? `${prefix}${separator}${datePart}${separator}` : `${prefix}${separator}`;
 
   // Find the highest sequence already used for this pattern so the atomic counter
-  // below starts above any legacy IDs. (No FOR UPDATE — atomicity now comes from
-  // the sequence increment, not from locking the scanned rows.)
+  // starts above any legacy IDs. (No FOR UPDATE — atomicity comes from the
+  // sequence increment, not from locking the scanned rows.)
   let maxSeq = 0;
   const existing = await prisma.stockPacket.findMany({
     where: {
@@ -163,6 +171,17 @@ export async function generateStockIdNumber(
     }
   }
 
+  return { fyId, year, activeConfig, maxSeq };
+}
+
+export async function generateStockIdNumber(
+  prisma: PrismaClient,
+  companyId: number,
+  config: StockIdConfig = {},
+  financialYearId?: number,
+): Promise<string> {
+  const { fyId, year, activeConfig, maxSeq } = await resolveStockIdContext(prisma, companyId, config, financialYearId);
+
   // Atomically reserve the next number. Without a financial year we cannot key the
   // sequence table, so fall back to maxSeq + 1 (only reachable before any FY exists).
   const nextSequence = fyId
@@ -172,11 +191,27 @@ export async function generateStockIdNumber(
   return formatStockIdNumber(nextSequence, activeConfig, year);
 }
 
+/**
+ * Show the number the next save will most likely get WITHOUT reserving it.
+ * Previously this called generateStockIdNumber(), so every form load burned a
+ * sequence number and the saved ID never matched the preview (STK-01).
+ */
 export async function previewNextStockIdNumber(
   prisma: PrismaClient,
   companyId: number,
   config: StockIdConfig = {},
   financialYearId?: number,
 ): Promise<string> {
-  return generateStockIdNumber(prisma, companyId, config, financialYearId);
+  const { fyId, year, activeConfig, maxSeq } = await resolveStockIdContext(prisma, companyId, config, financialYearId);
+
+  let current = maxSeq;
+  if (fyId) {
+    const seq = await prisma.voucherNumberSequence.findFirst({
+      where: { companyId, financialYearId: fyId, voucherType: 'STOCK_ENTRY' },
+      select: { currentNumber: true },
+    });
+    if (seq && Number(seq.currentNumber) > current) current = Number(seq.currentNumber);
+  }
+
+  return formatStockIdNumber(current + 1, activeConfig, year);
 }

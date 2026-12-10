@@ -137,6 +137,9 @@ export const IPC = {
   REPORT_RECONCILE_ITC: 'report:reconcile-itc',
   REPORT_GSTR3B_SUMMARY: 'report:gstr3b-summary',
   REPORT_GST_ANALYTICS: 'report:gst-analytics',
+  REPORT_GSTR2B_GET: 'report:gstr2b-get',
+  REPORT_GSTR2B_SAVE: 'report:gstr2b-save',
+  REPORT_GSTR2B_DELETE: 'report:gstr2b-delete',
   REPORT_DAY_BOOK: 'report:day-book',
   REPORT_DAY_BOOK_LIST: 'report:day-book-list',
 

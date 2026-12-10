@@ -12,7 +12,7 @@ import { useIpc } from '../../hooks/useIpc';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { DataGrid, Column } from '../../components/ui/DataGrid';
 import { Button, Badge, Input, Select, Modal, useToast } from '../../components/ui';
-import { exportStockPackets, ExportPreset, FileType } from './stock-export-helper';
+import { exportStockPackets, prepareStockExport, ExportPreset, FileType } from './stock-export-helper';
 import { useCompanyStore } from '../../state/company-store';
 import { IQuality } from '../quality/quality.types';
 import {
@@ -73,16 +73,19 @@ export const StockListPage: React.FC = () => {
   // for packets whose cost is in dollars; a packet that stores its own INR
   // cost is shown as stored rather than multiplied by this.
   const [showInrPreview, setShowInrPreview] = useState<boolean>(false);
-  const [inrRate, setInrRate] = useState<number>(83.25);
+  // Starts empty and is pre-filled from the latest stored USD->INR rate; no
+  // invented default rate.
+  const [inrRate, setInrRate] = useState<number>(0);
 
   // Every cost figure below used to be printed with a $ sign no matter what
   // currency it was entered in, so an INR-purchased packet read as dollars.
   const costSymbol = (row: any) => ((row?.costCurrency || row?.originalCurrency) === 'INR' ? '₹' : '$');
   const targetSymbol = (row: any) => (row?.targetSaleRateCurrency === 'INR' ? '₹' : '$');
-  const costPerCaratInrOf = (row: any) =>
-    row?.costPerCaratInr != null
-      ? Number(row.costPerCaratInr)
-      : Number(row?.costPerCarat || 0) * ((row?.costCurrency || row?.originalCurrency) === 'INR' ? 1 : inrRate);
+  const costPerCaratInrOf = (row: any): number | null => {
+    if (row?.costPerCaratInr != null) return Number(row.costPerCaratInr);
+    if ((row?.costCurrency || row?.originalCurrency) === 'INR') return Number(row?.costPerCarat || 0);
+    return inrRate > 1 ? Number(row?.costPerCarat || 0) * inrRate : null;
+  };
 
   const activeFinancialYear = useCompanyStore((s) => s.activeFinancialYear);
   const { invoke: getAllConfigs } = useIpc<any>('stock:get-all-configs');
@@ -121,6 +124,11 @@ export const StockListPage: React.FC = () => {
   const [exportFileType, setExportFileType] = useState<FileType>('CSV');
   const [selectedQualityId, setSelectedQualityId] = useState<string>('');
   const [parsedRows, setParsedRows] = useState<any[]>([]);
+  // Shown when a file was read but had nothing to import (IMP-13).
+  const [importFileMessage, setImportFileMessage] = useState<string>('');
+  // USD->INR rate applied to USD rows that carry no Exchange Rate column.
+  const [importExchangeRate, setImportExchangeRate] = useState<string>('');
+  const { invoke: fetchLatestRate } = useIpc<any>('exchange-rate:latest');
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<{
     importedCount: number;
@@ -132,6 +140,19 @@ export const StockListPage: React.FC = () => {
     skippedCount: number;
     skippedDetails: Array<{ row: number; stockId: string; reason: string }>;
   }>('stock:import-csv');
+
+  useEffect(() => {
+    if (!companyId) return;
+    // Pre-fill the import rate with the latest stored USD->INR rate. The backend
+    // answers 1 when no rate has ever been stored; that is not a real rate.
+    fetchLatestRate({ companyId }).then((res) => {
+      const rate = Number(res?.data?.exchangeRate);
+      if (res?.success && rate > 1) {
+        setImportExchangeRate(String(rate));
+        setInrRate(rate);
+      }
+    });
+  }, [companyId, fetchLatestRate]);
 
   useEffect(() => {
     if (!companyId) return;
@@ -185,7 +206,10 @@ export const StockListPage: React.FC = () => {
       'Cert Type', 'Cert Number', 'Certificate URL', 'Web URL', 'Image Link', 'Video Link', 'Inscription',
       'Key to Symbols', 'Comment', 'Cert Comment', 'Member Comment',
       'Fancy Color', 'Fancy Color Intensity', 'Fancy Color Overtone',
-      'Asking Price', 'Target Sale Rate (₹/ct)', 'Rate ($/ct)', 'Total Cost'
+      // Rate, Total Cost and Target Sale Rate are all in the row's Currency;
+      // Exchange Rate is rupees per $1 and only needed for USD rows. Quality and
+      // Registration Date are optional (blank = quality picked in the dialog / today).
+      'Quality', 'Registration Date', 'Currency', 'Exchange Rate', 'Rate (/ct)', 'Total Cost', 'Target Sale Rate (/ct)'
     ];
 
     const example = [
@@ -203,11 +227,12 @@ export const StockListPage: React.FC = () => {
       'GIA', '123456789', '"https://example.com/cert.pdf"', '"https://example.com/360view"', '"https://example.com/photo.jpg"', '"https://example.com/video.mp4"', 'GIA 123456789',
       '"Feather, Crystal"', '"Excellent quality stone"', '', '',
       '', '', '',
-      '5500.00', '5500.00', '5000.00', '5250.00'
+      '', '', 'USD', '', '5000.00', '5250.00', '5500.00'
     ];
 
     const csvContent = [headers.join(','), example.join(',')].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    // BOM so Excel opens the file as UTF-8.
+    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
@@ -220,8 +245,19 @@ export const StockListPage: React.FC = () => {
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    setParsedRows([]);
+    setImportResult(null);
+    setImportFileMessage('');
     if (!file) return;
     const ext = file.name.split('.').pop()?.toLowerCase();
+    if (ext !== 'csv' && ext !== 'xlsx' && ext !== 'xls') {
+      setImportFileMessage('Unsupported file type. Choose a .csv, .xlsx or .xls file.');
+      return;
+    }
+    const applyParsed = (rows: any[]) => {
+      setParsedRows(rows);
+      setImportFileMessage(rows.length === 0 ? 'The file has a header row but no data rows, so there is nothing to import.' : '');
+    };
 
     if (ext === 'xlsx' || ext === 'xls') {
       const reader = new FileReader();
@@ -232,8 +268,7 @@ export const StockListPage: React.FC = () => {
           const sheetName = workbook.SheetNames[0];
           const sheet = workbook.Sheets[sheetName];
           const jsonRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
-          const parsed = parseStockFile(jsonRows);
-          setParsedRows(parsed);
+          applyParsed(parseStockFile(jsonRows));
         } catch (err: any) {
           showToast('Failed to parse XLSX file: ' + (err.message || ''), 'error');
         }
@@ -243,11 +278,13 @@ export const StockListPage: React.FC = () => {
       const reader = new FileReader();
       reader.onload = (event) => {
         const text = event.target?.result as string;
-        if (!text) return;
+        if (!text) {
+          setImportFileMessage('The file is empty.');
+          return;
+        }
         try {
-          const csvRows = parseCSVText(text);
-          const parsed = parseStockFile(csvRows);
-          setParsedRows(parsed);
+          const csvRows = parseCSVText(text.replace(/^\uFEFF/, ''));
+          applyParsed(parseStockFile(csvRows));
         } catch (err: any) {
           showToast('Failed to parse CSV file: ' + (err.message || ''), 'error');
         }
@@ -268,10 +305,12 @@ export const StockListPage: React.FC = () => {
     }
 
     setImporting(true);
+    const rate = Number(importExchangeRate);
     const res = await importCsv({
       companyId,
       qualityId: Number(selectedQualityId),
       rows: parsedRows,
+      exchangeRate: rate > 1 ? rate : undefined,
     });
     setImporting(false);
 
@@ -293,6 +332,7 @@ export const StockListPage: React.FC = () => {
     setIsImportModalOpen(false);
     setParsedRows([]);
     setImportResult(null);
+    setImportFileMessage('');
   };
 
   const openExportModal = () => {
@@ -303,14 +343,24 @@ export const StockListPage: React.FC = () => {
     setIsExportModalOpen(true);
   };
 
-  const handleExportStock = () => {
+  const handleExportStock = async () => {
     if (!processedStock || processedStock.length === 0) {
       showToast('No matching stock packets to download', 'info');
       return;
     }
-    exportStockPackets(processedStock, exportPreset, exportFileType, activeCompany?.companyName);
-    setIsExportModalOpen(false);
-    showToast(`Stock exported successfully (${exportPreset} format as ${exportFileType})`, 'success');
+    const preview = prepareStockExport(processedStock, exportPreset);
+    if (preview.packets.length === 0) {
+      showToast('No available stock to list on the marketplace (sold, processed and returned packets are left out)', 'info');
+      return;
+    }
+    try {
+      const written = await exportStockPackets(processedStock, exportPreset, exportFileType, activeCompany?.companyName, inrRate > 1 ? inrRate : undefined);
+      if (written == null) return; // user cancelled the Save dialog
+      setIsExportModalOpen(false);
+      showToast(`Stock exported: ${written} packets (${exportPreset} format as ${exportFileType})`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Export failed', 'error');
+    }
   };
 
   const closeStatusModal = () => {
@@ -559,6 +609,12 @@ export const StockListPage: React.FC = () => {
     ageParam,
   ]);
 
+  // What a marketplace export will actually contain (EXP-03 / EXP-10).
+  const exportPreview = useMemo(
+    () => prepareStockExport(processedStock || [], exportPreset),
+    [processedStock, exportPreset],
+  );
+
   const columns: Column<IStockPacket>[] = [
     {
       key: 'stockIdNumber',
@@ -584,6 +640,18 @@ export const StockListPage: React.FC = () => {
       render: (row) => {
         const wt = Number(row.caratWeight).toFixed(3);
         const pcs = Number(row.pieceCount || 0);
+        // A sold / consumed packet has 0 ct left; keep its original weight visible (STK-06).
+        const original = Number((row as any).originalCaratWeight || 0);
+        if (Number(row.caratWeight) === 0 && original > 0) {
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column' }}>
+              <span style={{ fontWeight: 600 }}>{wt} Cts</span>
+              <span style={{ fontSize: '10px', color: 'var(--color-text-secondary)' }}>
+                of {original.toFixed(3)} Cts
+              </span>
+            </div>
+          );
+        }
         const uncounted = row.piecesNotCounted === true || (row as any).piecesNotCounted === 'true';
 
         if (!uncounted && pcs > 1) {
@@ -616,12 +684,22 @@ export const StockListPage: React.FC = () => {
     },
     ...(showInrPreview ? [{
       key: 'costPerCaratInr',
-      header: `COST (₹/CT @ ${inrRate})`,
-      render: (row: IStockPacket) => (
-        <span style={{ color: '#b45309', fontWeight: 600, background: '#fef3c7', padding: '2px 6px', borderRadius: '4px', whiteSpace: 'nowrap' }}>
-          ₹{costPerCaratInrOf(row).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-        </span>
-      ),
+      // Each row is converted at the packet's own stored rate, so the header
+      // must not claim a single rate for all of them (STK-05).
+      header: 'COST (₹/CT)',
+      render: (row: IStockPacket) => {
+        const inr = costPerCaratInrOf(row);
+        if (inr == null) return <span style={{ opacity: 0.5 }}>—</span>;
+        const ownRate = row.costCurrency === 'USD' && Number(row.costExchangeRate) > 1 ? Number(row.costExchangeRate) : null;
+        return (
+          <span
+            title={ownRate ? `Converted at this packet's rate ₹${ownRate}` : undefined}
+            style={{ color: '#b45309', fontWeight: 600, background: '#fef3c7', padding: '2px 6px', borderRadius: '4px', whiteSpace: 'nowrap' }}
+          >
+            ₹{inr.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          </span>
+        );
+      },
     }] : []),
     {
       key: 'targetSaleRate',
@@ -636,8 +714,8 @@ export const StockListPage: React.FC = () => {
     },
     ...(showInrPreview ? [{
       key: 'targetSaleRateInr',
-      header: `TARGET (₹/CT @ ${inrRate})`,
-      render: (row: IStockPacket) => row.targetSaleRate != null ? (
+      header: inrRate > 1 ? `TARGET (₹/CT, $ @ ${inrRate})` : 'TARGET (₹/CT)',
+      render: (row: IStockPacket) => row.targetSaleRate != null && (row.targetSaleRateCurrency === 'INR' || inrRate > 1) ? (
         <span style={{ color: '#047857', fontWeight: 600, background: '#d1fae5', padding: '2px 6px', borderRadius: '4px', whiteSpace: 'nowrap' }}>
           ₹{(Number(row.targetSaleRate) * (row.targetSaleRateCurrency === 'INR' ? 1 : inrRate)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
         </span>
@@ -916,8 +994,9 @@ export const StockListPage: React.FC = () => {
               <input
                 type="number"
                 step="0.1"
-                value={inrRate}
-                onChange={(e) => setInrRate(Number(e.target.value) || 1)}
+                value={inrRate > 0 ? inrRate : ''}
+                placeholder="₹ per $"
+                onChange={(e) => setInrRate(Number(e.target.value) || 0)}
                 style={{ width: '70px', padding: '2px 4px', fontSize: '12px', border: '1px solid #f59e0b', borderRadius: '4px' }}
                 title="Temporary conversion rate for view only"
               />
@@ -1385,6 +1464,18 @@ export const StockListPage: React.FC = () => {
             searchable={true}
             clearable={false}
           />
+          <p style={{ margin: '-8px 0 0', fontSize: '11px', color: 'var(--color-text-muted)' }}>
+            Rows with a Quality column go to that quality; other rows go to this one.
+          </p>
+
+          <Input
+            label="Exchange Rate for USD rows ($1 = ₹)"
+            type="number"
+            step="0.01"
+            value={importExchangeRate}
+            onChange={(e) => setImportExchangeRate(e.target.value)}
+            placeholder="Used when a USD row has no Exchange Rate column"
+          />
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
             <label style={{ fontSize: 'var(--text-small)', fontWeight: 600, color: 'var(--color-text-primary)' }}>
@@ -1403,6 +1494,18 @@ export const StockListPage: React.FC = () => {
               }}
             />
           </div>
+
+          {importFileMessage && (
+            <div style={{ padding: '8px 12px', border: '1px solid var(--color-warning)', borderRadius: 'var(--radius-md)', fontSize: 'var(--text-small)', color: 'var(--color-warning)' }}>
+              {importFileMessage}
+            </div>
+          )}
+
+          <p style={{ margin: 0, fontSize: '11px', color: 'var(--color-text-muted)' }}>
+            Every row is checked before saving: carats, pieces and costs must be valid numbers (use a dot for decimals),
+            Rate x Carats must equal Total Cost, and the cost currency must be known. SOLD / On Memo rows are rejected.
+            Imported stock is not posted to the books; record an opening-stock or purchase entry separately.
+          </p>
 
           {parsedRows.length > 0 && (
             <div style={{ padding: '8px 12px', background: 'var(--color-bg-card)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)', fontSize: 'var(--text-small)' }}>
@@ -1565,6 +1668,21 @@ export const StockListPage: React.FC = () => {
               })}
             </div>
           </div>
+
+          {exportPreset !== 'DIAMO' && (exportPreview.excludedCount > 0 || exportPreview.missingShape.length > 0) && (
+            <div style={{ padding: '8px 12px', border: '1px solid var(--color-warning)', borderRadius: 'var(--radius-md)', fontSize: '12px', color: 'var(--color-text-primary)', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <span>
+                {exportPreview.packets.length} packet(s) will be listed.
+                {exportPreview.excludedCount > 0 && ` ${exportPreview.excludedCount} sold / processed / returned / job-work packet(s) are left out of the marketplace feed.`}
+              </span>
+              {exportPreview.missingShape.length > 0 && (
+                <span style={{ color: 'var(--color-warning)', fontWeight: 600 }}>
+                  Shape is missing (mandatory on marketplaces) for: {exportPreview.missingShape.slice(0, 10).join(', ')}
+                  {exportPreview.missingShape.length > 10 ? ` and ${exportPreview.missingShape.length - 10} more` : ''}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </Modal>
     </div>
@@ -1631,11 +1749,18 @@ function parseStockFile(rawRows: Record<string, unknown>[]): any[] {
   const firstRow = rawRows[0];
   const rawHeaders = Object.keys(firstRow);
   const headerMap: Record<string, string> = {}; // rawKey -> internalFieldName
+  // Currency written in the header itself, e.g. "Rate ($/ct)" or "Cost (₹/ct)".
+  // It used to be thrown away, so a $ rate was saved as rupees (IMP-02).
+  let costHeaderCurrency: 'USD' | 'INR' | undefined;
+  let targetHeaderCurrency: 'USD' | 'INR' | undefined;
 
   for (const rawKey of rawHeaders) {
     const internalField = resolveHeaderAlias(rawKey);
     if (internalField) {
       headerMap[rawKey] = internalField;
+      const cur = currencyFromHeader(rawKey);
+      if (cur && (internalField === 'costPerCarat' || internalField === 'totalCost')) costHeaderCurrency = costHeaderCurrency || cur;
+      if (cur && internalField === 'targetSaleRate') targetHeaderCurrency = targetHeaderCurrency || cur;
     }
   }
 
@@ -1645,37 +1770,20 @@ function parseStockFile(rawRows: Record<string, unknown>[]): any[] {
     const row: any = {};
     for (const [rawKey, internalField] of Object.entries(headerMap)) {
       const value = rawRow[rawKey];
+      // Numbers from XLSX stay numbers; text is passed through untouched so the
+      // server can reject "abc" or an ambiguous "1,25" instead of guessing
+      // (IMP-04 / IMP-05). Category is validated on the server too (IMP-09).
+      if (typeof value === 'number') {
+        row[internalField] = value;
+        continue;
+      }
       const strValue = value != null ? String(value).trim() : '';
       if (!strValue) continue;
-
-      // Special handling for 'category' field
-      if (internalField === 'category') {
-        const cat = strValue.toUpperCase().replace(/-/g, '_');
-        if (cat === 'CERTIFIED' || cat === 'NON_CERTIFIED') {
-          row.category = cat;
-        } else if (strValue.toLowerCase().includes('non')) {
-          row.category = 'NON_CERTIFIED';
-        } else if (strValue.toLowerCase().includes('cert')) {
-          row.category = 'CERTIFIED';
-        } else {
-          row.category = 'NON_CERTIFIED';
-        }
-      } else {
-        const NUMERIC_FIELDS = [
-          'caratWeight', 'pieceCount', 'costPerCarat', 'totalCost', 'targetSaleRate',
-          'lengthMm', 'widthMm', 'depthMm', 'totalDepthPct', 'tablePct', 'girdlePct',
-          'rapPricePerCarat', 'rapDiscountPct', 'crownAngle', 'crownHeight',
-          'pavilionAngle', 'pavilionDepth', 'starLength'
-        ];
-        if (NUMERIC_FIELDS.includes(internalField)) {
-          const cleanNum = strValue.replace(/%/g, '').replace(/,/g, '').trim();
-          const num = Number(cleanNum);
-          row[internalField] = !isNaN(num) ? num : strValue;
-        } else {
-          row[internalField] = strValue;
-        }
-      }
+      row[internalField] = strValue;
     }
+
+    if (!row.costCurrency && costHeaderCurrency) row.costCurrency = costHeaderCurrency;
+    if (!row.targetSaleRateCurrency && targetHeaderCurrency) row.targetSaleRateCurrency = targetHeaderCurrency;
 
     // Auto-synchronize combined measurements string & individual length/width/depth
     const synced = syncStockMeasurements(row);
@@ -1684,15 +1792,14 @@ function parseStockFile(rawRows: Record<string, unknown>[]): any[] {
     if (synced.depthMm != null) row.depthMm = synced.depthMm;
     if (synced.measurements) row.measurements = synced.measurements;
 
-    // Enforce Category = CERTIFIED if certificateNumber or certificateType is present
-    if (row.certificateNumber || row.certificateType) {
-      row.category = 'CERTIFIED';
-    } else if (!row.category) {
-      row.category = 'NON_CERTIFIED';
-    }
-
     result.push(row);
   }
 
   return result;
+}
+
+function currencyFromHeader(header: string): 'USD' | 'INR' | undefined {
+  if (/\$|\busd\b/i.test(header)) return 'USD';
+  if (/₹|\binr\b|\brs\b/i.test(header)) return 'INR';
+  return undefined;
 }

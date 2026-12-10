@@ -42,6 +42,7 @@ import { CashFlowPage } from './features/reports/CashFlowPage';
 import { FundFlowPage } from './features/reports/FundFlowPage';
 import { ReportIntelligencePage } from './features/reports/ReportIntelligencePage';
 import { SettingsPage } from './features/settings';
+import { DatabaseConfigPage } from './features/settings/DatabaseConfigPage';
 import { AdminConsolePage } from './features/admin/AdminConsolePage';
 import { AccessDeniedPage } from './components/feedback/AccessDeniedPage';
 import { InitialSetupWizard } from './components/InitialSetupWizard';
@@ -70,6 +71,12 @@ const GuestRoutes = () => {
 
   const landingPage = localStorage.getItem('diamo_landing_page') || '/dashboard';
   return !isAuthenticated ? <Outlet /> : <Navigate to={landingPage} replace />;
+};
+
+// LAN / database connection settings are for the Super Administrator only (LAN-05)
+const SuperAdminOnly: React.FC<{ children: React.ReactElement }> = ({ children }) => {
+  const isSuperAdmin = useAuthStore((s) => s.user?.isSuperAdmin);
+  return isSuperAdmin ? children : <AccessDeniedPage />;
 };
 
 // ─── Permission Guard ─────────────────────────────────────────
@@ -227,7 +234,6 @@ const App: React.FC = () => {
                 <Route path="/transactions/jobs/billing" element={<JobWorkBillingPage />} />
                 <Route path="/transactions/jobs/new" element={<JobWorkFormPage />} />
                 <Route path="/transactions/jobwork/new" element={<JobWorkFormPage />} />
-                <Route path="/transactions/challans/job-work" element={<JobWorkFormPage />} />
 
                 {/* Phase 8: Accounting (JV Book) */}
                 <Route path="/vouchers/journal" element={<JVBookPage />} />
@@ -257,6 +263,7 @@ const App: React.FC = () => {
                 <Route path="/reports/intelligence" element={<ReportIntelligencePage />} />
                 <Route path="/reports/day-book" element={<DayBookPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
+                <Route path="/settings/database" element={<SuperAdminOnly><DatabaseConfigPage /></SuperAdminOnly>} />
                 <Route path="/admin" element={<AdminConsolePage />} />
 
                 {/* Legacy redirects */}

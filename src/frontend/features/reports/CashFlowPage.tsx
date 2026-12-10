@@ -10,6 +10,18 @@ import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Input, Button } from '../../components/ui';
 import { getCashFlowCSV } from '../../utils/reportExports';
 
+/** Today's date in local time (not UTC), as YYYY-MM-DD. */
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+/** YYYY-MM-DD → DD/MM/YYYY without any time-zone shift. */
+const fmtDay = (s?: string | null) => {
+  const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})/.exec(String(s || ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : (s || '—');
+};
+
 export const CashFlowPage: React.FC = () => {
   const { activeCompany, companyId, isReady } = useActiveCompany();
 
@@ -21,7 +33,7 @@ export const CashFlowPage: React.FC = () => {
   };
 
   const [startDate, setStartDate] = useState(getDefaultStartDate());
-  const [endDate, setEndDate] = useState(new Date().toISOString().split('T')[0]);
+  const [endDate, setEndDate] = useState(localToday());
   const [showPrintPreview, setShowPrintPreview] = useState(false);
 
   // IPC Hook
@@ -159,7 +171,7 @@ export const CashFlowPage: React.FC = () => {
             </p>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '16px', fontSize: '13px', fontWeight: 600 }}>
               <span style={{ color: 'var(--color-primary)' }}>CASH FLOW STATEMENT (DIRECT METHOD)</span>
-              <span>PERIOD: {startDate || 'Inception'} TO {endDate || 'TODAY'}</span>
+              <span>PERIOD: {startDate ? fmtDay(startDate) : 'Start of FY'} TO {endDate ? fmtDay(endDate) : 'TODAY'}</span>
             </div>
           </div>
 
@@ -193,11 +205,11 @@ export const CashFlowPage: React.FC = () => {
               <h3 style={{ fontSize: '13px', fontWeight: 700, margin: '0 0 8px', color: '#0f172a' }}>2. INVESTING ACTIVITIES</h3>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingLeft: '8px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>Fixed Asset Disposals / Investments:</span>
+                  <span>Asset Disposals / Loans &amp; Advances Recovered:</span>
                   <span>{fmt(cfData.investing.inflow)}</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>Fixed Asset Additions / Acquisitions:</span>
+                  <span>Asset Additions / Loans &amp; Advances Given:</span>
                   <span>{fmt(-cfData.investing.outflow)}</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed #cbd5e1', paddingTop: '6px', fontWeight: 700 }}>
@@ -279,7 +291,7 @@ export const CashFlowPage: React.FC = () => {
           <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)' }}>To:</span>
           <Input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} style={{ width: '160px' }} />
         </div>
-        <Button variant="ghost" onClick={() => { setStartDate(getDefaultStartDate()); setEndDate(new Date().toISOString().split('T')[0]); }} style={{ fontSize: '13px' }}>
+        <Button variant="ghost" onClick={() => { setStartDate(getDefaultStartDate()); setEndDate(localToday()); }} style={{ fontSize: '13px' }}>
           Clear
         </Button>
       </div>
@@ -320,11 +332,11 @@ export const CashFlowPage: React.FC = () => {
               <h3 style={{ fontSize: '14px', fontWeight: 700, marginBottom: '12px' }}>2. INVESTING ACTIVITIES</h3>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '12px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
-                  <span>Fixed Asset Disposals / Investments</span>
+                  <span>Asset Disposals / Loans &amp; Advances Recovered</span>
                   <span style={{ color: 'var(--color-success)', fontWeight: 500 }}>{fmt(cfData.investing.inflow)}</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
-                  <span>Fixed Asset Additions / Acquisitions</span>
+                  <span>Asset Additions / Loans &amp; Advances Given</span>
                   <span style={{ color: 'var(--color-error)', fontWeight: 500 }}>{fmt(-cfData.investing.outflow)}</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed var(--color-border)', paddingTop: '8px', fontWeight: 700, fontSize: '13px' }}>
@@ -369,12 +381,22 @@ export const CashFlowPage: React.FC = () => {
           {/* Side Details / Transactions list */}
           <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '8px', padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px', overflowY: 'auto' }}>
             <h3 style={{ fontSize: '14px', fontWeight: 700, borderBottom: '1px solid var(--color-border)', paddingBottom: '10px' }}>Transaction Details</h3>
+            {(cfData.backdatedEntries || []).length > 0 && (
+              <div style={{ fontSize: '12px', padding: '10px', borderRadius: '6px', border: '1px solid var(--color-warning, #f59e0b)', background: 'rgba(245, 158, 11, 0.08)' }}>
+                <strong>Opening balance includes {cfData.backdatedEntries.length} back-dated entr{cfData.backdatedEntries.length === 1 ? 'y' : 'ies'}</strong> (dated before {fmtDay(cfData.period?.start)} but entered later):
+                <ul style={{ margin: '6px 0 0 16px', padding: 0 }}>
+                  {cfData.backdatedEntries.slice(0, 10).map((b: any, i: number) => (
+                    <li key={i}>{fmtDay(b.date)} — {b.voucherTypeLabel}{b.reference ? ` ${b.reference}` : ''}: {fmt(b.amount)} (entered {fmtDay(b.enteredOn)})</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               {cfData.details?.length ? (
                 cfData.details.map((d: any, idx: number) => (
                   <div key={idx} style={{ padding: '10px', border: '1px solid var(--color-border)', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--color-text-secondary)' }}>
-                      <span>{new Date(d.date).toLocaleDateString('en-IN')}</span>
+                      <span>{fmtDay(d.date)}{d.reference ? ` · ${d.voucherTypeLabel || ''} ${d.reference}` : ''}</span>
                       <span style={{ fontWeight: 600, color: d.category === 'OPERATING' ? '#2980b9' : d.category === 'INVESTING' ? '#27ae60' : '#8e44ad' }}>{d.category}</span>
                     </div>
                     <div style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text)' }}>{d.description}</div>

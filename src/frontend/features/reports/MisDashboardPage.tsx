@@ -28,7 +28,7 @@ export const MisDashboardPage: React.FC = () => {
   // Date Range Defaults (Financial Year)
   const now = new Date();
   const fyStart = now.getMonth() >= 3 ? `${now.getFullYear()}-04-01` : `${now.getFullYear() - 1}-04-01`;
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
   const [startDate, setStartDate] = useState(fyStart);
   const [endDate, setEndDate] = useState(todayStr);
@@ -334,7 +334,7 @@ export const MisDashboardPage: React.FC = () => {
               <div style={kpiCardStyle('var(--color-success)')}>
                 <div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div style={kpiLabel}>Today's Sales Revenue</div>
+                    <div style={kpiLabel}>Today's Sales (ex-GST)</div>
                     <Button
                       variant="ghost"
                       size="sm"
@@ -342,7 +342,7 @@ export const MisDashboardPage: React.FC = () => {
                       onClick={() => setSelectedRatioDetail({
                         title: "Today's Sales Revenue",
                         value: `₹${fmt(dashboardData?.today?.sales || 0)}`,
-                        formula: 'Sum of Approved Sales Invoices Billed Today',
+                        formula: 'Taxable value (ex-GST) of sales dated today, net of returns, USD converted at each invoice rate',
                         description: 'Total revenue earned from sales invoices registered on the current calendar date.',
                         significance: 'Tracks daily commercial sales momentum and immediate top-line inflow.',
                         components: [
@@ -369,7 +369,7 @@ export const MisDashboardPage: React.FC = () => {
                       onClick={() => setSelectedRatioDetail({
                         title: "Today's Purchase Volume",
                         value: `₹${fmt(dashboardData?.today?.purchases || 0)}`,
-                        formula: 'Sum of Approved Purchase Bills Entered Today',
+                        formula: 'Taxable value (ex-GST) of purchase bills dated today, net of returns and credit notes, USD converted at each bill rate',
                         description: 'Total raw rough or polished diamond purchases acquired from suppliers on the current date.',
                         significance: 'Monitors daily capital outflow for stock procurement.',
                         components: [

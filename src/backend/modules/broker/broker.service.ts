@@ -16,6 +16,22 @@ function emptyToNull(value: unknown): string | null {
   return str.length > 0 ? str : null;
 }
 
+/** BRK-01 / BRK-02: server-side checks so bad values return a readable message. */
+function validateBrokerFields(data: Record<string, unknown>) {
+  const mobile = emptyToNull(data.mobile);
+  if (mobile && !/^(\+91[- ]?|0)?[6-9][0-9]{9}$/.test(mobile)) {
+    throw new BadRequestException('Enter a valid 10-digit mobile number');
+  }
+  for (const [key, label] of [['brokeragePct', 'Brokerage %'], ['tdsPct', 'TDS %']] as const) {
+    const raw = data[key];
+    if (raw === undefined || raw === null || raw === '') continue;
+    const n = Number(raw);
+    if (isNaN(n) || n < 0 || n > 100) {
+      throw new BadRequestException(`${label} must be between 0 and 100`);
+    }
+  }
+}
+
 @Injectable()
 export class BrokerService {
   @Inject(PrismaService)
@@ -72,6 +88,7 @@ export class BrokerService {
   }
 
   async create(companyId: number, data: Record<string, any>) {
+    validateBrokerFields(data);
     const accountName = String(data.accountName ?? '').trim();
     if (!accountName) {
       throw new BadRequestException('Broker name is required');
@@ -173,6 +190,7 @@ export class BrokerService {
   }
 
   async update(id: number, companyId: number, data: Record<string, unknown>) {
+    validateBrokerFields(data);
     const existing = await this.get(id, companyId);
     
     // Resolve state name to state code if custom name is provided

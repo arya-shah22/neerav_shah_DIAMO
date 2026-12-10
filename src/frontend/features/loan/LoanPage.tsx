@@ -11,6 +11,7 @@ import { DataGrid, Column } from '../../components/ui/DataGrid';
 import { Trash2, Briefcase, FileText, Printer, Wallet } from 'lucide-react';
 import { IAccount } from '../account/account.types';
 import { PrintTemplate } from '../../components/ui/PrintTemplate';
+import { localDateInput } from '../../../shared/utils/formatters';
 
 export const LoanPage: React.FC = () => {
   const { showToast } = useToast();
@@ -89,27 +90,27 @@ export const LoanPage: React.FC = () => {
   const [cashBankAccountId, setCashBankAccountId] = useState<string>('');
   const [loanType, setLoanType] = useState<string>('GIVEN');
   const [transactionCurrency, setTransactionCurrency] = useState<'INR' | 'USD'>('INR');
-  const [exchangeRate, setExchangeRate] = useState<number>(90.00);
+  const [exchangeRate, setExchangeRate] = useState<number>(0); // 0 = not entered (no made-up default rate)
   const [principalAmount, setPrincipalAmount] = useState<number>(0);
   const [interestRate, setInterestRate] = useState<number>(0);
   const [interestType, setInterestType] = useState<string>('SIMPLE');
   const [compoundingFrequency, setCompoundingFrequency] = useState<string>('MONTHLY');
   const [durationMonths, setDurationMonths] = useState<number>(12);
-  const [loanDate, setLoanDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [loanDate, setLoanDate] = useState<string>(localDateInput());
   const [narration, setNarration] = useState<string>('');
 
   // Repayment Modal states
   const [selectedLoan, setSelectedLoan] = useState<any | null>(null);
   const [repayAmount, setRepayAmount] = useState<number>(0);
   const [repayCashBankAccountId, setRepayCashBankAccountId] = useState<string>('');
-  const [repayDate, setRepayDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [repayDate, setRepayDate] = useState<string>(localDateInput());
   const [repayNarration, setRepayNarration] = useState<string>('');
 
   // Write-Off Modal states
   const [writeOffModalOpen, setWriteOffModalOpen] = useState<boolean>(false);
   const [writeOffAmount, setWriteOffAmount] = useState<number>(0);
   const [writeOffAccountId, setWriteOffAccountId] = useState<string>('');
-  const [writeOffDate, setWriteOffDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [writeOffDate, setWriteOffDate] = useState<string>(localDateInput());
   const [writeOffNarration, setWriteOffNarration] = useState<string>('');
 
   // Real-time calculation states
@@ -217,11 +218,11 @@ export const LoanPage: React.FC = () => {
 
   const handleCurrencyChange = (newCurr: 'INR' | 'USD') => {
     if (newCurr === transactionCurrency) return;
-    const rate = exchangeRate > 0 ? exchangeRate : 90;
+    const rate = exchangeRate;
     if (newCurr === 'INR' && transactionCurrency === 'USD') {
-      if (principalAmount > 0) setPrincipalAmount(Number((principalAmount * rate).toFixed(2)));
+      if (principalAmount > 0 && rate > 0) setPrincipalAmount(Number((principalAmount * rate).toFixed(2)));
     } else if (newCurr === 'USD' && transactionCurrency === 'INR') {
-      if (principalAmount > 0) setPrincipalAmount(Number((principalAmount / rate).toFixed(2)));
+      if (principalAmount > 0 && rate > 0) setPrincipalAmount(Number((principalAmount / rate).toFixed(2)));
     }
     setTransactionCurrency(newCurr);
 
@@ -390,7 +391,7 @@ export const LoanPage: React.FC = () => {
       const linkSource = `data:application/pdf;base64,${res.data.pdfBase64}`;
       const downloadLink = document.createElement("a");
       downloadLink.href = linkSource;
-      downloadLink.download = `Loan_Statement_${new Date().toISOString().split('T')[0]}.pdf`;
+      downloadLink.download = `Loan_Statement_${localDateInput()}.pdf`;
       downloadLink.click();
       showToast('Statement PDF exported successfully', 'success');
     } else {
@@ -398,6 +399,8 @@ export const LoanPage: React.FC = () => {
     }
   };
 
+  const selectedCashBankAcc = cashBankAccounts.find((a: any) => String(a.id) === cashBankAccountId);
+  const isCashLoan = !!selectedCashBankAcc && String(selectedCashBankAcc.accountName || '').toLowerCase().includes('cash');
   const isOverLimit = loanType === 'GIVEN' && principalAmount > onHandCash;
 
   // DataGrid columns definition
@@ -720,6 +723,11 @@ export const LoanPage: React.FC = () => {
                 required
                 error={isOverLimit ? 'Principal exceeds available cash' : undefined}
               />
+              {isCashLoan && transactionCurrency === 'INR' && principalAmount >= 20000 && (
+                <div style={{ gridColumn: '1 / -1', fontSize: '12px', fontWeight: 600, color: 'var(--color-danger)' }}>
+                  Warning: {loanType === 'GIVEN' ? 'Sec 269SS/269T' : 'Sec 269SS'} - a loan or deposit of ₹20,000 or more in cash is not permitted. Use a bank ledger.
+                </div>
+              )}
 
               {/* 8. Rate (Annual %) */}
               <Input

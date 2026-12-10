@@ -54,10 +54,10 @@ export class HealthController {
     }
   }
 
-  async handleClearCache(payload?: { target?: string }): Promise<IApiResponse<any>> {
+  async handleClearCache(_payload?: unknown): Promise<IApiResponse<any>> {
     try {
-      const result = await this.healthService.clearSystemCache(payload?.target);
-      return { success: true, data: result };
+      const result = await this.healthService.clearSystemCache();
+      return { success: true, message: result.message, data: result };
     } catch (err) {
       return {
         success: false,
@@ -81,7 +81,8 @@ export class HealthController {
   async handleApplyDataRepair(payload: { companyId: number; category: string }): Promise<IApiResponse<any>> {
     try {
       const result = await this.healthService.applyDataRepair(payload.companyId, payload.category);
-      return { success: true, data: result };
+      if (!result.success) return { success: false, error: result.error };
+      return { success: true, message: result.message, data: result };
     } catch (err) {
       return {
         success: false,

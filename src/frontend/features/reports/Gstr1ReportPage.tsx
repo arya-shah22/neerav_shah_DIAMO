@@ -11,7 +11,7 @@ import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Input, Button } from '../../components/ui';
 import { DataGrid, Column } from '../../components/ui/DataGrid';
 
-type Gstr1Tab = 'B2B' | 'B2CL' | 'B2CS' | 'CDN' | 'HSN' | 'DOC';
+type Gstr1Tab = 'B2B' | 'B2CL' | 'B2CS' | 'EXP' | 'CDN' | 'HSN' | 'DOC';
 
 export const Gstr1ReportPage: React.FC = () => {
   const { activeCompany, companyId, isReady } = useActiveCompany();
@@ -21,7 +21,7 @@ export const Gstr1ReportPage: React.FC = () => {
   const fyStart = now.getMonth() >= 3
     ? `${now.getFullYear()}-04-01`
     : `${now.getFullYear() - 1}-04-01`;
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
   const [startDate, setStartDate] = useState(fyStart);
   const [endDate, setEndDate] = useState(todayStr);
@@ -68,6 +68,10 @@ export const Gstr1ReportPage: React.FC = () => {
     if (!companyId) return;
     try {
       const res = await window.api.invoke('report:gstr1-json', { companyId, startDate, endDate }) as any;
+      if (res && res.success === false) {
+        alert(res.error || 'Could not generate the GSTR-1 JSON.');
+        return;
+      }
       const data = res?.data || res;
       if (data) {
         const payload = data.payload || data;
@@ -171,6 +175,16 @@ export const Gstr1ReportPage: React.FC = () => {
     },
   ], []);
 
+  const expColumns = useMemo<Column<any>[]>(() => [
+    { key: 'invoiceNumber', header: 'INVOICE NO', sortable: true, render: (row) => row.invoiceNumber || '—' },
+    { key: 'partyName', header: 'PARTY NAME', render: (row) => row.partyName || '—' },
+    { key: 'formattedDate', header: 'DATE', render: (row) => row.formattedDate || '—' },
+    { key: 'exportType', header: 'EXPORT TYPE', align: 'center', render: (row) => (row.exportType === 'WPAY' ? 'With payment' : 'Without payment') },
+    { key: 'invoiceValue', header: 'INVOICE VALUE (INR)', align: 'right', render: (row) => `₹${fmt(row.invoiceValue)}` },
+    { key: 'taxableValue', header: 'TAXABLE VALUE (INR)', align: 'right', render: (row) => `₹${fmt(row.taxableValue)}` },
+    { key: 'igst', header: 'IGST', align: 'right', render: (row) => (row.igst > 0 ? `₹${fmt(row.igst)}` : '—') },
+  ], []);
+
   const cdnColumns = useMemo<Column<any>[]>(() => [
     { key: 'gstin', header: 'GSTIN', render: (row) => row.gstin || 'URP' },
     { key: 'partyName', header: 'PARTY NAME', render: (row) => row.partyName || '—' },
@@ -223,7 +237,8 @@ export const Gstr1ReportPage: React.FC = () => {
   ], []);
 
   const docColumns = useMemo<Column<any>[]>(() => [
-    { key: 'docType', header: 'DOCUMENT TYPE', render: (row) => row.docType || 'Invoices for Outward Supply' },
+    { key: 'docType', header: 'DOCUMENT TYPE', render: (row) => row.docType || 'Invoices for outward supply' },
+    { key: 'series', header: 'SERIES', render: (row) => row.series || '—' },
     { key: 'from', header: 'FROM SERIAL', render: (row) => row.from || '—' },
     { key: 'to', header: 'TO SERIAL', render: (row) => row.to || '—' },
     { key: 'totalCount', header: 'TOTAL COUNT', align: 'center', render: (row) => row.totalCount || 0 },
@@ -237,9 +252,10 @@ export const Gstr1ReportPage: React.FC = () => {
       case 'B2B': return gstr1Data.b2b || [];
       case 'B2CL': return gstr1Data.b2cl || [];
       case 'B2CS': return gstr1Data.b2cs || [];
-      case 'CDN': return gstr1Data.cdnr || [];
+      case 'EXP': return gstr1Data.exp || [];
+      case 'CDN': return [...(gstr1Data.cdnr || []), ...(gstr1Data.cdnur || [])];
       case 'HSN': return gstr1Data.hsnSummary || [];
-      case 'DOC': return gstr1Data.docSummary ? [gstr1Data.docSummary] : [];
+      case 'DOC': return gstr1Data.docSummary || [];
     }
   }, [activeTab, gstr1Data]);
 
@@ -248,11 +264,12 @@ export const Gstr1ReportPage: React.FC = () => {
       case 'B2B': return b2bColumns;
       case 'B2CL': return b2clColumns;
       case 'B2CS': return b2csColumns;
+      case 'EXP': return expColumns;
       case 'CDN': return cdnColumns;
       case 'HSN': return hsnColumns;
       case 'DOC': return docColumns;
     }
-  }, [activeTab, b2bColumns, b2clColumns, b2csColumns, cdnColumns, hsnColumns, docColumns]);
+  }, [activeTab, b2bColumns, b2clColumns, b2csColumns, expColumns, cdnColumns, hsnColumns, docColumns]);
 
   const getTabCount = (tab: Gstr1Tab): number => {
     if (!gstr1Data) return 0;
@@ -260,9 +277,10 @@ export const Gstr1ReportPage: React.FC = () => {
       case 'B2B': return gstr1Data.b2b?.length || 0;
       case 'B2CL': return gstr1Data.b2cl?.length || 0;
       case 'B2CS': return gstr1Data.b2cs?.length || 0;
-      case 'CDN': return gstr1Data.cdnr?.length || 0;
+      case 'EXP': return gstr1Data.exp?.length || 0;
+      case 'CDN': return (gstr1Data.cdnr?.length || 0) + (gstr1Data.cdnur?.length || 0);
       case 'HSN': return gstr1Data.hsnSummary?.length || 0;
-      case 'DOC': return gstr1Data.docSummary?.totalCount ? 1 : 0;
+      case 'DOC': return gstr1Data.docSummary?.length || 0;
     }
   };
 
@@ -381,6 +399,7 @@ export const Gstr1ReportPage: React.FC = () => {
             {activeTab === 'B2B' && 'B2B Registered Invoices'}
             {activeTab === 'B2CL' && 'B2C Large Invoices'}
             {activeTab === 'B2CS' && 'B2C Small Bills'}
+            {activeTab === 'EXP' && 'Exports'}
             {activeTab === 'CDN' && 'Credit & Debit Notes'}
             {activeTab === 'HSN' && 'HSN Summary'}
             {activeTab === 'DOC' && 'Documents Issued Summary'}
@@ -420,6 +439,16 @@ export const Gstr1ReportPage: React.FC = () => {
                   <th style={{ textAlign: 'right', padding: '6px' }}>Taxable Amt</th>
                   <th style={{ textAlign: 'right', padding: '6px' }}>IGST</th>
                   <th style={{ textAlign: 'right', padding: '6px' }}>CGST/SGST</th>
+                </tr>
+              )}
+              {activeTab === 'EXP' && (
+                <tr style={{ background: '#f8fafc', borderBottom: '2px solid #0f172a', fontWeight: 700 }}>
+                  <th style={{ textAlign: 'left', padding: '6px' }}>Invoice No</th>
+                  <th style={{ textAlign: 'left', padding: '6px' }}>Date</th>
+                  <th style={{ textAlign: 'center', padding: '6px' }}>Type</th>
+                  <th style={{ textAlign: 'right', padding: '6px' }}>Invoice Value</th>
+                  <th style={{ textAlign: 'right', padding: '6px' }}>Taxable Amt</th>
+                  <th style={{ textAlign: 'right', padding: '6px' }}>IGST</th>
                 </tr>
               )}
               {activeTab === 'CDN' && (
@@ -491,7 +520,17 @@ export const Gstr1ReportPage: React.FC = () => {
                   <td style={{ textAlign: 'right', padding: '6px' }}>{((row.cgst || 0) + (row.sgst || 0)) > 0 ? `₹${fmt((row.cgst || 0) + (row.sgst || 0))}` : '—'}</td>
                 </tr>
               ))}
-              {activeTab === 'CDN' && (gstr1Data.cdnr || []).map((row: any, idx: number) => (
+              {activeTab === 'EXP' && (gstr1Data.exp || []).map((row: any, idx: number) => (
+                <tr key={idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                  <td style={{ padding: '6px' }}>{row.invoiceNumber}</td>
+                  <td style={{ padding: '6px' }}>{row.formattedDate}</td>
+                  <td style={{ textAlign: 'center', padding: '6px' }}>{row.exportType === 'WPAY' ? 'With payment' : 'Without payment'}</td>
+                  <td style={{ textAlign: 'right', padding: '6px' }}>₹{fmt(row.invoiceValue)}</td>
+                  <td style={{ textAlign: 'right', padding: '6px' }}>₹{fmt(row.taxableValue)}</td>
+                  <td style={{ textAlign: 'right', padding: '6px' }}>{row.igst > 0 ? `₹${fmt(row.igst)}` : '—'}</td>
+                </tr>
+              ))}
+              {activeTab === 'CDN' && [...(gstr1Data.cdnr || []), ...(gstr1Data.cdnur || [])].map((row: any, idx: number) => (
                 <tr key={idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
                   <td style={{ padding: '6px' }}>{row.gstin || 'URP'}</td>
                   <td style={{ padding: '6px' }}>{row.partyName || '—'}</td>
@@ -514,16 +553,16 @@ export const Gstr1ReportPage: React.FC = () => {
                   <td style={{ textAlign: 'right', padding: '6px', fontWeight: 600 }}>₹{fmt(row.totalTax)}</td>
                 </tr>
               ))}
-              {activeTab === 'DOC' && gstr1Data.docSummary && (
-                <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
-                  <td style={{ padding: '6px' }}>{gstr1Data.docSummary.docType || 'Invoices for Outward Supply'}</td>
-                  <td style={{ padding: '6px' }}>{gstr1Data.docSummary.from}</td>
-                  <td style={{ padding: '6px' }}>{gstr1Data.docSummary.to}</td>
-                  <td style={{ textAlign: 'right', padding: '6px' }}>{gstr1Data.docSummary.totalCount}</td>
-                  <td style={{ textAlign: 'right', padding: '6px' }}>{gstr1Data.docSummary.cancelledCount}</td>
-                  <td style={{ textAlign: 'right', padding: '6px', fontWeight: 600 }}>{gstr1Data.docSummary.netIssued}</td>
+              {activeTab === 'DOC' && (gstr1Data.docSummary || []).map((row: any, idx: number) => (
+                <tr key={idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                  <td style={{ padding: '6px' }}>{row.docType}</td>
+                  <td style={{ padding: '6px' }}>{row.from}</td>
+                  <td style={{ padding: '6px' }}>{row.to}</td>
+                  <td style={{ textAlign: 'right', padding: '6px' }}>{row.totalCount}</td>
+                  <td style={{ textAlign: 'right', padding: '6px' }}>{row.cancelledCount}</td>
+                  <td style={{ textAlign: 'right', padding: '6px', fontWeight: 600 }}>{row.netIssued}</td>
                 </tr>
-              )}
+              ))}
             </tbody>
           </table>
         </div>
@@ -582,12 +621,13 @@ export const Gstr1ReportPage: React.FC = () => {
 
       {/* Tabs */}
       <div style={{ display: 'flex', borderBottom: '1px solid var(--color-border)', gap: '4px' }}>
-        {(['B2B', 'B2CL', 'B2CS', 'CDN', 'HSN', 'DOC'] as Gstr1Tab[]).map((tab) => {
+        {(['B2B', 'B2CL', 'B2CS', 'EXP', 'CDN', 'HSN', 'DOC'] as Gstr1Tab[]).map((tab) => {
           const isActive = activeTab === tab;
           const labels: Record<Gstr1Tab, string> = {
             B2B: 'B2B Invoices',
             B2CL: 'B2C Large',
             B2CS: 'B2C Small',
+            EXP: 'Exports',
             CDN: 'Credit/Debit Notes',
             HSN: 'HSN Summary',
             DOC: 'Doc Issued Summary'

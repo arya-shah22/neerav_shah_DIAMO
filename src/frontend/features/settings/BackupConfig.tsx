@@ -8,10 +8,10 @@ import { Button, Input, useToast } from '../../components/ui';
 import { Modal } from '../../components/ui/Modal';
 import { useAuthStore } from '../../state/auth-store';
 import { DataGrid } from '../../components/ui/DataGrid';
-import { IBackupSettings, IBackupHistoryEntry } from '../../../shared/types/backup.types';
-import { 
-  Play, Trash2, RotateCcw, FolderOpen, RefreshCw, 
-  Settings, CheckCircle, AlertTriangle, HardDrive 
+import { IBackupSettings, IBackupHistoryEntry, IRestoreResult } from '../../../shared/types/backup.types';
+import {
+  Play, Trash2, RotateCcw, FolderOpen, RefreshCw,
+  Settings, CheckCircle, AlertTriangle, HardDrive, Upload
 } from 'lucide-react';
 
 interface BackupConfigProps {
@@ -26,13 +26,16 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
   const { invoke: saveSettings, loading: savingSettings } = useIpc<any>('backup:save-settings');
   const { invoke: createBackup, loading: creatingBackup } = useIpc<any>('backup:create');
   const { invoke: getHistory, loading: loadingHistory } = useIpc<IBackupHistoryEntry[]>('backup:get-history');
-  const { invoke: restoreBackup, loading: restoringBackup } = useIpc<any>('backup:restore');
+  const { invoke: restoreBackup, loading: restoringBackup } = useIpc<IRestoreResult>('backup:restore');
+  const { invoke: restoreFromFile, loading: restoringFromFile } = useIpc<IRestoreResult>('backup:restore-file');
+  const { invoke: selectBackupFile } = useIpc<{ path: string }>('backup:select-file');
   const { invoke: deleteBackup } = useIpc<any>('backup:delete');
   const { invoke: deleteAllBackups, loading: deletingAll } = useIpc<any>('backup:delete-all');
   const { invoke: selectFolder } = useIpc<{ path: string }>('backup:select-folder');
 
   // Component States
   const [settings, setSettings] = useState<IBackupSettings | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [history, setHistory] = useState<IBackupHistoryEntry[]>([]);
   const [manualComments, setManualComments] = useState('');
   const [backupType, setBackupType] = useState<'MANUAL' | 'COMPANY'>('MANUAL');
@@ -43,12 +46,16 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
       const settingsRes = await getSettings({ companyId });
       if (settingsRes.success && settingsRes.data) {
         setSettings(settingsRes.data);
+        setSettingsError(null);
+      } else {
+        setSettingsError(settingsRes.error || 'Backup settings could not be loaded.');
       }
       const historyRes = await getHistory({ companyId });
       if (historyRes.success && historyRes.data) {
         setHistory(historyRes.data);
       }
     } catch (err) {
+      setSettingsError('Backup settings could not be loaded.');
       showToast('Failed to load backup configurations', 'error');
     }
   }, [companyId]);
@@ -91,7 +98,6 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
 
   // Trigger Manual Backup
   const handleCreateManualBackup = async () => {
-    if (!settings) return;
     const res = await createBackup({
       companyId,
       type: backupType,
@@ -99,7 +105,8 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
     });
 
     if (res.success) {
-      showToast('Backup archive generated successfully', 'success');
+      const savedName = (res.data as { fileName?: string } | undefined)?.fileName;
+      showToast(savedName ? `Backup saved: ${savedName}` : 'Backup archive generated successfully', 'success');
       setManualComments('');
       loadData();
     } else {
@@ -111,28 +118,66 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
   const [deleteSingleId, setDeleteSingleId] = useState<string | null>(null);
   const [showDeleteAllConfirm, setShowDeleteAllConfirm] = useState(false);
   const [superAdminPassword, setSuperAdminPassword] = useState('');
-  const [restoreBackupTarget, setRestoreBackupTarget] = useState<IBackupHistoryEntry | null>(null);
+  // Restore target: a Backup History entry, or a file picked from disk.
+  const [restoreBackupTarget, setRestoreBackupTarget] = useState<{ backupId?: string; filePath?: string; fileName: string } | null>(null);
+  const [restorePassword, setRestorePassword] = useState('');
+  const isRestoring = restoringBackup || restoringFromFile;
+
+  const ensureSuperAdmin = (): boolean => {
+    const currentUser = useAuthStore.getState().user;
+    if (!currentUser || !currentUser.isSuperAdmin) {
+      showToast('Access Denied: Only the Super Admin can restore a backup.', 'error');
+      return false;
+    }
+    return true;
+  };
 
   // Trigger Restore
   const handleRestoreClick = (backup: IBackupHistoryEntry) => {
-    setRestoreBackupTarget(backup);
+    if (!ensureSuperAdmin()) return;
+    setRestorePassword('');
+    setRestoreBackupTarget({ backupId: backup.id, fileName: backup.fileName });
+  };
+
+  // Restore from any backup file on disk (works on a new / empty database)
+  const handleRestoreFromFileClick = async () => {
+    if (!ensureSuperAdmin()) return;
+    const res = await selectBackupFile();
+    if (!res.success || !res.data?.path) return;
+    const filePath = res.data.path;
+    setRestorePassword('');
+    setRestoreBackupTarget({ filePath, fileName: filePath.split(/[\\/]/).pop() || filePath });
   };
 
   const confirmRestore = async () => {
     if (!restoreBackupTarget) return;
-    const backup = restoreBackupTarget;
-    setRestoreBackupTarget(null);
-
-    const res = await restoreBackup({
-      companyId,
-      backupId: Number(backup.id),
-    });
+    const currentUser = useAuthStore.getState().user;
+    if (!currentUser || !currentUser.isSuperAdmin) return;
+    if (!restorePassword.trim()) {
+      showToast('Please enter your Super Admin password to confirm.', 'error');
+      return;
+    }
+    const target = restoreBackupTarget;
+    const payload = { companyId, userId: currentUser.id, password: restorePassword };
+    const res = target.backupId
+      ? await restoreBackup({ ...payload, backupId: Number(target.backupId) })
+      : await restoreFromFile({ ...payload, filePath: target.filePath });
 
     if (res.success) {
-      showToast('Database restore completed successfully!', 'success');
-      loadData();
+      setRestoreBackupTarget(null);
+      setRestorePassword('');
+      const result = res.data;
+      if (!result || result.scope === 'FULL') {
+        // Companies and users were replaced: the current session may no longer
+        // match the restored user list, so sign in again.
+        showToast(`${result?.message || 'Database restore completed.'} Please sign in again.`, 'success');
+        setTimeout(() => useAuthStore.getState().clearSession(), 1500);
+      } else {
+        showToast(result.message, 'success');
+        loadData();
+      }
     } else {
-      showToast(res.error || 'Restore failed. Rollback checkpoint remains restorable.', 'error');
+      showToast(res.error || 'Restore failed. Nothing was changed; the safety checkpoint remains restorable.', 'error');
     }
   };
 
@@ -280,8 +325,8 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
           <Button 
             variant="secondary" 
             size="sm" 
-            onClick={() => handleRestoreClick(row)} 
-            disabled={restoringBackup}
+            onClick={() => handleRestoreClick(row)}
+            disabled={isRestoring}
             title="Restore this backup"
             style={{ padding: '4px 8px', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' }}
           >
@@ -303,8 +348,17 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
 
   if (!settings) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '200px' }}>
-        <RefreshCw size={24} className="animate-spin" />
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', justifyContent: 'center', alignItems: 'center', height: '200px' }}>
+        {settingsError ? (
+          <>
+            <span style={{ fontSize: '13px', color: '#b91c1c' }}>{settingsError}</span>
+            <Button variant="secondary" size="sm" onClick={loadData}>
+              <RefreshCw size={12} /> Retry
+            </Button>
+          </>
+        ) : (
+          <RefreshCw size={24} className="animate-spin" />
+        )}
       </div>
     );
   }
@@ -393,15 +447,15 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
             <div style={{ display: 'flex', gap: '8px' }}>
               <input
                 type="text"
-                readOnly
                 value={settings.destinationPath}
+                onChange={(e) => setSettings({ ...settings, destinationPath: e.target.value })}
                 style={{
                   flex: 1,
                   padding: '8px 12px',
                   borderRadius: '6px',
                   border: '1px solid var(--color-border)',
                   fontSize: '13px',
-                  background: '#f8fafc',
+                  background: 'var(--color-surface)',
                 }}
               />
               <Button type="button" variant="secondary" onClick={handleSelectFolder} style={{ padding: '8px 12px' }}>
@@ -558,6 +612,16 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
                 <Trash2 size={12} color="#dc2626" /> {deletingAll ? 'Deleting All...' : 'Delete All Backups'}
               </Button>
             )}
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleRestoreFromFileClick}
+              disabled={isRestoring}
+              title="Restore a backup file from disk (also works on a new, empty database)"
+              style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+            >
+              <Upload size={12} /> Restore from file…
+            </Button>
             <Button variant="secondary" size="sm" onClick={loadData} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <RefreshCw size={12} /> Refresh History
             </Button>
@@ -569,7 +633,7 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
             columns={columns}
             data={history}
             keyField="id"
-            loading={loadingHistory || restoringBackup}
+            loading={loadingHistory || isRestoring}
             emptyTitle="No backups found"
             emptyDescription="You have not created any manual or automatic backups yet."
           />
@@ -603,8 +667,8 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
 
           <Input
             type="password"
-            label="Enter Backup Security Password to Confirm"
-            placeholder="Enter backup security password..."
+            label="Super Admin password (or Backup Security Password)"
+            placeholder="Enter password to confirm..."
             value={superAdminPassword}
             onChange={(e) => setSuperAdminPassword(e.target.value)}
             required
@@ -646,20 +710,29 @@ export const BackupConfig: React.FC<BackupConfigProps> = ({ companyId }) => {
             <Button variant="ghost" onClick={() => setRestoreBackupTarget(null)}>
               Cancel
             </Button>
-            <Button variant="primary" onClick={confirmRestore} disabled={restoringBackup}>
-              {restoringBackup ? 'Restoring...' : 'Restore Backup'}
+            <Button variant="danger" onClick={confirmRestore} disabled={isRestoring}>
+              {isRestoring ? 'Restoring...' : 'Restore Backup'}
             </Button>
           </>
         }
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '13px', lineHeight: 1.5 }}>
+        <form onSubmit={(e) => { e.preventDefault(); confirmRestore(); }} style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '13px', lineHeight: 1.5 }}>
           <p style={{ margin: 0, color: 'var(--color-text-primary)' }}>
             Are you sure you want to restore the backup <strong>"{restoreBackupTarget?.fileName}"</strong>?
           </p>
           <p style={{ margin: 0, color: '#b45309', background: '#fffbe6', border: '1px solid #ffe58f', padding: '10px', borderRadius: '6px' }}>
-            ⚠️ This will overwrite your current active database data. A safety auto-rollback checkpoint will be created before restoring.
+            ⚠️ A full backup replaces the data of ALL companies and all users; a company-wise backup replaces only that company's data. A safety checkpoint backup is created first. After a full restore you will be asked to sign in again.
           </p>
-        </div>
+          <Input
+            type="password"
+            label="Super Admin password (or Backup Security Password)"
+            placeholder="Enter password to confirm..."
+            value={restorePassword}
+            onChange={(e) => setRestorePassword(e.target.value)}
+            required
+            autoFocus
+          />
+        </form>
       </Modal>
     </div>
   );

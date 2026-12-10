@@ -51,39 +51,9 @@ export class LicenseService {
   private lastCheckTime = Date.now();
 
   async getLicenseAndAppInfo(companyId: number) {
-    // 1. Fetch activation date as earliest user createdAt
-    let activationDate = new Date().toISOString();
-    try {
-      const firstUser = await this.prisma.user.findFirst({
-        orderBy: { createdAt: 'asc' },
-      });
-      if (firstUser) {
-        activationDate = firstUser.createdAt.toISOString();
-      }
-    } catch (e) {
-      console.warn('Failed to resolve first user activation date:', e);
-    }
-
     // 2. Version of THIS machine's running build (see getAppVersion).
     const appVersion = getAppVersion();
 
-    const licenseKey = 'DIAMO-OFFLINE-ENT-9876-5432';
-    const licenseType = 'Enterprise Edition (Multi-User)';
-    const registeredCompany = 'DIAMO';
-    const registeredUser = 'superadmin';
-    const maxCompanies = 50;
-    const maxUsers = 50;
-    const status = 'ACTIVE';
-
-    // 3. Count current usage in database
-    let activeUserCount = 1;
-    let activeCompanyCount = 1;
-    try {
-      activeUserCount = await this.prisma.user.count({ where: { isDeleted: false } });
-      activeCompanyCount = await this.prisma.company.count({ where: { isDeleted: false } });
-    } catch (e) {
-      console.warn('Failed to query resource usage counts:', e);
-    }
 
     // 4. Calculate cumulative uptime seconds
     const now = Date.now();
@@ -133,18 +103,6 @@ export class LicenseService {
     const changeLogs = RELEASE_NOTES;
 
     return {
-      license: {
-        licenseKey,
-        licenseType,
-        registeredCompany,
-        registeredUser,
-        activationDate,
-        maxCompanies,
-        maxUsers,
-        status,
-        activeUserCount,
-        activeCompanyCount,
-      },
       app: {
         name: 'DIAMO ERP',
         edition: 'Diamond & Precious Stones Inventory Edition',

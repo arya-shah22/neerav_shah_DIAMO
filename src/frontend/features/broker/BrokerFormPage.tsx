@@ -174,7 +174,7 @@ export const BrokerFormPage: React.FC = () => {
             searchable={false}
             clearable={false}
           />
-          <Input label="Mobile" {...register('mobile')} />
+          <Input label="Mobile" error={errors.mobile?.message} {...register('mobile')} />
           <Input label="Email" error={errors.email?.message} {...register('email')} />
           <Input label="GSTIN" {...register('gstinNumber')} />
           <Input label="PAN" {...register('panNumber')} />
@@ -244,7 +244,7 @@ export const BrokerFormPage: React.FC = () => {
 
         <h2 style={{ fontSize: 'var(--text-heading)', fontWeight: 600, marginBottom: '16px' }}>Brokerage & TDS</h2>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '16px', marginBottom: '24px' }}>
-          <Input label="Brokerage %" type="number" step="0.01" {...register('brokeragePct', { valueAsNumber: true })} />
+          <Input label="Brokerage %" type="number" step="0.01" error={errors.brokeragePct?.message} {...register('brokeragePct', { valueAsNumber: true })} />
           <FormSelect
             control={control}
             name="addLess"
@@ -256,7 +256,7 @@ export const BrokerFormPage: React.FC = () => {
             searchable={false}
             clearable={false}
           />
-          <Input label="TDS %" type="number" step="0.01" {...register('tdsPct', { valueAsNumber: true })} />
+          <Input label="TDS %" type="number" step="0.01" error={errors.tdsPct?.message} {...register('tdsPct', { valueAsNumber: true })} />
         </div>
 
         <div style={{ borderTop: '1px solid var(--color-border)', margin: '24px 0' }} />
@@ -280,8 +280,8 @@ export const BrokerFormPage: React.FC = () => {
           <Input label="Bank Account" {...register('bankAccountNumber')} />
           <Input label="Bank Name" {...register('bankName')} />
           <Input label="IFSC" {...register('bankIfsc')} />
-          <Input label="Due Days" type="number" {...register('creditDays', { valueAsNumber: true })} />
-          <Input label="Credit Limit" type="number" {...register('creditLimit', { valueAsNumber: true })} />
+          <Input label="Due Days" type="number" error={errors.creditDays?.message} {...register('creditDays', { valueAsNumber: true })} />
+          <Input label="Credit Limit" type="number" error={errors.creditLimit?.message} {...register('creditLimit', { valueAsNumber: true })} />
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '24px' }}>

@@ -4,6 +4,17 @@
 
 import { Injectable, Inject } from '@nestjs/common';
 import { PrismaService } from '../../../database/prisma.service';
+import {
+  POSTED_INVOICE_STATUSES,
+  r2,
+  docRate,
+  saleSign,
+  purchaseSign,
+  headerTaxable,
+  todayDateRange,
+  dateKey,
+  computeOutstanding,
+} from './report-helpers';
 
 /**
  * A packet's cost per carat in base currency. Packets store the figure as
@@ -24,7 +35,7 @@ export class MisReportService {
   async getStockReport(companyId: number, filters?: { status?: string; qualityId?: number; search?: string }) {
     // 1. Fetch ALL stock packets with lightweight select for maximum performance
     const allPackets = await this.prisma.stockPacket.findMany({
-      where: { companyId },
+      where: { companyId, isDeleted: false },
       select: {
         id: true,
         stockIdNumber: true,
@@ -42,6 +53,7 @@ export class MisReportService {
         sourcePacketId: true,
         sourceTransformId: true,
         currentStatus: true,
+        currentOwnership: true,
         currentLocation: true,
         registrationDate: true,
         createdAt: true,
@@ -163,6 +175,9 @@ export class MisReportService {
       returned: { count: 0, carats: 0, value: 0 },
       damaged: { count: 0, carats: 0, value: 0 },
       archived: { count: 0, carats: 0, value: 0 },
+      // Processed / created / purchased-only packets and supplier-memo stock are not on hand.
+      other: { count: 0, carats: 0, value: 0 },
+      supplierMemo: { count: 0, carats: 0, value: 0 },
     };
 
     const now = new Date();
@@ -194,31 +209,39 @@ export class MisReportService {
         val = saleInfo.actualSaleAmount;
       }
 
-      totalCarats += carats;
-      totalPieces += p.pieceCount || 0;
-      totalValue += val;
+      // On hand = Available + Hold + Job Work, owned by the company (STK-11).
+      const isSupplierMemo = (p as any).currentOwnership === 'SUPPLIER_MEMO';
+      const onHand = !isSupplierMemo && ['AVAILABLE', 'HOLD', 'JOB_WORK'].includes(p.currentStatus as string);
+      if (onHand) {
+        totalCarats += carats;
+        totalPieces += p.pieceCount || 0;
+        totalValue += val;
+      }
       statusCounts[p.currentStatus] = (statusCounts[p.currentStatus] || 0) + 1;
 
       // Shape & Clarity Concentration
       const shapeName = p.shape?.trim() || 'Unspecified';
-      shapeMap.set(shapeName, (shapeMap.get(shapeName) || 0) + val);
+      if (onHand) shapeMap.set(shapeName, (shapeMap.get(shapeName) || 0) + val);
 
       const clarityName = p.clarity?.trim() || 'Unspecified';
-      clarityMap.set(clarityName, (clarityMap.get(clarityName) || 0) + val);
+      if (onHand) clarityMap.set(clarityName, (clarityMap.get(clarityName) || 0) + val);
 
-      const key = (p.currentStatus === 'HOLD' ? 'reserved'
+      const key = (isSupplierMemo ? 'supplierMemo'
+                : p.currentStatus === 'HOLD' ? 'reserved'
                 : p.currentStatus === 'JOB_WORK' ? 'jobWork'
                 : p.currentStatus === 'SOLD' ? 'sold'
                 : p.currentStatus === 'RETURNED' ? 'returned'
                 : p.currentStatus === 'DAMAGED' ? 'damaged'
                 : p.currentStatus === 'ARCHIVED' ? 'archived'
-                : 'available') as keyof typeof statusBreakdown;
+                : p.currentStatus === 'AVAILABLE' ? 'available'
+                : 'other') as keyof typeof statusBreakdown;
       if (statusBreakdown[key]) {
         statusBreakdown[key].count++;
         statusBreakdown[key].carats += carats;
         statusBreakdown[key].value += val;
       }
 
+      if (!onHand) continue;
       const regDate = p.registrationDate ? new Date(p.registrationDate) : new Date(p.createdAt);
       const ageDays = Math.max(0, Math.floor((now.getTime() - regDate.getTime()) / (1000 * 60 * 60 * 24)));
       const ageKey = (ageDays <= 30 ? 'days_0_30'
@@ -345,42 +368,56 @@ export class MisReportService {
     };
   }
 
+  /** Bill-wise outstanding statement (OUT-01). */
+  async getOutstanding(companyId: number, type: 'RECEIVABLE' | 'PAYABLE') {
+    return computeOutstanding(this.prisma, companyId, type);
+  }
+
+  /** Net receivable / payable in INR, using the same rules as the Outstanding report. */
+  private async outstandingTotals(companyId: number) {
+    const [rec, pay] = await Promise.all([
+      computeOutstanding(this.prisma, companyId, 'RECEIVABLE'),
+      computeOutstanding(this.prisma, companyId, 'PAYABLE'),
+    ]);
+    return {
+      receivables: r2(rec.reduce((s, r) => s + r.totalOutstanding, 0)),
+      payables: r2(pay.reduce((s, r) => s + r.totalOutstanding, 0)),
+    };
+  }
+
   async getMisDashboard(companyId: number, startDateStr?: string, endDateStr?: string) {
     const end = endDateStr ? new Date(endDateStr + 'T23:59:59.999Z') : new Date();
-    const start = startDateStr ? new Date(startDateStr + 'T00:00:00.000Z') : new Date(new Date().getFullYear(), 3, 1);
+    const now = new Date();
+    const fyStartYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    const start = startDateStr ? new Date(startDateStr + 'T00:00:00.000Z') : new Date(Date.UTC(fyStartYear, 3, 1));
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todayEnd = new Date();
-    todayEnd.setHours(23, 59, 59, 999);
+    // "Sales" / "Purchases" follow the Dashboard definition (MIS-01): taxable
+    // value excluding GST, net of returns and credit notes, converted to INR
+    // at each document's own rate.
+    const signedTaxableInr = (inv: any, sign: number) => r2(sign * headerTaxable(inv) * docRate(inv));
+    const amountSelect = {
+      invoiceType: true, netAmount: true, totalCgst: true, totalSgst: true, totalIgst: true,
+      totalCess: true, roundOff: true, transactionCurrency: true, exchangeRate: true,
+    };
 
-    // Today's Performance
-    const salesTodayAgg = await (this.prisma as any).saleInvoice.aggregate({
-      where: {
-        companyId,
-        isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] as any[] },
-        invoiceDate: { gte: todayStart, lte: todayEnd },
-      },
-      _sum: { netAmount: true },
+    const today = todayDateRange();
+    const salesToday = await (this.prisma as any).saleInvoice.findMany({
+      where: { companyId, isDeleted: false, status: { in: POSTED_INVOICE_STATUSES as any[] }, invoiceDate: today },
+      select: amountSelect,
     });
-
-    const purchaseTodayAgg = await (this.prisma as any).purchaseInvoice.aggregate({
-      where: {
-        companyId,
-        isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] as any[] },
-        invoiceDate: { gte: todayStart, lte: todayEnd },
-      },
-      _sum: { netAmount: true },
+    const purchasesToday = await (this.prisma as any).purchaseInvoice.findMany({
+      where: { companyId, isDeleted: false, status: { in: POSTED_INVOICE_STATUSES as any[] }, invoiceDate: today },
+      select: amountSelect,
     });
+    const todaySales = r2(salesToday.reduce((s: number, inv: any) => s + signedTaxableInr(inv, saleSign(inv.invoiceType)), 0));
+    const todayPurchases = r2(purchasesToday.reduce((s: number, inv: any) => s + signedTaxableInr(inv, purchaseSign(inv.invoiceType)), 0));
 
     // In-period Performance
     const salesPeriod = await (this.prisma as any).saleInvoice.findMany({
       where: {
         companyId,
         isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] as any[] },
+        status: { in: POSTED_INVOICE_STATUSES as any[] },
         invoiceDate: { gte: start, lte: end },
       },
       include: { customer: true },
@@ -390,7 +427,7 @@ export class MisReportService {
       where: {
         companyId,
         isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] as any[] },
+        status: { in: POSTED_INVOICE_STATUSES as any[] },
         invoiceDate: { gte: start, lte: end },
       },
       include: { supplier: true },
@@ -399,26 +436,28 @@ export class MisReportService {
     // Monthly Trend Grouping
     const monthTrendMap = new Map<string, { month: string; sales: number; purchases: number }>();
     for (const inv of salesPeriod) {
-      const mKey = new Date(inv.invoiceDate).toISOString().slice(0, 7); // YYYY-MM
+      const mKey = dateKey(inv.invoiceDate).slice(0, 7); // YYYY-MM
       if (!monthTrendMap.has(mKey)) monthTrendMap.set(mKey, { month: mKey, sales: 0, purchases: 0 });
-      monthTrendMap.get(mKey)!.sales += Number(inv.netAmount || 0);
+      monthTrendMap.get(mKey)!.sales += signedTaxableInr(inv, saleSign(inv.invoiceType));
     }
     for (const inv of purchasePeriod) {
-      const mKey = new Date(inv.invoiceDate).toISOString().slice(0, 7); // YYYY-MM
+      const mKey = dateKey(inv.invoiceDate).slice(0, 7); // YYYY-MM
       if (!monthTrendMap.has(mKey)) monthTrendMap.set(mKey, { month: mKey, sales: 0, purchases: 0 });
-      monthTrendMap.get(mKey)!.purchases += Number(inv.netAmount || 0);
+      monthTrendMap.get(mKey)!.purchases += signedTaxableInr(inv, purchaseSign(inv.invoiceType));
     }
 
-    const monthlyTrend = Array.from(monthTrendMap.values()).sort((a, b) => a.month.localeCompare(b.month));
+    const monthlyTrend = Array.from(monthTrendMap.values())
+      .map((m) => ({ ...m, sales: r2(m.sales), purchases: r2(m.purchases) }))
+      .sort((a, b) => a.month.localeCompare(b.month));
 
-    // Top 5 Customers
+    // Top 5 Customers (bill count = invoices only; returns reduce the value)
     const customerMap = new Map<string, { partyName: string; billCount: number; netAmount: number }>();
     for (const inv of salesPeriod) {
       const name = inv.customer?.accountName || 'Unknown Customer';
       if (!customerMap.has(name)) customerMap.set(name, { partyName: name, billCount: 0, netAmount: 0 });
       const rec = customerMap.get(name)!;
-      rec.billCount += 1;
-      rec.netAmount += Number(inv.netAmount || 0);
+      if (inv.invoiceType === 'SALE_INVOICE') rec.billCount += 1;
+      rec.netAmount = r2(rec.netAmount + signedTaxableInr(inv, saleSign(inv.invoiceType)));
     }
     const topCustomers = Array.from(customerMap.values())
       .sort((a, b) => b.netAmount - a.netAmount)
@@ -430,33 +469,21 @@ export class MisReportService {
       const name = inv.supplier?.accountName || 'Unknown Supplier';
       if (!supplierMap.has(name)) supplierMap.set(name, { partyName: name, billCount: 0, netAmount: 0 });
       const rec = supplierMap.get(name)!;
-      rec.billCount += 1;
-      rec.netAmount += Number(inv.netAmount || 0);
+      if (inv.invoiceType === 'PURCHASE_INVOICE') rec.billCount += 1;
+      rec.netAmount = r2(rec.netAmount + signedTaxableInr(inv, purchaseSign(inv.invoiceType)));
     }
     const topSuppliers = Array.from(supplierMap.values())
       .sort((a, b) => b.netAmount - a.netAmount)
       .slice(0, 5);
 
-    // Inventory Valuation
+    // Inventory Valuation: the status filter only narrows the packet list, so
+    // read the AVAILABLE bucket rather than the all-status total.
     const stockReport = await this.getStockReport(companyId, { status: 'AVAILABLE' });
-    const availableValuation = stockReport.summary.totalValue;
+    const availableBucket = stockReport.summary.statusBreakdown.available;
+    const availableValuation = r2(availableBucket.value);
 
-    // Receivables & Payables
-    const openInvoicesReceivable = await (this.prisma as any).saleInvoice.aggregate({
-      where: { companyId, isDeleted: false, outstandingAmount: { gt: 0 } },
-      _sum: { outstandingAmount: true },
-    });
-
-    const openInvoicesPayable = await (this.prisma as any).purchaseInvoice.aggregate({
-      where: { companyId, isDeleted: false, outstandingAmount: { gt: 0 } },
-      _sum: { outstandingAmount: true },
-    });
-
-    const totalReceivable = Number(openInvoicesReceivable?._sum?.outstandingAmount || 0);
-    const totalPayable = Number(openInvoicesPayable?._sum?.outstandingAmount || 0);
-
-    const todaySales = Number(salesTodayAgg?._sum?.netAmount || 0);
-    const todayPurchases = Number(purchaseTodayAgg?._sum?.netAmount || 0);
+    // Receivables & Payables: same bill-wise, signed, INR figures as the Outstanding report.
+    const { receivables: totalReceivable, payables: totalPayable } = await this.outstandingTotals(companyId);
 
     return {
       today: {
@@ -470,11 +497,11 @@ export class MisReportService {
         salesTodayAmount: todaySales,
         purchaseTodayAmount: todayPurchases,
         inventoryValuation: availableValuation,
-        availableCarats: stockReport.summary.totalCarats,
+        availableCarats: Math.round(availableBucket.carats * 1000) / 1000,
         availablePieces: stockReport.summary.totalPieces,
         totalReceivable,
         totalPayable,
-        netWorkingCapital: (availableValuation + totalReceivable) - totalPayable,
+        netWorkingCapital: r2((availableValuation + totalReceivable) - totalPayable),
       },
     };
   }
@@ -494,6 +521,8 @@ export class MisReportService {
     // Quality-wise breakdown
     const qualityMap: Record<string, { qualityName: string; count: number; carats: number; value: number }> = {};
     for (const p of packets) {
+      // On hand = Available + Hold + Job Work, company-owned (same as the Stock Report).
+      if (!['AVAILABLE', 'HOLD', 'JOB_WORK'].includes(p.currentStatus as string) || (p as any).currentOwnership === 'SUPPLIER_MEMO') continue;
       const qName = p.quality?.qualityName || 'Unknown';
       if (!qualityMap[qName]) qualityMap[qName] = { qualityName: qName, count: 0, carats: 0, value: 0 };
       const carats = Number(p.caratWeight || 0);
@@ -517,7 +546,7 @@ export class MisReportService {
     // Status-wise breakdown
     const statusMap: Record<string, { status: string; count: number; carats: number; value: number }> = {};
     for (const p of packets) {
-      const st = p.currentStatus;
+      const st = (p as any).currentOwnership === 'SUPPLIER_MEMO' ? 'SUPPLIER_MEMO' : p.currentStatus;
       if (!statusMap[st]) statusMap[st] = { status: st, count: 0, carats: 0, value: 0 };
       const carats = Number(p.caratWeight || 0);
       statusMap[st].count++;
@@ -586,21 +615,10 @@ export class MisReportService {
   async getMisFinancialRatios(companyId: number, dateStr?: string) {
     const asOfDate = dateStr ? new Date(dateStr) : new Date();
     const stockReport = await this.getStockReport(companyId, { status: 'AVAILABLE' });
-    const inventoryVal = stockReport.summary.totalValue;
+    const inventoryVal = r2(stockReport.summary.statusBreakdown.available.value);
 
-    // Receivables & Payables
-    const openReceivable = await (this.prisma as any).saleInvoice.aggregate({
-      where: { companyId, isDeleted: false, outstandingAmount: { gt: 0 } },
-      _sum: { outstandingAmount: true },
-    });
-
-    const openPayable = await (this.prisma as any).purchaseInvoice.aggregate({
-      where: { companyId, isDeleted: false, outstandingAmount: { gt: 0 } },
-      _sum: { outstandingAmount: true },
-    });
-
-    const receivables = Number(openReceivable?._sum?.outstandingAmount || 0);
-    const payables = Number(openPayable?._sum?.outstandingAmount || 0);
+    // Receivables & Payables: bill-wise, signed, INR (same as the Outstanding report)
+    const { receivables, payables } = await this.outstandingTotals(companyId);
 
     // Cash & Bank balances
     const cashBankAcc = await this.prisma.account.findMany({

@@ -10,11 +10,32 @@ export interface ILanHostInfo {
   ip: string;
   port: number;
   timestamp: number;
+  /** Installation id of the HOST, so CLIENTs keep following the same host after an IP change. */
+  installId?: string;
 }
 
 const UDP_PORT = 41234;
 let socket: dgram.Socket | null = null;
 let broadcastInterval: NodeJS.Timeout | null = null;
+let ownInstallId: string | null = null;
+let lastDiscoveredHosts: ILanHostInfo[] = [];
+
+/** Hosts found by the most recent scan (used to remember which host a CLIENT picked). */
+export function getLastDiscoveredHosts(): ILanHostInfo[] {
+  return lastDiscoveredHosts;
+}
+
+/** All IPv4 addresses of this PC, so a HOST never lists itself as a host to connect to. */
+function getOwnIpAddresses(): Set<string> {
+  const own = new Set<string>(['127.0.0.1']);
+  const interfaces = os.networkInterfaces();
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name] || []) {
+      if (iface.family === 'IPv4') own.add(iface.address);
+    }
+  }
+  return own;
+}
 
 function getLocalIpAddress(): string {
   const interfaces = os.networkInterfaces();
@@ -28,8 +49,9 @@ function getLocalIpAddress(): string {
   return '127.0.0.1';
 }
 
-export function startHostDiscoveryBeacon(dbPort: number = 3306): void {
+export function startHostDiscoveryBeacon(dbPort: number = 3306, installId?: string): void {
   try {
+    ownInstallId = installId || null;
     if (socket) stopLanDiscovery();
 
     socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -50,6 +72,7 @@ export function startHostDiscoveryBeacon(dbPort: number = 3306): void {
         ip: getLocalIpAddress(),
         port: dbPort,
         timestamp: Date.now(),
+        ...(installId ? { installId } : {}),
       };
       const message = Buffer.from(JSON.stringify(payload));
       socket.send(message, 0, message.length, UDP_PORT, '255.255.255.255', (err) => {
@@ -70,6 +93,7 @@ export function discoverHostsOnLan(timeoutMs: number = 3000): Promise<ILanHostIn
     let clientSocket: dgram.Socket | null = null;
     let timer: NodeJS.Timeout | null = null;
     const detectedHostsMap = new Map<string, ILanHostInfo>();
+    const ownIps = getOwnIpAddresses();
 
     try {
       clientSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -81,6 +105,9 @@ export function discoverHostsOnLan(timeoutMs: number = 3000): Promise<ILanHostIn
         try {
           const data: ILanHostInfo = JSON.parse(msg.toString('utf-8'));
           if (data.role === 'DIAMO_HOST' && data.ip) {
+            // Skip this PC's own beacon: confirming it would turn the HOST into
+            // a CLIENT of itself and stop its embedded database and beacon.
+            if (ownIps.has(data.ip) || (ownInstallId && data.installId === ownInstallId)) return;
             const key = `${data.ip}:${data.port}`;
             if (!detectedHostsMap.has(key)) {
               detectedHostsMap.set(key, data);
@@ -103,6 +130,7 @@ export function discoverHostsOnLan(timeoutMs: number = 3000): Promise<ILanHostIn
       timer = setTimeout(() => {
         const list = Array.from(detectedHostsMap.values());
         console.log(`[LAN Discovery] Discovery completed. Found ${list.length} Host PC(s) on network.`);
+        lastDiscoveredHosts = list;
         cleanup();
         resolve(list);
       }, timeoutMs);

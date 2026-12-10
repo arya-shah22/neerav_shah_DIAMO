@@ -117,3 +117,24 @@ export async function getOrInitializeVoucherConfig(
     },
   });
 }
+
+/**
+ * SET-02: validate a numbering rule before it is saved, so bad input gets a
+ * clear message instead of "A database error occurred".
+ * Column limits: prefix 20, separator 5, suffix 20 (voucher numbers are 50 max).
+ */
+export function assertValidVoucherNumberConfig(config: VoucherNumberConfigData): void {
+  const prefix = config.prefix ?? '';
+  const separator = config.separator ?? '-';
+  const suffix = config.suffix ?? '';
+  const digitLength = Number(config.digitLength ?? 6);
+  if (prefix.length > 20) throw new Error('Prefix can be at most 20 characters');
+  if (separator.length > 5) throw new Error('Separator can be at most 5 characters');
+  if (suffix.length > 20) throw new Error('Suffix can be at most 20 characters');
+  if (!Number.isInteger(digitLength) || digitLength < 1 || digitLength > 10) {
+    throw new Error('Number of digits must be between 1 and 10');
+  }
+  // prefix + sep + MMMYYYY(7) + sep + digits + sep + suffix must fit the 50-char voucher number
+  const maxLen = prefix.length + separator.length * 3 + 7 + digitLength + suffix.length;
+  if (maxLen > 50) throw new Error('Numbering rule is too long; the voucher number would exceed 50 characters');
+}

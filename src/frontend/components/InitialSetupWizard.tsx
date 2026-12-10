@@ -10,6 +10,10 @@ interface InitialSetupWizardProps {
 export const InitialSetupWizard: React.FC<InitialSetupWizardProps> = ({ isOpen, onComplete, canClose = true }) => {
   const [role, setRole] = useState<'HOST' | 'CLIENT'>('HOST');
   const [hostIp, setHostIp] = useState('127.0.0.1');
+  // SEC-01: Client PCs use the Host's LAN login (shown on the Host under Settings → Database).
+  const [lanUser, setLanUser] = useState('diamo_lan');
+  const [lanPass, setLanPass] = useState('');
+  const [lanError, setLanError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
   const [scanStatus, setScanStatus] = useState<string | null>(null);
@@ -64,6 +68,11 @@ export const InitialSetupWizard: React.FC<InitialSetupWizardProps> = ({ isOpen, 
   };
 
   const handleSaveAndContinue = async () => {
+    if (role === 'CLIENT' && (!lanUser.trim() || !lanPass)) {
+      setLanError('Enter the LAN user and password shown on the Host PC under Settings → Database.');
+      return;
+    }
+    setLanError(null);
     setSaving(true);
     try {
       if (window.api && window.api.invoke) {
@@ -73,6 +82,7 @@ export const InitialSetupWizard: React.FC<InitialSetupWizardProps> = ({ isOpen, 
           role,
           isConfigured: true,
           hostIp: role === 'HOST' ? '127.0.0.1' : hostIp,
+          ...(role === 'CLIENT' ? { dbUser: lanUser.trim(), dbPass: lanPass } : {}),
         };
         await window.api.invoke('db:save-config', newConfig);
         await window.api.invoke('app:relaunch');
@@ -298,6 +308,11 @@ export const InitialSetupWizard: React.FC<InitialSetupWizardProps> = ({ isOpen, 
               }}
               placeholder="e.g. 192.168.1.100 or NEERAV-HOST-PC"
             />
+            <label style={{ fontSize: '12px', fontWeight: 600, color: '#334155' }}>LAN Database User</label>
+            <input type="text" value={lanUser} onChange={(e) => setLanUser(e.target.value)} style={{ width: '100%', backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderRadius: '10px', padding: '10px 14px', fontSize: '13px', color: '#0F172A', outline: 'none', boxSizing: 'border-box' }} placeholder="diamo_lan" />
+            <label style={{ fontSize: '12px', fontWeight: 600, color: '#334155' }}>LAN Database Password</label>
+            <input type="password" value={lanPass} onChange={(e) => setLanPass(e.target.value)} style={{ width: '100%', backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderRadius: '10px', padding: '10px 14px', fontSize: '13px', color: '#0F172A', outline: 'none', boxSizing: 'border-box' }} placeholder="Shown on the Host PC under Settings → Database" />
+            {lanError && <span style={{ fontSize: '12px', color: '#DC2626' }}>{lanError}</span>}
             {scanStatus && <p style={{ fontSize: '12px', color: '#4338CA', margin: 0 }}>{scanStatus}</p>}
           </div>
         )}

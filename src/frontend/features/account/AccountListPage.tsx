@@ -68,9 +68,16 @@ export const AccountListPage: React.FC = () => {
     }
   };
 
+  // ACC-02: ledgers created by "Load Default Accounts" / system postings
+  const SYSTEM_LEDGER_NAMES = [
+    'job work expense', 'job processing income', 'job processing expense',
+    'tds payable', 'tds receivable', 'forex gain/loss', 'interest income', 'interest expense',
+    'round off', 'round off a/c',
+  ];
   const isPremadeAccount = (name: string) => {
     const lower = name.toLowerCase();
     return (
+      SYSTEM_LEDGER_NAMES.includes(lower.trim()) ||
       lower.includes('cash') ||
       lower.includes('bank') ||
       lower.includes('cgst') ||

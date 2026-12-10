@@ -6,6 +6,13 @@ import { Injectable, Inject, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
 import { JournalType, VoucherStatus, DebitCreditType, VoucherType, PaymentStatus } from '@prisma/client';
 import { formatVoucherNumber, nextVoucherSequenceNumber } from '../../utils/voucher-number-formatter';
+import { assertDateOpenForPosting, assertExistingVoucherOpen, findFinancialYearForDate, toDateKey } from '../../utils/fy-guard';
+import {
+  getOrCreateDefaultAccount,
+  CGST_LEDGER, SGST_LEDGER, IGST_LEDGER, TDS_PAYABLE_LEDGER, TDS_RECEIVABLE_LEDGER,
+} from '../../utils/default-account-helper';
+
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
 @Injectable()
 export class JournalService {
@@ -73,7 +80,12 @@ export class JournalService {
     return formatVoucherNumber(nextNum, config, yearSuffix, 'JV', company.companyCode, date);
   }
 
-  async previewVoucherNumber(companyId: number, financialYearId: number, date: Date = new Date()): Promise<string> {
+  async previewVoucherNumber(companyId: number, financialYearId: number, voucherDate?: Date | string): Promise<string> {
+    // FY-01: preview the series of the FY that contains the voucher date
+    const byDate = await findFinancialYearForDate(this.prisma, companyId, voucherDate);
+    if (byDate) financialYearId = byDate.id;
+    const dateKey = toDateKey(voucherDate);
+    const date = dateKey ? new Date(`${dateKey}T00:00:00.000Z`) : new Date();
     const company = await this.prisma.company.findUnique({ where: { id: companyId } });
     const fy = await this.prisma.financialYear.findUnique({ where: { id: financialYearId } });
 
@@ -291,24 +303,99 @@ export class JournalService {
    * Create a Journal Voucher entry and post balanced entries to GL & bill allocations
    */
   async create(companyId: number, data: Record<string, any>) {
-    const financialYearId = Number(data.financialYearId);
-    const voucherDate = new Date(data.voucherDate);
+    // FY-01 / FY-02: FY comes from the voucher date and must be open / unlocked
+    const fy = await assertDateOpenForPosting(this.prisma, companyId, data.voucherDate);
+    const financialYearId = fy.id;
+    const voucherDate = new Date(`${toDateKey(data.voucherDate)}T00:00:00.000Z`);
     const drAccountId = Number(data.drAccountId);
     const crAccountId = Number(data.crAccountId);
-    const amount = Number(data.amount) || 0;
+    const amount = round2(Number(data.amount) || 0);
     const outstandingBillId = data.outstandingBillId ? Number(data.outstandingBillId) : null;
 
-    const transactionCurrency = (data.transactionCurrency as any) || 'INR';
-    const exchangeRate = Number(data.exchangeRate) || 1.0;
+    // CB-02: INR → rate 1; USD needs a real rate (no silent fallback)
+    const transactionCurrency: 'INR' | 'USD' = data.transactionCurrency === 'USD' ? 'USD' : 'INR';
     const isUsd = transactionCurrency === 'USD';
-    const amountBase = isUsd ? Math.round(amount * exchangeRate * 100) / 100 : amount;
+    const exchangeRate = isUsd ? Number(data.exchangeRate) : 1;
+    if (isUsd && !(exchangeRate > 0)) {
+      throw new BadRequestException('Enter the exchange rate (₹ per $) for a USD voucher');
+    }
+    const toBase = (v: number) => round2(v * exchangeRate);
 
     if (!drAccountId || !crAccountId) {
       throw new BadRequestException('Debit and Credit accounts must be selected');
     }
+    if (drAccountId === crAccountId) {
+      throw new BadRequestException('Debit and Credit accounts cannot be the same');
+    }
     if (amount <= 0) {
       throw new BadRequestException('Voucher amount must be greater than zero');
     }
+
+    // JV-01: tax amounts (transaction currency). Prefer the amounts typed on the
+    // form; fall back to % of the base amount.
+    const taxAmt = (amtKey: string, pctKey: string) => {
+      const amt = Number(data[amtKey]);
+      if (data[amtKey] !== undefined && data[amtKey] !== null && data[amtKey] !== '' && !isNaN(amt)) return round2(amt);
+      return round2(amount * ((Number(data[pctKey]) || 0) / 100));
+    };
+    const cgstAmount = taxAmt('cgstAmount', 'cgst');
+    const sgstAmount = taxAmt('sgstAmount', 'sgst');
+    const igstAmount = taxAmt('igstAmount', 'igst');
+    const tdsAmount = taxAmt('tdsAmount', 'tds');
+    if ([cgstAmount, sgstAmount, igstAmount, tdsAmount].some((v) => v < 0)) {
+      throw new BadRequestException('GST and TDS amounts cannot be negative');
+    }
+    const gstTotal = round2(cgstAmount + sgstAmount + igstAmount);
+    if (tdsAmount > amount + gstTotal) {
+      throw new BadRequestException('TDS cannot be more than the voucher amount');
+    }
+
+    // Direction: when the credit account is an income ledger (e.g. Dr Party /
+    // Cr Commission Income) the GST is output tax and TDS is deducted by the
+    // other side (TDS Receivable). Otherwise (e.g. Dr Rent / Cr Party) GST is
+    // input credit and TDS is payable by us.
+    const crAccount = await this.prisma.account.findFirst({
+      where: { id: crAccountId, companyId },
+      include: { accountGroup: true },
+    });
+    const crGroupText = `${crAccount?.accountGroup?.nature || ''} ${crAccount?.accountGroup?.groupName || ''}`.toLowerCase();
+    const isOutward = crGroupText.includes('income') || crGroupText.includes('sales') || crGroupText.includes('revenue');
+
+    const taxLedger = async (def: { name: string; group: string }) =>
+      getOrCreateDefaultAccount(this.prisma, companyId, def.name, def.group);
+    const cgstLedgerId = cgstAmount > 0 ? await taxLedger(CGST_LEDGER) : null;
+    const sgstLedgerId = sgstAmount > 0 ? await taxLedger(SGST_LEDGER) : null;
+    const igstLedgerId = igstAmount > 0 ? await taxLedger(IGST_LEDGER) : null;
+    const tdsLedgerId = tdsAmount > 0 ? await taxLedger(isOutward ? TDS_RECEIVABLE_LEDGER : TDS_PAYABLE_LEDGER) : null;
+
+    // Lines in transaction currency: [accountId, Dr/Cr, amount, narration, isBillLine]
+    type JvLine = { accountId: number; dc: DebitCreditType; amt: number; narration: string; billLine?: boolean };
+    const netParty = round2(amount + gstTotal - tdsAmount);
+    const lines: JvLine[] = [];
+    if (!isOutward) {
+      lines.push({ accountId: drAccountId, dc: DebitCreditType.DEBIT, amt: amount, narration: 'JV Debit Entry' });
+      if (cgstLedgerId) lines.push({ accountId: cgstLedgerId, dc: DebitCreditType.DEBIT, amt: cgstAmount, narration: 'JV CGST (input)' });
+      if (sgstLedgerId) lines.push({ accountId: sgstLedgerId, dc: DebitCreditType.DEBIT, amt: sgstAmount, narration: 'JV SGST (input)' });
+      if (igstLedgerId) lines.push({ accountId: igstLedgerId, dc: DebitCreditType.DEBIT, amt: igstAmount, narration: 'JV IGST (input)' });
+      lines.push({ accountId: crAccountId, dc: DebitCreditType.CREDIT, amt: netParty, narration: 'JV Credit Entry', billLine: true });
+      if (tdsLedgerId) lines.push({ accountId: tdsLedgerId, dc: DebitCreditType.CREDIT, amt: tdsAmount, narration: 'JV TDS deducted (payable)' });
+    } else {
+      lines.push({ accountId: drAccountId, dc: DebitCreditType.DEBIT, amt: netParty, narration: 'JV Debit Entry' });
+      if (tdsLedgerId) lines.push({ accountId: tdsLedgerId, dc: DebitCreditType.DEBIT, amt: tdsAmount, narration: 'JV TDS deducted by party (receivable)' });
+      lines.push({ accountId: crAccountId, dc: DebitCreditType.CREDIT, amt: amount, narration: 'JV Credit Entry', billLine: true });
+      if (cgstLedgerId) lines.push({ accountId: cgstLedgerId, dc: DebitCreditType.CREDIT, amt: cgstAmount, narration: 'JV CGST (output)' });
+      if (sgstLedgerId) lines.push({ accountId: sgstLedgerId, dc: DebitCreditType.CREDIT, amt: sgstAmount, narration: 'JV SGST (output)' });
+      if (igstLedgerId) lines.push({ accountId: igstLedgerId, dc: DebitCreditType.CREDIT, amt: igstAmount, narration: 'JV IGST (output)' });
+    }
+    const baseLines = lines.filter((l) => l.amt > 0).map((l) => ({ ...l, base: toBase(l.amt) }));
+    // Keep the INR totals exactly balanced after rounding (difference goes to the first line of the larger side)
+    const drBase = round2(baseLines.filter((l) => l.dc === DebitCreditType.DEBIT).reduce((s, l) => s + l.base, 0));
+    const crBase = round2(baseLines.filter((l) => l.dc === DebitCreditType.CREDIT).reduce((s, l) => s + l.base, 0));
+    if (drBase !== crBase) {
+      const party = baseLines.find((l) => l.accountId === (isOutward ? drAccountId : crAccountId));
+      if (party) party.base = round2(party.base + (isOutward ? crBase - drBase : drBase - crBase));
+    }
+    const voucherTotalBase = round2(baseLines.filter((l) => l.dc === DebitCreditType.DEBIT).reduce((s, l) => s + l.base, 0));
 
     // Serialize tax adjustments and remarks into narration
     const narrationJson = JSON.stringify({
@@ -319,6 +406,13 @@ export class JournalService {
       cgst: Number(data.cgst) || 0,
       igst: Number(data.igst) || 0,
       tds: Number(data.tds) || 0,
+      baseAmount: amount,
+      sgstAmount,
+      cgstAmount,
+      igstAmount,
+      tdsAmount,
+      netAmount: netParty,
+      taxDirection: isOutward ? 'OUTPUT' : 'INPUT',
       outstandingBillId
     });
 
@@ -351,69 +445,44 @@ export class JournalService {
           status: VoucherStatus.POSTED,
           transactionCurrency,
           exchangeRate,
-          totalDebit: amountBase,
-          totalCredit: amountBase,
+          totalDebit: voucherTotalBase,
+          totalCredit: voucherTotalBase,
           referenceId: referenceBillNo,
           narration: narrationJson,
           lines: {
-            create: [
-              {
-                rowNumber: 1,
-                accountId: drAccountId,
-                debitCreditType: DebitCreditType.DEBIT,
-                amount: amountBase,
-                narration: 'JV Debit Entry',
-              },
-              {
-                rowNumber: 2,
-                accountId: crAccountId,
-                debitCreditType: DebitCreditType.CREDIT,
-                amount: amountBase,
-                narration: 'JV Credit Entry',
-                outstandingBillId: realOutstandingBillId || undefined,
-              }
-            ]
+            create: baseLines.map((l, idx) => ({
+              rowNumber: idx + 1,
+              accountId: l.accountId,
+              debitCreditType: l.dc,
+              amount: l.base,
+              amountAlt: isUsd ? l.amt : undefined,
+              narration: l.narration,
+              outstandingBillId: l.billLine ? (realOutstandingBillId || undefined) : undefined,
+            })),
           }
         },
         include: { lines: true }
       });
 
-      // Post General Ledger Entries (Double-Entry Posting)
-      // 1. Debit Account Posting
-      await tx.generalLedgerEntry.create({
-        data: {
-          companyId,
-          accountId: drAccountId,
-          voucherDate,
-          debitCreditType: 'DEBIT',
-          amount: amountBase,
-          originalCurrency: transactionCurrency,
-          originalAmount: amount,
-          exchangeRate,
-          sourceVoucherType: 'JOURNAL_VOUCHER',
-          sourceVoucherId: voucher.id,
-          sourceBillNumber: voucherNumber,
-          narration: `JV Debit posting ${voucherNumber}`,
-        }
-      });
-
-      // 2. Credit Account Posting
-      await tx.generalLedgerEntry.create({
-        data: {
-          companyId,
-          accountId: crAccountId,
-          voucherDate,
-          debitCreditType: 'CREDIT',
-          amount: amountBase,
-          originalCurrency: transactionCurrency,
-          originalAmount: amount,
-          exchangeRate,
-          sourceVoucherType: 'JOURNAL_VOUCHER',
-          sourceVoucherId: voucher.id,
-          sourceBillNumber: voucherNumber,
-          narration: `JV Credit posting ${voucherNumber}`,
-        }
-      });
+      // Post General Ledger Entries (Double-Entry Posting), incl. JV-01 GST / TDS lines
+      for (const l of baseLines) {
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: l.accountId,
+            voucherDate,
+            debitCreditType: l.dc,
+            amount: l.base,
+            originalCurrency: transactionCurrency,
+            originalAmount: l.amt,
+            exchangeRate,
+            sourceVoucherType: 'JOURNAL_VOUCHER',
+            sourceVoucherId: voucher.id,
+            sourceBillNumber: voucherNumber,
+            narration: `${l.narration} ${voucherNumber}`,
+          }
+        });
+      }
 
       // 3. Bill Settlement / Kasar Discount Allocation logic
       if (outstandingBillId) {
@@ -501,6 +570,8 @@ export class JournalService {
    * Delete a Journal Voucher and reverse GL & Bill allocations
    */
   async delete(id: number, companyId: number) {
+    // FY-02: cannot delete a voucher dated in a closed / locked period
+    await assertExistingVoucherOpen(this.prisma, companyId, 'journal', id);
     const voucher = await this.prisma.journalVoucher.findFirst({
       where: { id, companyId, isDeleted: false },
       include: { lines: true }

@@ -10,9 +10,21 @@ import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Input, Button } from '../../components/ui';
 import { getBalanceSheetCSV } from '../../utils/reportExports';
 
+/** Today's date in local time (not UTC), as YYYY-MM-DD. */
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+/** YYYY-MM-DD → DD/MM/YYYY without any time-zone shift. */
+const fmtDay = (s?: string | null) => {
+  const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})/.exec(String(s || ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : (s || '—');
+};
+
 export const BalanceSheetPage: React.FC = () => {
   const { activeCompany, companyId, isReady } = useActiveCompany();
-  const [filterDate, setFilterDate] = useState(new Date().toISOString().split('T')[0]);
+  const [filterDate, setFilterDate] = useState(localToday());
   const [showPrintModal, setShowPrintModal] = useState(false);
   const [showPrintPreview, setShowPrintPreview] = useState(false);
 
@@ -74,8 +86,8 @@ export const BalanceSheetPage: React.FC = () => {
   // Render Print Preview Mode
   if (showPrintPreview && activeCompany && bsData) {
     const pl = bsData.profitLossDetails;
-    const plTotalLeft = (pl?.costOfGoods?.purchases || 0) + (pl?.costOfGoods?.jobWorkExpense || 0) + (pl?.costOfGoods?.directExpense || 0) + (pl?.expenses?.operatingExpense || 0) + (pl?.netProfit > 0 ? pl.netProfit : 0);
-    const plTotalRight = (pl?.revenue?.sales || 0) + (pl?.revenue?.jobWorkIncome || 0) + (pl?.otherIncome || 0) + (pl?.netProfit < 0 ? Math.abs(pl.netProfit) : 0);
+    const plTotalLeft = (pl?.costOfGoods?.openingStock || 0) + (pl?.costOfGoods?.purchases || 0) + (pl?.costOfGoods?.jobWorkExpense || 0) + (pl?.costOfGoods?.directExpense || 0) + (pl?.expenses?.operatingExpense || 0) + (pl?.netProfit > 0 ? pl.netProfit : 0);
+    const plTotalRight = (pl?.costOfGoods?.closingStock || 0) + (pl?.revenue?.sales || 0) + (pl?.revenue?.jobWorkIncome || 0) + (pl?.otherIncome || 0) + (pl?.netProfit < 0 ? Math.abs(pl.netProfit) : 0);
 
     return (
       <div id="print-preview-root" style={{ background: '#f8fafc', minHeight: '100vh', padding: '24px' }}>
@@ -146,7 +158,7 @@ export const BalanceSheetPage: React.FC = () => {
             </p>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '16px', fontSize: '13px', fontWeight: 600 }}>
               <span style={{ color: 'var(--color-primary)' }}>BALANCE SHEET STATEMENT</span>
-              <span>AS OF: {new Date(filterDate).toLocaleDateString('en-IN')}</span>
+              <span>AS OF: {fmtDay(filterDate)}</span>
             </div>
             {bsData.variance > 0.01 && (
               <div style={{ color: '#dc2626', fontSize: '12px', fontWeight: 'bold', marginTop: '8px' }}>
@@ -220,7 +232,7 @@ export const BalanceSheetPage: React.FC = () => {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span>Opening Stock:</span>
-                    <span>₹0.00</span>
+                    <span>₹{Number(pl.costOfGoods.openingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span>Purchases:</span>
@@ -262,7 +274,7 @@ export const BalanceSheetPage: React.FC = () => {
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span>Closing Stock:</span>
-                    <span>₹0.00</span>
+                    <span>₹{Number(pl.costOfGoods.closingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                   </div>
                   {pl.netProfit < 0 && (
                     <div style={{ display: 'flex', justifyContent: 'space-between', color: '#dc2626', fontWeight: 600 }}>
@@ -284,8 +296,8 @@ export const BalanceSheetPage: React.FC = () => {
   }
 
   const pl = bsData?.profitLossDetails;
-  const plTotalLeft = pl ? (pl.costOfGoods.purchases + pl.costOfGoods.jobWorkExpense + pl.costOfGoods.directExpense + pl.expenses.operatingExpense + (pl.netProfit > 0 ? pl.netProfit : 0)) : 0;
-  const plTotalRight = pl ? (pl.revenue.sales + pl.revenue.jobWorkIncome + pl.otherIncome + (pl.netProfit < 0 ? Math.abs(pl.netProfit) : 0)) : 0;
+  const plTotalLeft = pl ? ((pl.costOfGoods.openingStock || 0) + pl.costOfGoods.purchases + pl.costOfGoods.jobWorkExpense + pl.costOfGoods.directExpense + pl.expenses.operatingExpense + (pl.netProfit > 0 ? pl.netProfit : 0)) : 0;
+  const plTotalRight = pl ? ((pl.costOfGoods.closingStock || 0) + pl.revenue.sales + pl.revenue.jobWorkIncome + pl.otherIncome + (pl.netProfit < 0 ? Math.abs(pl.netProfit) : 0)) : 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--spacing-lg)' }}>
@@ -450,7 +462,7 @@ export const BalanceSheetPage: React.FC = () => {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span>Opening Stock:</span>
-                    <span>₹0.00</span>
+                    <span>₹{Number(pl.costOfGoods.openingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span>Purchases:</span>
@@ -491,7 +503,7 @@ export const BalanceSheetPage: React.FC = () => {
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span>Closing Stock:</span>
-                    <span>₹0.00</span>
+                    <span>₹{Number(pl.costOfGoods.closingStock || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                   </div>
                   {pl.netProfit < 0 && (
                     <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-danger)', fontWeight: 700 }}>

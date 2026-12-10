@@ -19,6 +19,8 @@ export function useLanHeartbeat() {
 
   const [isLanDisconnected, setIsLanDisconnected] = useState(false);
   const [hostIp, setHostIp] = useState('127.0.0.1');
+  // LAN-02: ping the configured MySQL port, not a hard-coded 3306
+  const [hostPort, setHostPort] = useState(3306);
   const [isChecking, setIsChecking] = useState(false);
 
   const failCountRef = useRef(0);
@@ -32,7 +34,7 @@ export function useLanHeartbeat() {
       try {
         const res = (await window.api.invoke('db:test-host', {
           hostIp: '127.0.0.1',
-          hostPort: 3306,
+          hostPort,
         })) as any;
         if (res && res.success) {
           setLanStatus({
@@ -51,7 +53,7 @@ export function useLanHeartbeat() {
     try {
       const res = (await window.api.invoke('db:test-host', {
         hostIp: hostIp || '127.0.0.1',
-        hostPort: 3306,
+        hostPort,
       })) as any;
 
       if (res && res.success) {
@@ -93,7 +95,7 @@ export function useLanHeartbeat() {
     } finally {
       setIsChecking(false);
     }
-  }, [hostIp, setLanStatus]);
+  }, [hostIp, hostPort, setLanStatus]);
 
   // Initial config load
   useEffect(() => {
@@ -107,6 +109,7 @@ export function useLanHeartbeat() {
             roleRef.current = cfgRes.data.role || 'HOST';
             const curHostIp = cfgRes.data.hostIp || '127.0.0.1';
             setHostIp(curHostIp);
+            setHostPort(Number(cfgRes.data.hostPort) || 3306);
             setLanStatus({
               role: cfgRes.data.role || 'HOST',
               hostIp: curHostIp,

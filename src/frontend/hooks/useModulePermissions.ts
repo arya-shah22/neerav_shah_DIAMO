@@ -15,8 +15,10 @@ export interface ActionPermItem {
 interface ModulePermissionsState {
   isSuperAdmin: boolean;
   allowedActions: ActionPermItem[];
+  /** Actions explicitly unticked in the permission matrix. */
+  deniedActions: ActionPermItem[];
   isLoaded: boolean;
-  setModulePermissions: (isSuperAdmin: boolean, actions: ActionPermItem[]) => void;
+  setModulePermissions: (isSuperAdmin: boolean, actions: ActionPermItem[], denied?: ActionPermItem[]) => void;
   canDo: (moduleCode: string, actionCode: ActionCode) => boolean;
   reset: () => void;
 }
@@ -24,22 +26,21 @@ interface ModulePermissionsState {
 export const useModulePermissions = create<ModulePermissionsState>()((set, get) => ({
   isSuperAdmin: false,
   allowedActions: [],
+  deniedActions: [],
   isLoaded: false,
 
-  setModulePermissions: (isSuperAdmin, allowedActions) =>
-    set({ isSuperAdmin, allowedActions, isLoaded: true }),
+  setModulePermissions: (isSuperAdmin, allowedActions, deniedActions = []) =>
+    set({ isSuperAdmin, allowedActions, deniedActions, isLoaded: true }),
 
   canDo: (moduleCode: string, actionCode: ActionCode) => {
     const state = get();
     // Super Admin bypasses all action restrictions
     if (state.isSuperAdmin) return true;
     if (!state.isLoaded) return true;
-    // Default fallback: if no specific action rules configured for this module, allow access
-    const moduleRules = state.allowedActions.filter((a) => a.moduleCode === moduleCode);
-    if (moduleRules.length === 0) return true;
-
-    return moduleRules.some((a) => a.actionCode === actionCode);
+    // Actions are allowed by default; only an explicitly unticked action is refused.
+    // This is the same rule the backend enforces (src/apps/ipc-access-guard.ts).
+    return !state.deniedActions.some((a) => a.moduleCode === moduleCode && a.actionCode === actionCode);
   },
 
-  reset: () => set({ isSuperAdmin: false, allowedActions: [], isLoaded: false }),
+  reset: () => set({ isSuperAdmin: false, allowedActions: [], deniedActions: [], isLoaded: false }),
 }));

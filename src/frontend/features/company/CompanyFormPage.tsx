@@ -7,7 +7,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Save, ArrowLeft, Building2, MapPin, Landmark, Upload } from 'lucide-react';
-import { companySchema, CompanyFormData } from './company.schema';
+import { companySchemaChecked as companySchema, CompanyFormData } from './company.schema';
 import { useIpc } from '../../hooks/useIpc';
 import { loadCompanyContext } from '../../services/company-context';
 import { Button, Input, FormSelect, useToast } from '../../components/ui';
@@ -355,7 +355,6 @@ export const CompanyFormPage: React.FC = () => {
                 label="State Code / State"
                 placeholder="Select State"
                 error={errors.stateCode?.message}
-                creatable={true}
                 options={statesList.map((st) => ({
                   value: st.stateCode,
                   label: `${st.stateCode} - ${st.stateName}`,

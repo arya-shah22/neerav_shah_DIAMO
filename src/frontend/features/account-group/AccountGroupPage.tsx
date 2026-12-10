@@ -12,6 +12,10 @@ import { Button, Input, Badge, FormSelect, useToast } from '../../components/ui'
 import { accountGroupSchema, AccountGroupFormData } from './account-group.schema';
 import type { IAccountGroup, IAccountGroupTreeNode } from './account-group.types';
 
+// GRP-02: older auto-created groups stored the raw nature code (ASSET, LIABILITY, ...)
+const NATURE_LABELS: Record<string, string> = { ASSET: 'Assets', ASSETS: 'Assets', LIABILITY: 'Liabilities', LIABILITIES: 'Liabilities', INCOME: 'Income', EXPENSE: 'Expense', EXPENSES: 'Expense' };
+const normalizeNature = (n: string) => NATURE_LABELS[String(n || '').toUpperCase()] || n;
+
 const TreeNode: React.FC<{
   node: IAccountGroupTreeNode;
   selectedId: number | null;
@@ -41,7 +45,7 @@ const TreeNode: React.FC<{
     >
       {node.isGlobal && <Lock size={12} color="var(--color-text-muted)" />}
       <span>{node.groupName}</span>
-      <Badge variant="default" style={{ marginLeft: 'auto', fontSize: '9px' }}>{node.nature}</Badge>
+      <Badge variant="default" style={{ marginLeft: 'auto', fontSize: '9px' }}>{normalizeNature(node.nature)}</Badge>
     </button>
     {node.children.map((child) => (
       <TreeNode key={child.id} node={child} selectedId={selectedId} onSelect={onSelect} depth={depth + 1} />
@@ -106,7 +110,7 @@ export const AccountGroupPage: React.FC<AccountGroupProps> = ({
           const g = res.data;
           reset({
             groupName: g.groupName,
-            nature: g.nature as AccountGroupFormData['nature'],
+            nature: normalizeNature(g.nature) as AccountGroupFormData['nature'],
             parentGroupId: g.parentGroupId,
             sortOrder: g.sortOrder,
           });
@@ -123,7 +127,7 @@ export const AccountGroupPage: React.FC<AccountGroupProps> = ({
       const g = res.data;
       reset({
         groupName: g.groupName,
-        nature: g.nature as AccountGroupFormData['nature'],
+        nature: normalizeNature(g.nature) as AccountGroupFormData['nature'],
         parentGroupId: g.parentGroupId,
         sortOrder: g.sortOrder,
       });

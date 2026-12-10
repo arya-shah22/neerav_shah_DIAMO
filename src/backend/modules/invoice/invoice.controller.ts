@@ -23,6 +23,15 @@ export class InvoiceController {
     }
   }
 
+  async handleMemoHolds(payload: { companyId: number }): Promise<IApiResponse> {
+    try {
+      const data = await this.service.listMemoHolds(payload.companyId);
+      return { success: true, data };
+    } catch (error) {
+      return { success: false, error: formatApiError(error, 'Failed to fetch stones on memo') };
+    }
+  }
+
   async handlePreviewNumber(payload: { companyId: number; financialYearId: number; type: InvoiceType }): Promise<IApiResponse> {
     try {
       const data = await this.service.previewVoucherNumber(payload.companyId, payload.financialYearId, payload.type);

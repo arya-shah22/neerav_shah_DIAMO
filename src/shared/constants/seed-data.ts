@@ -58,3 +58,18 @@ export const HSN_CODES = [
   { code: '71023910', description: 'NATURAL DIAMOND ( 71023910 )', gstPct: 1.5 },
   { code: '71049120', description: 'CVD ( 71049120 )', gstPct: 1.5 },
 ];
+
+// ─── Job-work service qualities ───────────────────────────────
+// Seeded per company as SERVICE qualities (not stock). Job work on diamonds is
+// SAC 9988 ("manufacturing services on physical inputs owned by others") at
+// 1.5% GST; they used to be seeded as SAC 9986 at 18% (QLT-03).
+export const JOB_WORK_SAC = { code: '9988', description: 'JOB WORK ON DIAMONDS ( SAC 9988 )', gstPct: 1.5 };
+
+export const JOB_WORK_SERVICE_QUALITIES = [
+  { name: 'Rough to 4P', hsn: JOB_WORK_SAC.code, gstPct: JOB_WORK_SAC.gstPct },
+  { name: 'Rough to Polish', hsn: JOB_WORK_SAC.code, gstPct: JOB_WORK_SAC.gstPct },
+  { name: 'Makeable to Polish', hsn: JOB_WORK_SAC.code, gstPct: JOB_WORK_SAC.gstPct },
+];
+
+/** SAC the job-work services were wrongly seeded with; corrected on next load. */
+export const LEGACY_JOB_WORK_SAC = '9986';

@@ -15,16 +15,29 @@ export const Gstr3bReportPage: React.FC = () => {
   const { activeCompany, companyId } = useActiveCompany();
   const activeFinancialYear = useCompanyStore((s) => s.activeFinancialYear);
 
-  // Get current financial year dates
   const now = new Date();
-  const fyStart = now.getMonth() >= 3
-    ? `${now.getFullYear()}-04-01`
-    : `${now.getFullYear() - 1}-04-01`;
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
-  const [startDate, setStartDate] = useState(fyStart);
-  const [endDate, setEndDate] = useState(todayStr);
+  // GSTR-3B is a monthly return: default to the current month (PRN-18).
+  const monthBounds = (ym: string) => {
+    const [y, m] = ym.split('-').map(Number);
+    const last = new Date(y, m, 0).getDate();
+    return { from: `${ym}-01`, to: `${ym}-${String(last).padStart(2, '0')}` };
+  };
+  const [startDate, setStartDate] = useState(monthBounds(todayStr.slice(0, 7)).from);
+  const [endDate, setEndDate] = useState(monthBounds(todayStr.slice(0, 7)).to);
   const [showPrintPreview, setShowPrintPreview] = useState(false);
+
+  const returnMonthLabel = useMemo(() => {
+    const ym = startDate.slice(0, 7);
+    const b = monthBounds(ym);
+    if (startDate !== b.from || endDate !== b.to) return null;
+    const [y, m] = ym.split('-').map(Number);
+    return new Date(y, m - 1, 1).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+  }, [startDate, endDate]);
+  const periodText = returnMonthLabel
+    ? `Return Period: ${returnMonthLabel}`
+    : `Period: ${startDate.split('-').reverse().join('/')} to ${endDate.split('-').reverse().join('/')}`;
 
   const { data, loading, invoke } = useIpc<any>('report:gstr3b-summary');
 
@@ -84,7 +97,8 @@ export const Gstr3bReportPage: React.FC = () => {
       { ...data.table4.a3, section: '4(A) ITC Available' },
       { ...data.table4.a5, section: '4(A) ITC Available' },
       { ...data.table4.b, section: '4(B) ITC Reversed' },
-      { ...data.table4.c, section: '4(C) Net ITC Available' }
+      { ...data.table4.c, section: '4(C) Net ITC Available' },
+      { ...data.table4.d2, section: '4(D) Ineligible ITC' }
     ].filter((r) => r && r.label);
   }, [data?.table4]);
 
@@ -125,8 +139,22 @@ export const Gstr3bReportPage: React.FC = () => {
       }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           <Calendar size={16} style={{ color: 'var(--color-text-secondary)' }} />
-          <span style={{ fontSize: '13px', fontWeight: 600 }}>Period Select:</span>
+          <span style={{ fontSize: '13px', fontWeight: 600 }}>Return Month:</span>
         </div>
+        <div style={{ width: '160px' }}>
+          <input
+            type="month"
+            value={startDate.slice(0, 7)}
+            onChange={(e) => {
+              if (!e.target.value) return;
+              const b = monthBounds(e.target.value);
+              setStartDate(b.from);
+              setEndDate(b.to);
+            }}
+            style={{ width: '100%', padding: '8px 10px', fontSize: '13px', border: '1px solid var(--color-border)', borderRadius: '6px', background: 'var(--color-surface)', color: 'var(--color-text)' }}
+          />
+        </div>
+        <span style={{ fontSize: '13px', fontWeight: 600 }}>or custom range:</span>
         <div style={{ width: '160px' }}>
           <Input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} label="" />
         </div>
@@ -140,7 +168,7 @@ export const Gstr3bReportPage: React.FC = () => {
       <div className="print-only" style={{ textAlign: 'center', marginBottom: '20px' }}>
         <h2 style={{ fontSize: '20px', fontWeight: 700 }}>GSTR-3B Return Summary Report</h2>
         <p style={{ fontSize: '12px', color: '#666', marginTop: '4px' }}>
-          Period: {startDate} to {endDate}
+          {periodText}
         </p>
       </div>
 
@@ -276,6 +304,9 @@ export const Gstr3bReportPage: React.FC = () => {
           <style dangerouslySetInnerHTML={{ __html: `
             @media print {
               @page { size: A4 portrait; margin: 15mm; }
+              /* Print only the preview: the page underneath used to print first,
+                 pushing the company name and GSTIN to the bottom (PRN-18). */
+              body > *:not(#print-preview-root) { display: none !important; }
               body { background: #ffffff !important; padding: 0 !important; margin: 0 !important; }
               .no-print { display: none !important; }
               #print-preview-root {
@@ -344,13 +375,13 @@ export const Gstr3bReportPage: React.FC = () => {
                 {activeCompany.companyName}
               </h2>
               <p style={{ fontSize: '12px', color: '#475569', margin: '4px 0 0 0', textAlign: 'center' }}>
-                GSTIN: {activeCompany.gstinNumber || 'Unregistered'} | Financial Year: {activeFinancialYear ? formatFinancialYearLabel(activeFinancialYear) : ''}
+                GSTIN: {data?.company?.gstin || activeCompany.gstinNumber || '—'} | Financial Year: {activeFinancialYear ? formatFinancialYearLabel(activeFinancialYear) : '—'}
               </p>
               <h3 style={{ fontSize: '16px', fontWeight: 700, margin: '12px 0 0 0', color: 'var(--color-primary)', textAlign: 'center' }}>
                 GSTR-3B Consolidated Return Summary
               </h3>
               <p style={{ fontSize: '12px', color: '#64748b', margin: '2px 0 0 0', textAlign: 'center' }}>
-                Period: {startDate} to {endDate}
+                {periodText}
               </p>
             </div>
 

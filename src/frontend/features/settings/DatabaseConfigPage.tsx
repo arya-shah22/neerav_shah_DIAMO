@@ -32,8 +32,20 @@ export const DatabaseConfigPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [needsRestart, setNeedsRestart] = useState(false);
   const [previewWizard, setPreviewWizard] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  // SEC-01: LAN login that CLIENT PCs enter to reach this Host's database.
+  const [lanLogin, setLanLogin] = useState<{ user: string; password: string } | null>(null);
+  const [showLanPass, setShowLanPass] = useState(false);
+
+  useEffect(() => {
+    if (config.role !== 'HOST' || !window.api?.invoke) { setLanLogin(null); return; }
+    (window.api.invoke('db:get-lan-credentials') as Promise<any>)
+      .then((res) => setLanLogin(res?.success && res.data ? res.data : null))
+      .catch(() => setLanLogin(null));
+  }, [config.role]);
 
   useEffect(() => {
     loadConfig();
@@ -55,14 +67,45 @@ export const DatabaseConfigPage: React.FC = () => {
     }
   };
 
+  // LAN-03: check that the Host really answers on this IP and port
+  const testConnection = async (): Promise<boolean> => {
+    const host = config.role === 'HOST' ? '127.0.0.1' : (config.hostIp || '').trim();
+    const port = Number(config.hostPort) || 3306;
+    const res = (await window.api.invoke('db:test-host', { hostIp: host, hostPort: port })) as any;
+    if (res && res.success) {
+      setStatusMsg({ type: 'success', text: `Connected to ${host}:${port}${res.pingMs ? ` (${res.pingMs} ms)` : ''}.` });
+      return true;
+    }
+    setStatusMsg({ type: 'error', text: res?.error || `Cannot reach ${host}:${port}.` });
+    return false;
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setStatusMsg(null);
+    try {
+      await testConnection();
+    } catch (err: any) {
+      setStatusMsg({ type: 'error', text: err?.message || 'Connection test failed' });
+    } finally {
+      setTesting(false);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setStatusMsg(null);
     try {
       if (window.api && window.api.invoke) {
+        // A Client that cannot reach its Host must not overwrite working settings.
+        if (config.role === 'CLIENT' && !(await testConnection())) {
+          setStatusMsg((prev) => ({ type: 'error', text: `${prev?.text ?? 'Cannot reach the Host.'} Settings were not saved.` }));
+          return;
+        }
         const res = (await window.api.invoke('db:save-config', { ...config, isConfigured: true })) as any;
         if (res && res.success) {
           setStatusMsg({ type: 'success', text: 'Database configuration saved successfully! Restart app to apply changes.' });
+          setNeedsRestart(true);
         } else {
           setStatusMsg({ type: 'error', text: res?.message || 'Failed to save configuration' });
         }
@@ -148,6 +191,40 @@ export const DatabaseConfigPage: React.FC = () => {
             <span>Preview Setup Wizard</span>
           </button>
           <button
+            onClick={handleTest}
+            disabled={testing}
+            style={{
+              padding: '10px 14px',
+              backgroundColor: '#F1F5F9',
+              color: '#334155',
+              border: '1px solid #CBD5E1',
+              fontWeight: 600,
+              fontSize: '13px',
+              borderRadius: '10px',
+              cursor: 'pointer',
+              opacity: testing ? 0.6 : 1,
+            }}
+          >
+            {testing ? 'Testing...' : 'Test Connection'}
+          </button>
+          {needsRestart && (
+            <button
+              onClick={() => window.api.invoke('app:relaunch')}
+              style={{
+                padding: '10px 14px',
+                backgroundColor: '#059669',
+                color: '#FFFFFF',
+                fontWeight: 600,
+                fontSize: '13px',
+                border: 'none',
+                borderRadius: '10px',
+                cursor: 'pointer',
+              }}
+            >
+              Restart Now
+            </button>
+          )}
+          <button
             onClick={handleSave}
             disabled={saving}
             style={{
@@ -218,7 +295,7 @@ export const DatabaseConfigPage: React.FC = () => {
         </div>
 
         <div
-          onClick={() => setConfig((prev) => ({ ...prev, role: 'CLIENT' }))}
+          onClick={() => setConfig((prev) => ({ ...prev, role: 'CLIENT', dbUser: prev.dbUser === 'root' ? 'diamo_lan' : prev.dbUser }))}
           style={{
             padding: '20px',
             borderRadius: '16px',
@@ -242,6 +319,25 @@ export const DatabaseConfigPage: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {config.role === 'HOST' && lanLogin && (
+        <div style={{ backgroundColor: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: '16px', padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <h2 style={{ fontSize: '15px', fontWeight: 700, color: '#0F172A', margin: 0 }}>LAN login for Client PCs</h2>
+          <p style={{ fontSize: '12px', color: '#475569', margin: 0 }}>
+            Enter this database user and password on each Client PC (Client Workstation → Database user / password).
+            It can only reach the DIAMO database on this Host. Keep it private.
+          </p>
+          <div style={{ display: 'flex', gap: '24px', flexWrap: 'wrap', fontSize: '13px', fontFamily: 'monospace' }}>
+            <span>User: <strong>{lanLogin.user}</strong></span>
+            <span>
+              Password: <strong>{showLanPass ? lanLogin.password : '••••••••••••••••'}</strong>{' '}
+              <button type="button" onClick={() => setShowLanPass((v) => !v)} style={{ fontSize: '11px', padding: '2px 8px', border: '1px solid #CBD5E1', borderRadius: '6px', background: '#FFFFFF', cursor: 'pointer' }}>
+                {showLanPass ? 'Hide' : 'Show'}
+              </button>
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Configuration Details */}
       <div style={{ backgroundColor: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: '16px', padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>

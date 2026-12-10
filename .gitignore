@@ -29,3 +29,6 @@ release/
 
 # Bundled MySQL server — fetched at build time by scripts/fetch-mysql.js, not committed
 resources/bin/mysql/
+
+# Local marketing video project (not for commit)
+marketing/

@@ -4,8 +4,38 @@
 
 import { Injectable, Inject, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service';
-import { AccountStatus, UqcType } from '@prisma/client';
-import { HSN_CODES } from '../../../shared/constants/seed-data';
+import { AccountStatus, MovementType, StockCategory, StockOwnership, StockStatus, UqcType, VoucherType } from '@prisma/client';
+import {
+  HSN_CODES,
+  JOB_WORK_SAC,
+  JOB_WORK_SERVICE_QUALITIES,
+  LEGACY_JOB_WORK_SAC,
+} from '../../../shared/constants/seed-data';
+import { resolveGstPct } from '../../../shared/utils/invoice-calc';
+
+type Tx = Parameters<Parameters<PrismaService['$transaction']>[0]>[0];
+
+/** Movement tag that links a quality's opening balance to its stock packet (QLT-01). */
+const OPENING_SOURCE_TYPE = VoucherType.OPENING;
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * The Quality table has no gstPct column; the rate lives in gstHistory. Every
+ * quality returned to the UI carries the rate in force today as a top-level
+ * gstPct / cessPct (QLT-02) -- the invoice form reads quality.gstPct and got
+ * nothing, so it showed 0% while the server charged the history rate (INV-01).
+ */
+function withCurrentGst<T extends { gstHistory?: Array<{ applyDate: Date; gstPct: unknown; cessPct?: unknown }> } | null>(q: T) {
+  if (!q) return q;
+  const history = q.gstHistory || [];
+  const today = new Date();
+  const gstPct = resolveGstPct(history, today);
+  const sorted = [...history].sort((a, b) => new Date(a.applyDate).getTime() - new Date(b.applyDate).getTime());
+  let current = sorted[0];
+  for (const h of sorted) if (new Date(h.applyDate).getTime() <= today.getTime()) current = h;
+  return { ...q, gstPct, cessPct: current ? Number(current.cessPct ?? 0) : 0 };
+}
 
 @Injectable()
 export class QualityService {
@@ -13,12 +43,13 @@ export class QualityService {
   private readonly prisma!: PrismaService;
 
   async list(companyId: number, search?: string) {
-    const defaultServices = [
-      { name: 'Rough to 4P', hsn: '9986' },
-      { name: 'Rough to Polish', hsn: '9986' },
-      { name: 'Makeable to Polish', hsn: '9986' }
-    ];
-    for (const s of defaultServices) {
+    await this.prisma.hsnCode.upsert({
+      where: { hsnCode: JOB_WORK_SAC.code },
+      update: {},
+      create: { hsnCode: JOB_WORK_SAC.code, description: JOB_WORK_SAC.description, gstPct: JOB_WORK_SAC.gstPct },
+    }).catch(() => {});
+
+    for (const s of JOB_WORK_SERVICE_QUALITIES) {
       const existing = await this.prisma.quality.findFirst({
         where: { companyId, qualityName: s.name, isDeleted: false }
       });
@@ -39,7 +70,7 @@ export class QualityService {
               data: {
                 qualityId: q.id,
                 applyDate: new Date(),
-                gstPct: 18.00,
+                gstPct: s.gstPct,
                 cessPct: 0
               }
             });
@@ -47,10 +78,24 @@ export class QualityService {
         } catch (e) {
           // Ignore unique constraint issues if another thread creates it concurrently
         }
+      } else if (existing.isService && existing.hsnNumber === LEGACY_JOB_WORK_SAC) {
+        // Correct the earlier seed (SAC 9986 @ 18%). The 1.5% rate is added as a
+        // new history entry from today, so invoices already issued keep the rate
+        // they were billed at.
+        try {
+          await this.prisma.$transaction(async (tx) => {
+            await tx.quality.update({ where: { id: existing.id }, data: { hsnNumber: s.hsn } });
+            await tx.qualityGstHistory.create({
+              data: { qualityId: existing.id, applyDate: new Date(), gstPct: s.gstPct, cessPct: 0, remarks: `SAC corrected ${LEGACY_JOB_WORK_SAC} -> ${s.hsn}` },
+            });
+          });
+        } catch (e) {
+          // Another request may have corrected it concurrently
+        }
       }
     }
 
-    return this.prisma.quality.findMany({
+    const rows = await this.prisma.quality.findMany({
       where: {
         companyId,
         isDeleted: false,
@@ -58,9 +103,10 @@ export class QualityService {
       },
       orderBy: { qualityName: 'asc' },
       include: {
-        gstHistory: { orderBy: { applyDate: 'desc' }, take: 1 },
+        gstHistory: { orderBy: { applyDate: 'desc' } },
       },
     });
+    return rows.map((q) => withCurrentGst(q));
   }
 
   async get(id: number, companyId: number) {
@@ -71,7 +117,7 @@ export class QualityService {
       },
     });
     if (!quality) throw new BadRequestException('Quality not found');
-    return quality;
+    return withCurrentGst(quality)!;
   }
 
   async create(companyId: number, data: Record<string, unknown>) {
@@ -113,21 +159,32 @@ export class QualityService {
         });
       }
 
-      if (data.gstPct != null) {
+      // Always record a GST rate: the one entered, else the HSN master's rate.
+      let gstPct: number | null = data.gstPct != null && data.gstPct !== '' && !isNaN(Number(data.gstPct))
+        ? Number(data.gstPct)
+        : null;
+      if (gstPct == null && typeof data.hsnNumber === 'string' && data.hsnNumber.trim()) {
+        const hsn = await tx.hsnCode.findUnique({ where: { hsnCode: data.hsnNumber.trim() } });
+        if (hsn) gstPct = Number(hsn.gstPct);
+      }
+      if (gstPct != null) {
         await tx.qualityGstHistory.create({
           data: {
             qualityId: quality.id,
             applyDate: data.gstApplyDate ? new Date(data.gstApplyDate as string) : new Date(),
-            gstPct: Number(data.gstPct),
+            gstPct,
             cessPct: Number(data.cessPct) || 0,
           },
         });
       }
 
-      return tx.quality.findUnique({
+      await this.syncOpeningStock(tx, companyId, quality.id);
+
+      const saved = await tx.quality.findUnique({
         where: { id: quality.id },
-        include: { gstHistory: true },
+        include: { gstHistory: { orderBy: { applyDate: 'desc' } } },
       });
+      return withCurrentGst(saved);
     });
   }
 
@@ -195,7 +252,7 @@ export class QualityService {
         }
       }
 
-      return tx.quality.update({
+      const updated = await tx.quality.update({
         where: { id },
         data: {
           qualityName: data.qualityName != null ? (data.qualityName as string) : undefined,
@@ -217,6 +274,125 @@ export class QualityService {
         },
         include: { gstHistory: { orderBy: { applyDate: 'desc' } } },
       });
+
+      const openingChanged =
+        (data.openingBalanceCarats != null && Number(data.openingBalanceCarats) !== Number(existing.openingBalanceCarats)) ||
+        (data.openingBalancePcs != null && parseInt(String(data.openingBalancePcs), 10) !== Number(existing.openingBalancePcs)) ||
+        (data.openingBalanceRate != null && Number(data.openingBalanceRate) !== Number(existing.openingBalanceRate));
+      if (openingChanged) {
+        await this.syncOpeningStock(tx, companyId, id);
+      }
+
+      return withCurrentGst(updated);
+    });
+  }
+
+  /**
+   * Keep a quality's opening balance (carats / pcs / rate in INR) in stock as
+   * one opening-stock packet, so it shows in Stock, the Stock Report and
+   * valuation instead of living only on the master (QLT-01). The packet is
+   * linked through its STOCK_CREATION movement (sourceVoucherType
+   * QUALITY_OPENING, sourceVoucherId = quality id). Once that packet has been
+   * sold / converted / otherwise moved, the master's opening balance can no
+   * longer be changed here.
+   */
+  private async syncOpeningStock(tx: Tx, companyId: number, qualityId: number) {
+    const quality = await tx.quality.findUnique({ where: { id: qualityId } });
+    if (!quality || quality.isService) return;
+
+    const carats = Number(quality.openingBalanceCarats) || 0;
+    const pcs = Number(quality.openingBalancePcs) || 0;
+    const rate = Number(quality.openingBalanceRate) || 0;
+    const totalCost = round2(carats * rate);
+
+    const link = await tx.stockMovement.findFirst({
+      where: { sourceVoucherType: OPENING_SOURCE_TYPE, sourceVoucherId: qualityId, stockPacket: { companyId } },
+      select: { stockPacketId: true },
+    });
+    const packet = link
+      ? await tx.stockPacket.findFirst({ where: { id: link.stockPacketId, companyId } })
+      : null;
+
+    if (packet && !packet.isDeleted) {
+      const movementCount = await tx.stockMovement.count({ where: { stockPacketId: packet.id } });
+      if (packet.currentStatus !== StockStatus.AVAILABLE || movementCount > 1) {
+        throw new BadRequestException(
+          `Opening stock packet ${packet.stockIdNumber} has already moved; adjust it from Stock instead of the quality's opening balance`,
+        );
+      }
+      if (carats <= 0) {
+        await tx.stockPacket.update({
+          where: { id: packet.id },
+          data: { isDeleted: true, deletedAt: new Date(), currentStatus: StockStatus.ARCHIVED },
+        });
+        return;
+      }
+      await tx.stockPacket.update({
+        where: { id: packet.id },
+        data: {
+          qualityId,
+          caratWeight: carats,
+          pieceCount: pcs,
+          costCurrency: 'INR' as any,
+          costExchangeRate: 1,
+          costPerCarat: rate,
+          totalCost,
+          costPerCaratInr: rate,
+          totalCostInr: totalCost,
+        },
+      });
+      await tx.stockMovement.updateMany({
+        where: { stockPacketId: packet.id, sourceVoucherType: OPENING_SOURCE_TYPE },
+        data: { carats, pieces: pcs },
+      });
+      return;
+    }
+
+    if (carats <= 0) return;
+
+    // Opening stock is dated at the start of the company's books.
+    const firstFy = await tx.financialYear.findFirst({ where: { companyId }, orderBy: { fromDate: 'asc' } });
+    const now = new Date();
+    const registrationDate = firstFy?.fromDate ?? new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+
+    let stockIdNumber = `OB-Q${qualityId}`;
+    for (let n = 2; await tx.stockPacket.findFirst({ where: { companyId, stockIdNumber }, select: { id: true } }); n++) {
+      stockIdNumber = `OB-Q${qualityId}-${n}`;
+    }
+
+    const created = await tx.stockPacket.create({
+      data: {
+        companyId,
+        qualityId,
+        stockIdNumber,
+        category: StockCategory.NON_CERTIFIED,
+        registrationDate,
+        caratWeight: carats,
+        pieceCount: pcs,
+        costCurrency: 'INR' as any,
+        costExchangeRate: 1,
+        costPerCarat: rate,
+        totalCost,
+        costPerCaratInr: rate,
+        totalCostInr: totalCost,
+        currentStatus: StockStatus.AVAILABLE,
+        currentOwnership: StockOwnership.COMPANY,
+        currentLocation: 'OPENING STOCK',
+      },
+    });
+    await tx.stockMovement.create({
+      data: {
+        stockPacketId: created.id,
+        movementDate: registrationDate,
+        movementType: MovementType.STOCK_CREATION,
+        previousStatus: StockStatus.CREATED,
+        newStatus: StockStatus.AVAILABLE,
+        carats,
+        pieces: pcs,
+        sourceVoucherType: OPENING_SOURCE_TYPE,
+        sourceVoucherId: qualityId,
+        remarks: `Opening balance of quality ${quality.qualityName}`,
+      },
     });
   }
 

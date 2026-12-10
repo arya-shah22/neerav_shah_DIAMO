@@ -61,6 +61,7 @@ export function useSessionBootstrap(): BootstrapState {
             fullName: user.fullName,
             role: user.isSuperAdmin ? 'SUPER_ADMIN' : 'OPERATOR',
             isSuperAdmin: user.isSuperAdmin,
+            designation: (user as { designation?: string | null }).designation ?? null,
           },
           sessionToken,
         );
@@ -86,14 +87,19 @@ export function useSessionBootstrap(): BootstrapState {
 
         // Load module action permissions for current user
         try {
-          const modRes = await invokeIpc<{ isSuperAdmin: boolean; actions: { moduleCode: string; actionCode: string }[] }>(
+          const modRes = await invokeIpc<{
+            isSuperAdmin: boolean;
+            actions: { moduleCode: string; actionCode: string }[];
+            denied?: { moduleCode: string; actionCode: string }[];
+          }>(
             'admin:get-my-module-permissions',
             { userId: user.id }
           );
           if (modRes.success && modRes.data) {
             useModulePermissions.getState().setModulePermissions(
               modRes.data.isSuperAdmin,
-              modRes.data.actions
+              modRes.data.actions,
+              modRes.data.denied || []
             );
           }
         } catch (modErr) {

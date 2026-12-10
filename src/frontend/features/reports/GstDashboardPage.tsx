@@ -9,6 +9,7 @@ import { useIpc } from '../../hooks/useIpc';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Input, Button } from '../../components/ui';
 import { DataGrid, Column } from '../../components/ui/DataGrid';
+import { localDateInput } from '../../../shared/utils/formatters';
 
 export const GstDashboardPage: React.FC = () => {
   const { activeCompany, companyId, isReady } = useActiveCompany();
@@ -18,7 +19,7 @@ export const GstDashboardPage: React.FC = () => {
   const fyStart = now.getMonth() >= 3
     ? `${now.getFullYear()}-04-01`
     : `${now.getFullYear() - 1}-04-01`;
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
   const [startDate, setStartDate] = useState(fyStart);
   const [endDate, setEndDate] = useState(todayStr);
@@ -344,12 +345,25 @@ export const GstDashboardPage: React.FC = () => {
 
   const monthlyTrendsList = gstData?.monthlyTrends || gstData?.monthlyTrend || [];
 
+  // Next statutory due date: GSTR-1 on the 11th and GSTR-3B on the 20th of
+  // the month after the return period. Counted in whole local calendar days
+  // (GST-07: the countdown used to be a fixed 5 / 14 days).
+  const nextDue = (dayOfMonth: number) => {
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    let due = new Date(now.getFullYear(), now.getMonth(), dayOfMonth);
+    if (due < today) due = new Date(now.getFullYear(), now.getMonth() + 1, dayOfMonth);
+    const days = Math.round((due.getTime() - today.getTime()) / 86400000);
+    const label = due.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+    return { days, label };
+  };
+  const gstr1Due = nextDue(11);
+  const gstr3bDue = nextDue(20);
   const comp = gstData?.compliance ?? {
     currentPeriod: `${new Date(startDate).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })} – ${new Date(endDate).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' })}`,
-    gstr1DueDate: '11th of Next Month',
-    gstr3bDueDate: '20th of Next Month',
-    daysUntilGstr1: 5,
-    daysUntilGstr3b: 14,
+    gstr1DueDate: gstr1Due.label,
+    gstr3bDueDate: gstr3bDue.label,
+    daysUntilGstr1: gstr1Due.days,
+    daysUntilGstr3b: gstr3bDue.days,
     filingStatus: 'PENDING'
   };
 
@@ -406,7 +420,7 @@ export const GstDashboardPage: React.FC = () => {
 
         <div style={{ display: 'flex', gap: '6px', marginLeft: 'auto' }}>
           <Button variant="ghost" size="sm" onClick={() => {
-            const first = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
+            const first = localDateInput(new Date(now.getFullYear(), now.getMonth(), 1));
             setStartDate(first);
             setEndDate(todayStr);
           }}>This Month</Button>

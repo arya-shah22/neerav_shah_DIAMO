@@ -46,9 +46,9 @@ export class CashBankController {
     }
   }
 
-  async handleGetRunningBalance(payload: { companyId: number; cashBankAccountId: number }) {
+  async handleGetRunningBalance(payload: { companyId: number; cashBankAccountId: number; inBase?: boolean }) {
     try {
-      const data = await this.cashBankService.getRunningBalance(payload.companyId, payload.cashBankAccountId);
+      const data = await this.cashBankService.getRunningBalance(payload.companyId, payload.cashBankAccountId, payload.inBase === true);
       return { success: true, data };
     } catch (e: any) {
       return { success: false, error: e.message };
@@ -73,9 +73,9 @@ export class CashBankController {
     }
   }
 
-  async handlePreviewNumber(payload: { companyId: number; financialYearId: number; type: any }) {
+  async handlePreviewNumber(payload: { companyId: number; financialYearId: number; type: any; voucherDate?: string }) {
     try {
-      const data = await this.cashBankService.previewVoucherNumber(payload.companyId, payload.financialYearId, payload.type);
+      const data = await this.cashBankService.previewVoucherNumber(payload.companyId, payload.financialYearId, payload.type, payload.voucherDate);
       return { success: true, data };
     } catch (e: any) {
       return { success: false, error: e.message };

@@ -8,12 +8,23 @@ import { PrismaService } from '../../database/prisma.service';
 import { IUserWorkspaceData } from '../../../shared/types/workspace.types';
 
 const DEFAULT_QUICK_ACTIONS = [
-  { id: '/transactions/sales', label: 'New Sale Invoice', path: '/transactions/sales', iconName: 'ShoppingCart', color: '#1e40af' },
-  { id: '/transactions/purchases', label: 'New Purchase Bill', path: '/transactions/purchases', iconName: 'ShoppingBag', color: '#166534' },
+  { id: '/transactions/sales', label: 'New Sale Invoice', path: '/transactions/sales/new', iconName: 'ShoppingCart', color: '#1e40af' },
+  { id: '/transactions/purchases', label: 'New Purchase Bill', path: '/transactions/purchases/new', iconName: 'ShoppingBag', color: '#166534' },
   { id: '/vouchers/cash-bank', label: 'Cash / Bank Voucher', path: '/vouchers/cash-bank', iconName: 'Wallet', color: '#6b21a8' },
-  { id: '/inventory/stock', label: 'Add Stock Packet', path: '/inventory/stock', iconName: 'Gem', color: '#155e75' },
-  { id: '/masters/accounting/accounts', label: 'New Party Account', path: '/masters/accounting/accounts', iconName: 'Users', color: '#92400e' },
+  { id: '/inventory/stock', label: 'Add Stock Packet', path: '/inventory/stock/new', iconName: 'Gem', color: '#155e75' },
+  { id: '/masters/accounting/accounts', label: 'New Party Account', path: '/masters/accounting/accounts/new', iconName: 'Users', color: '#92400e' },
 ];
+
+// SC-01: shortcuts saved before the labels were fixed pointed at the list pages.
+const LEGACY_DEFAULT_PATHS: Record<string, string> = Object.fromEntries(
+  DEFAULT_QUICK_ACTIONS.filter((a) => a.path.endsWith('/new')).map((a) => [a.path.replace(/\/new$/, ''), a.path]),
+);
+const LEGACY_DEFAULT_LABELS = new Set(DEFAULT_QUICK_ACTIONS.map((a) => a.label));
+
+const normalizeQuickActions = (actions: any): any[] =>
+  (Array.isArray(actions) ? actions : DEFAULT_QUICK_ACTIONS).map((a: any) =>
+    a && LEGACY_DEFAULT_LABELS.has(a.label) && LEGACY_DEFAULT_PATHS[a.path] ? { ...a, path: LEGACY_DEFAULT_PATHS[a.path] } : a,
+  );
 
 const DEFAULT_PINNED_PAGES: any[] = [];
 
@@ -47,7 +58,7 @@ export class UserWorkspaceService {
     return {
       userId,
       favoritePages: (ws?.favoritePages as any) || [],
-      quickActions: (ws?.quickActions as any) || DEFAULT_QUICK_ACTIONS,
+      quickActions: normalizeQuickActions(ws?.quickActions),
       recentItems: (ws?.recentItems as any) || [],
     };
   }

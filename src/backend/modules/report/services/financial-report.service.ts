@@ -1,267 +1,501 @@
 // ═══════════════════════════════════════════════════════════════
 // DIAMO ERP — Financial Report Sub-Service
 // ═══════════════════════════════════════════════════════════════
+//
+// Conventions used throughout this file:
+//  • Every balance is "Dr-positive": debit balances are > 0, credit balances < 0.
+//    Account opening balances carry their side from `openingBalanceType`.
+//  • GL `voucherDate` is a DATE column, returned by Prisma as UTC midnight, so
+//    report periods are built from 'YYYY-MM-DD' strings as UTC day bounds.
+//  • All amounts leave this service rounded to 2 decimals (books currency INR).
+//  • Reports are read-only: nothing here creates ledgers or GL rows.
 
 import { Injectable, Inject } from '@nestjs/common';
 import { PrismaService } from '../../../database/prisma.service';
-import { DebitCreditType, VoucherStatus } from '@prisma/client';
-import { getOrCreateDefaultAccount } from '../../../utils/default-account-helper';
+
+// ─── Small helpers ────────────────────────────────────────────
+
+/** Round to paise and drop float noise / negative zero. */
+const r2 = (n: number): number => {
+  const v = Math.round((Number(n) || 0) * 100) / 100;
+  return Object.is(v, -0) ? 0 : v;
+};
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** Today's date in the machine's local time zone (IST for our users), as YYYY-MM-DD. */
+const localToday = (): string => {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+};
+
+/** Normalise an incoming date string to YYYY-MM-DD (accepts full ISO strings too). */
+const toDayStr = (s?: string | null): string | null => {
+  if (!s) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s));
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return null;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+};
+
+const dayStart = (day: string): Date => {
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0));
+};
+
+const dayEnd = (day: string): Date => {
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999));
+};
+
+const addDays = (day: string, n: number): string => {
+  const dt = dayStart(day);
+  dt.setUTCDate(dt.getUTCDate() + n);
+  return dt.toISOString().slice(0, 10);
+};
+
+/** April-to-March Indian financial year start for a day. */
+const aprilFyStart = (day: string): string => {
+  const [y, m] = day.split('-').map(Number);
+  return `${m >= 4 ? y : y - 1}-04-01`;
+};
+
+const VOUCHER_LABELS: Record<string, string> = {
+  SALE_INVOICE: 'Sales Invoice',
+  SALE_RETURN: 'Sales Return',
+  SALE_DEBIT_NOTE: 'Sales Debit Note',
+  PURCHASE_INVOICE: 'Purchase Invoice',
+  PURCHASE_RETURN: 'Purchase Return',
+  PURCHASE_DEBIT_NOTE: 'Purchase Debit Note',
+  CASH_PAYMENT: 'Cash Payment',
+  CASH_RECEIPT: 'Cash Receipt',
+  BANK_PAYMENT: 'Bank Payment',
+  BANK_RECEIPT: 'Bank Receipt',
+  JOURNAL_VOUCHER: 'Journal',
+  JOB_INCOME: 'Job Work Income',
+  JOB_EXPENSE: 'Job Work Expense',
+  MEMO_TRADING: 'Trading Memo',
+  MEMO_JOB_WORK: 'Job Work Memo',
+  MEMO_SALE_ORDER: 'Sale Order',
+  MEMO_PURCHASE_ORDER: 'Purchase Order',
+  MEMO_CERTIFICATION: 'Certification Memo',
+  MEMO_INTERNAL: 'Internal Memo',
+  STOCK_ENTRY: 'Stock Entry',
+  STOCK_ADJUSTMENT: 'Stock Adjustment',
+  STOCK_CONVERSION: 'Stock Conversion',
+  OPENING: 'Opening',
+  LOAN_VOUCHER: 'Loan',
+  CONTRA: 'Contra',
+};
+
+export const voucherTypeLabel = (t?: string | null): string => {
+  if (!t) return '—';
+  const key = String(t);
+  if (VOUCHER_LABELS[key]) return VOUCHER_LABELS[key];
+  return key
+    .toLowerCase()
+    .split('_')
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w))
+    .join(' ');
+};
+
+const VOUCHER_TOKEN_RE = new RegExp(`\\b(${Object.keys(VOUCHER_LABELS).join('|')})\\b`, 'g');
+
+/** Readable narration: enum tokens become labels, empty "₹0 note adjustment" suffixes are dropped. */
+export const humanizeNarration = (n?: string | null): string | null => {
+  if (!n) return n ?? null;
+  return String(n)
+    .replace(/\s*\(Includes note adjustment of ₹\s*0(?:\.0+)?\)/gi, '')
+    .replace(/\bSALE DEBIT_NOTE\b/g, 'Sales Debit Note')
+    .replace(/\bPURCHASE DEBIT_NOTE\b/g, 'Purchase Debit Note')
+    .replace(VOUCHER_TOKEN_RE, (m) => VOUCHER_LABELS[m] || m)
+    .trim();
+};
+
+/** A packet's cost per carat in INR (books currency). Mirrors the stock report's rule. */
+function costPerCaratInrOf(p: any): number {
+  if (p?.costPerCaratInr != null) return Number(p.costPerCaratInr);
+  const raw = Number(p?.costPerCarat || 0);
+  return p?.costCurrency === 'USD' ? raw * (Number(p?.costExchangeRate) || 1) : raw;
+}
+
+// Statuses that still count as stock owned and on hand (at a job worker or out on
+// memo is still ours). SOLD / RETURNED / ARCHIVED / PROCESSED (consumed by a
+// conversion) are excluded.
+const ON_HAND_STATUSES = new Set(['CREATED', 'PURCHASED', 'AVAILABLE', 'HOLD', 'JOB_WORK', 'DAMAGED']);
+const INWARD_MOVES = new Set(['STOCK_CREATION', 'PURCHASE', 'SALES_RETURN']);
+const OUTWARD_MOVES = new Set(['SALES', 'PURCHASE_RETURN']);
+
+type Side = 'ASSET' | 'LIABILITY' | 'INCOME' | 'EXPENSE';
+
+interface AcctInfo {
+  id: number;
+  accountName: string;
+  groupName: string;
+  nature: string;
+  side: Side;
+  /** Lower-cased group names from the account's own group up to the root group. */
+  chain: string[];
+  isCapital: boolean;
+  /** Signed (Dr-positive) opening balance of the account. */
+  opening: number;
+  phone: string;
+  address: string;
+}
+
+type PlCategory = 'SALES' | 'JOB_INCOME' | 'OTHER_INCOME' | 'PURCHASES' | 'JOB_EXPENSE' | 'DIRECT_EXPENSE' | 'INDIRECT_EXPENSE';
+
+interface StockSnapshot {
+  packets: any[];
+  moves: Map<number, any[]>;
+}
 
 @Injectable()
 export class FinancialReportService {
   @Inject(PrismaService)
   private readonly prisma!: PrismaService;
 
-  private async safeCreateGlEntry(data: any) {
-    if (!data.accountId || !data.companyId) return;
-    const account = await this.prisma.account.findFirst({
-      where: { id: data.accountId, isDeleted: false },
+  // ─── Shared loaders ──────────────────────────────────────────
+
+  /**
+   * All ledgers of the company with their group chain and normalised side.
+   * Soft-deleted ledgers are included only when they still carry GL postings or
+   * an opening balance, so the Trial Balance never silently drops amounts.
+   */
+  private async loadAccounts(companyId: number): Promise<AcctInfo[]> {
+    const [groups, accounts, glAccounts] = await Promise.all([
+      this.prisma.accountGroup.findMany({ where: { companyId } }),
+      this.prisma.account.findMany({ where: { companyId } }),
+      (this.prisma as any).generalLedgerEntry.groupBy({ by: ['accountId'], where: { companyId } }),
+    ]);
+    const withGl = new Set<number>((glAccounts as any[]).map((g) => g.accountId));
+    const groupMap = new Map<number, any>(groups.map((g) => [g.id, g]));
+
+    const result: AcctInfo[] = [];
+    for (const acc of accounts) {
+      const opening = Number(acc.openingBalanceAmount || 0);
+      if (acc.isDeleted && !withGl.has(acc.id) && Math.abs(opening) < 0.005) continue;
+
+      const chain: string[] = [];
+      let nature = '';
+      const seen = new Set<number>();
+      let g = groupMap.get(acc.accountGroupId);
+      const leaf = g;
+      while (g && !seen.has(g.id)) {
+        seen.add(g.id);
+        chain.push(String(g.groupName || '').toLowerCase());
+        if (!nature && g.nature) nature = String(g.nature);
+        g = g.parentGroupId ? groupMap.get(g.parentGroupId) : null;
+      }
+
+      result.push({
+        id: acc.id,
+        accountName: acc.isDeleted ? `${acc.accountName} (deleted)` : acc.accountName,
+        groupName: leaf?.groupName || 'Primary',
+        nature: nature || 'Assets',
+        side: this.sideOf(nature, chain),
+        chain,
+        isCapital: chain.some((c) => c.includes('capital') || c.includes('reserve')) || nature.toUpperCase().includes('EQUITY'),
+        opening: acc.openingBalanceType === 'CREDIT' ? -opening : opening,
+        phone: acc.phone || acc.mobile || '',
+        address: [acc.addressLine1, acc.addressLine2, acc.city].filter(Boolean).join(', '),
+      });
+    }
+    return result;
+  }
+
+  private sideOf(nature: string, chain: string[]): Side {
+    const n = (nature || '').toUpperCase();
+    if (n.includes('ASSET')) return 'ASSET';
+    if (n.includes('LIAB') || n.includes('EQUITY') || n.includes('CAPITAL')) return 'LIABILITY';
+    if (n.includes('INCOME') || n.includes('REVENUE')) return 'INCOME';
+    if (n.includes('EXPENSE') || n.includes('COST')) return 'EXPENSE';
+    const root = chain[chain.length - 1] || '';
+    if (root.includes('income')) return 'INCOME';
+    if (root.includes('expense')) return 'EXPENSE';
+    if (root.includes('liabilit') || root.includes('capital')) return 'LIABILITY';
+    return 'ASSET';
+  }
+
+  private chainHas(a: AcctInfo, ...needles: string[]) {
+    return a.chain.some((c) => needles.some((n) => c.includes(n)));
+  }
+
+  private isJobHead(a: AcctInfo) {
+    const name = a.accountName.toLowerCase();
+    const inChain = a.chain.some((c) => c.includes('job') && !c.includes('worker'));
+    return inChain || (name.includes('job') && !name.includes('worker'));
+  }
+
+  /** P&L bucket for an Income / Expense ledger, decided by its group hierarchy. */
+  private plCategory(a: AcctInfo): PlCategory {
+    const name = a.accountName.toLowerCase();
+    if (a.side === 'INCOME') {
+      if (this.chainHas(a, 'indirect')) return 'OTHER_INCOME';
+      if (this.isJobHead(a)) return 'JOB_INCOME';
+      if (this.chainHas(a, 'sales', 'direct income') || name.includes('sales')) return 'SALES';
+      return 'OTHER_INCOME';
+    }
+    if (this.chainHas(a, 'indirect')) return 'INDIRECT_EXPENSE';
+    if (this.isJobHead(a)) return 'JOB_EXPENSE';
+    if (this.chainHas(a, 'purchase') || name.includes('purchase')) return 'PURCHASES';
+    if (this.chainHas(a, 'direct')) return 'DIRECT_EXPENSE';
+    return 'INDIRECT_EXPENSE';
+  }
+
+  private isCashOrBank(a: AcctInfo) {
+    return a.side === 'ASSET' && this.chainHas(a, 'cash', 'bank');
+  }
+
+  private isCash(a: AcctInfo) {
+    return this.chainHas(a, 'cash') || a.accountName.toLowerCase().includes('cash');
+  }
+
+  private isUsd(a: AcctInfo) {
+    return /\busd\b|\(usd\)|\$/i.test(a.accountName);
+  }
+
+  /** Dr / Cr totals per account for GL rows matching a date filter. */
+  private async glTotals(companyId: number, voucherDate?: Record<string, Date>, accountIds?: number[]) {
+    const where: any = { companyId };
+    if (voucherDate) where.voucherDate = voucherDate;
+    if (accountIds) where.accountId = { in: accountIds };
+    const rows = await (this.prisma as any).generalLedgerEntry.groupBy({
+      by: ['accountId', 'debitCreditType'],
+      where,
+      _sum: { amount: true },
     });
-    if (!account) return;
-    try {
-      await this.prisma.generalLedgerEntry.create({ data });
-    } catch (err) {
-      console.warn('Skipped invalid GL entry sync:', err);
+    const map = new Map<number, { dr: number; cr: number }>();
+    for (const row of rows as any[]) {
+      if (!map.has(row.accountId)) map.set(row.accountId, { dr: 0, cr: 0 });
+      const rec = map.get(row.accountId)!;
+      const amt = Number(row._sum?.amount || 0);
+      if (row.debitCreditType === 'DEBIT') rec.dr += amt;
+      else if (row.debitCreditType === 'CREDIT') rec.cr += amt;
     }
+    return map;
   }
 
+  /** Start of the company's financial year containing `day` (falls back to 1 April). */
+  private async fyStartFor(companyId: number, day: string): Promise<string> {
+    try {
+      const fy = await this.prisma.financialYear.findFirst({
+        where: { companyId, isDeleted: false, fromDate: { lte: dayStart(day) }, toDate: { gte: dayStart(day) } },
+        orderBy: { fromDate: 'desc' },
+      });
+      if (fy?.fromDate) return new Date(fy.fromDate).toISOString().slice(0, 10);
+    } catch {
+      /* fall through to the April rule */
+    }
+    return aprilFyStart(day);
+  }
+
+  /** Voucher / bill numbers for GL rows that were posted without `sourceBillNumber`. */
+  private async resolveVoucherRefs(companyId: number, entries: any[]): Promise<Map<string, string>> {
+    const refs = new Map<string, string>();
+    const need: Record<string, Set<number>> = { SALE: new Set(), PURCHASE: new Set(), CASHBANK: new Set(), JOURNAL: new Set(), JOB: new Set() };
+    for (const e of entries) {
+      if (e.sourceBillNumber) continue;
+      const t = String(e.sourceVoucherType || '');
+      const id = Number(e.sourceVoucherId);
+      if (!id) continue;
+      if (t.startsWith('SALE_')) need.SALE.add(id);
+      else if (t.startsWith('PURCHASE_')) need.PURCHASE.add(id);
+      else if (t.startsWith('CASH_') || t.startsWith('BANK_')) need.CASHBANK.add(id);
+      else if (t === 'JOURNAL_VOUCHER') need.JOURNAL.add(id);
+      else if (t.startsWith('JOB_')) need.JOB.add(id);
+    }
+    const p = this.prisma as any;
+    const load = async (kind: string, model: string, field: string) => {
+      const ids = Array.from(need[kind]);
+      if (ids.length === 0) return;
+      try {
+        const rows = await p[model].findMany({ where: { companyId, id: { in: ids } }, select: { id: true, [field]: true } });
+        for (const r of rows) if (r[field]) refs.set(`${kind}:${r.id}`, String(r[field]));
+      } catch {
+        /* reference lookup is cosmetic; never fail the report on it */
+      }
+    };
+    await Promise.all([
+      load('SALE', 'saleInvoice', 'billNumber'),
+      load('PURCHASE', 'purchaseInvoice', 'billNumber'),
+      load('CASHBANK', 'cashBankVoucher', 'voucherNumber'),
+      load('JOURNAL', 'journalVoucher', 'voucherNumber'),
+      load('JOB', 'jobVoucher', 'billNumber'),
+    ]);
+    return refs;
+  }
+
+  private refFor(e: any, refs: Map<string, string>): string | null {
+    if (e.sourceBillNumber) return e.sourceBillNumber;
+    const t = String(e.sourceVoucherType || '');
+    const kind = t.startsWith('SALE_') ? 'SALE'
+      : t.startsWith('PURCHASE_') ? 'PURCHASE'
+        : (t.startsWith('CASH_') || t.startsWith('BANK_')) ? 'CASHBANK'
+          : t === 'JOURNAL_VOUCHER' ? 'JOURNAL'
+            : t.startsWith('JOB_') ? 'JOB' : '';
+    return (kind && refs.get(`${kind}:${e.sourceVoucherId}`)) || null;
+  }
+
+  // ─── Stock valuation (read-only, packet cost in INR) ─────────
+
+  private async loadStock(companyId: number): Promise<StockSnapshot> {
+    const p = this.prisma as any;
+    const packets = await p.stockPacket.findMany({
+      where: { companyId, isDeleted: false },
+      select: {
+        id: true,
+        registrationDate: true,
+        caratWeight: true,
+        currentStatus: true,
+        currentOwnership: true,
+        costPerCarat: true,
+        costPerCaratInr: true,
+        costCurrency: true,
+        costExchangeRate: true,
+        sourcePacketId: true,
+        sourceTransformId: true,
+      },
+    });
+    const movements = await p.stockMovement.findMany({
+      where: { stockPacket: { companyId, isDeleted: false } },
+      select: { id: true, stockPacketId: true, movementDate: true, movementType: true, previousStatus: true, carats: true },
+      orderBy: [{ movementDate: 'asc' }, { id: 'asc' }],
+    });
+    const moves = new Map<number, any[]>();
+    for (const m of movements) {
+      if (!moves.has(m.stockPacketId)) moves.set(m.stockPacketId, []);
+      moves.get(m.stockPacketId)!.push(m);
+    }
+    return { packets, moves };
+  }
+
+  /** Date the packet first existed: its earliest movement or its registration, whichever is first. */
+  private packetExistsFrom(p: any, moves: any[]): Date {
+    const reg = new Date(p.registrationDate);
+    if (moves.length === 0) return reg;
+    const first = new Date(moves[0].movementDate);
+    return first < reg ? first : reg;
+  }
+
+  /** Cost value (INR) of one packet as it stood at the end of `asOf`. */
+  private packetValueAt(p: any, moves: any[], asOf: Date): number {
+    if (p.currentOwnership === 'SUPPLIER_MEMO') return 0; // supplier's goods on memo, not ours
+    if (this.packetExistsFrom(p, moves) > asOf) return 0;
+    let carats = Number(p.caratWeight || 0);
+    let status = p.currentStatus;
+    let firstLater: any = null;
+    for (const m of moves) {
+      if (new Date(m.movementDate) <= asOf) continue;
+      if (!firstLater) firstLater = m;
+      const c = Number(m.carats || 0);
+      if (OUTWARD_MOVES.has(m.movementType)) carats += c;
+      else if (INWARD_MOVES.has(m.movementType)) carats -= c;
+    }
+    if (firstLater) status = firstLater.previousStatus;
+    if (!ON_HAND_STATUSES.has(String(status))) return 0;
+    if (carats <= 0.0005) return 0;
+    return carats * costPerCaratInrOf(p);
+  }
+
+  private stockValueAt(snap: StockSnapshot, asOf: Date): number {
+    let total = 0;
+    for (const p of snap.packets) total += this.packetValueAt(p, snap.moves.get(p.id) || [], asOf);
+    return r2(total);
+  }
+
+  /**
+   * Opening stock for a period: stock on hand at the end of the previous day, plus
+   * packets that entered stock during the period without any purchase voucher
+   * (manual entry / import). Those have no purchase posting, so counting them only
+   * as closing stock would show their full value as profit.
+   */
+  private openingStockFor(snap: StockSnapshot, startDay: string, end: Date) {
+    const prevEnd = dayEnd(addDays(startDay, -1));
+    const start = dayStart(startDay);
+    let carried = 0;
+    let unposted = 0;
+    for (const p of snap.packets) {
+      const moves = snap.moves.get(p.id) || [];
+      carried += this.packetValueAt(p, moves, prevEnd);
+      const existsFrom = this.packetExistsFrom(p, moves);
+      const derived = p.sourcePacketId != null || p.sourceTransformId != null;
+      const purchased = moves.some((m) => m.movementType === 'PURCHASE');
+      if (!derived && !purchased && existsFrom >= start && existsFrom <= end) {
+        const existsDay = existsFrom.toISOString().slice(0, 10);
+        unposted += this.packetValueAt(p, moves, dayEnd(existsDay));
+      }
+    }
+    return { carried: r2(carried), unposted: r2(unposted), total: r2(carried + unposted) };
+  }
+
+  // ─── Legacy posting check (read-only) ───────────────────────
+
+  /**
+   * Lists saved vouchers that have no General Ledger rows. This used to try to
+   * re-post them on every report run, creating generic "Sales A/c" / "Purchase A/c"
+   * ledgers as a side effect (and failing anyway on wrong field names). Reports
+   * must never write to the books, so it now only reports the gaps.
+   */
   async reconcileLegacyEntries(companyId: number) {
+    const p = this.prisma as any;
+    const missing: Array<{ voucherType: string; voucherTypeLabel: string; voucherId: number; voucherNumber: string; date: string | null }> = [];
     try {
-      // Reconcile sale invoices
-      const saleInvoices = await (this.prisma as any).saleInvoice.findMany({
-        where: { companyId, isDeleted: false },
-      });
-      // Reconcile purchase invoices
-      const purchaseInvoicesForReconcile = await (this.prisma as any).purchaseInvoice.findMany({
-        where: { companyId, isDeleted: false },
-      });
-      // Normalize purchase invoices to have customerId for the reconciliation loop
-      const invoices = [
-        ...saleInvoices,
-        ...purchaseInvoicesForReconcile.map((p: any) => ({ ...p, customerId: p.supplierId })),
-      ];
-
-      const salesLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'Sales A/c', 'Sales Accounts');
-      const purchaseLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'Purchase A/c', 'Purchase Accounts');
-      const cgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'CGST Input/Output', 'Duties & Taxes');
-      const sgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'SGST Input/Output', 'Duties & Taxes');
-      const igstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'IGST Input/Output', 'Duties & Taxes');
-
-      for (const inv of invoices) {
-        if (!inv.customerId) continue;
-
-        const glCount = await this.prisma.generalLedgerEntry.count({
-          where: { sourceVoucherType: inv.invoiceType as any, sourceVoucherId: inv.id },
-        });
-
-        if (glCount === 0) {
-          const isSales = inv.invoiceType === 'SALE_INVOICE' || inv.invoiceType === 'SALE_DEBIT_NOTE';
-          const isSalesReturn = inv.invoiceType === 'SALE_RETURN';
-          const isPurchaseReturn = inv.invoiceType === 'PURCHASE_RETURN';
-
-          const partyDc: DebitCreditType = (isSales || isPurchaseReturn) ? 'DEBIT' : 'CREDIT';
-          const mainDc: DebitCreditType = (isSales || isPurchaseReturn) ? 'CREDIT' : 'DEBIT';
-
-          const mainLedgerId = (isSales || isSalesReturn) ? salesLedgerId : purchaseLedgerId;
-
-          // Party Entry
-          await this.safeCreateGlEntry({
-            companyId,
-            financialYearId: inv.financialYearId,
-            accountId: inv.customerId,
-            voucherDate: inv.invoiceDate,
-            debitCredit: partyDc,
-            amount: inv.netAmount,
-            sourceVoucherType: inv.invoiceType as any,
-            sourceVoucherId: inv.id,
-            narration: inv.narration || `Auto-reconciled ${inv.invoiceType} #${inv.voucherNumber || inv.billNumber}`,
-          });
-
-          // Main Sales/Purchase Entry
-          await this.safeCreateGlEntry({
-            companyId,
-            financialYearId: inv.financialYearId,
-            accountId: mainLedgerId,
-            voucherDate: inv.invoiceDate,
-            debitCredit: mainDc,
-            amount: inv.totalGrossAmount,
-            sourceVoucherType: inv.invoiceType as any,
-            sourceVoucherId: inv.id,
-            narration: inv.narration || `Auto-reconciled ${inv.invoiceType} #${inv.voucherNumber || inv.billNumber}`,
-          });
-
-          // Tax Entries
-          if (Number(inv.totalCgst) > 0) {
-            await this.safeCreateGlEntry({
-              companyId,
-              financialYearId: inv.financialYearId,
-              accountId: cgstLedgerId,
-              voucherDate: inv.invoiceDate,
-              debitCredit: mainDc,
-              amount: inv.totalCgst,
-              sourceVoucherType: inv.invoiceType as any,
-              sourceVoucherId: inv.id,
-              narration: `CGST for ${inv.voucherNumber || inv.billNumber}`,
-            });
-          }
-          if (Number(inv.totalSgst) > 0) {
-            await this.safeCreateGlEntry({
-              companyId,
-              financialYearId: inv.financialYearId,
-              accountId: sgstLedgerId,
-              voucherDate: inv.invoiceDate,
-              debitCredit: mainDc,
-              amount: inv.totalSgst,
-              sourceVoucherType: inv.invoiceType as any,
-              sourceVoucherId: inv.id,
-              narration: `SGST for ${inv.voucherNumber || inv.billNumber}`,
-            });
-          }
-          if (Number(inv.totalIgst) > 0) {
-            await this.safeCreateGlEntry({
-              companyId,
-              financialYearId: inv.financialYearId,
-              accountId: igstLedgerId,
-              voucherDate: inv.invoiceDate,
-              debitCredit: mainDc,
-              amount: inv.totalIgst,
-              sourceVoucherType: inv.invoiceType as any,
-              sourceVoucherId: inv.id,
-              narration: `IGST for ${inv.voucherNumber || inv.billNumber}`,
-            });
-          }
-
-          if (Math.abs(Number(inv.roundOff || 0)) > 0.001) {
-            const roundOffVal = Number(inv.roundOff);
-            const roundOffLedgerId = await getOrCreateDefaultAccount(
-              this.prisma,
-              companyId,
-              'Round-off A/c',
-              'Indirect Expenses',
-              'Expense',
-            );
-            const roundOffDc: DebitCreditType = roundOffVal > 0 ? 'CREDIT' : 'DEBIT';
-            await this.safeCreateGlEntry({
-              companyId,
-              financialYearId: inv.financialYearId,
-              accountId: roundOffLedgerId,
-              voucherDate: inv.invoiceDate,
-              debitCredit: roundOffDc,
-              amount: Math.abs(roundOffVal),
-              sourceVoucherType: inv.invoiceType as any,
-              sourceVoucherId: inv.id,
-              narration: `Round off for ${inv.voucherNumber || inv.billNumber}`,
-            });
-          }
+      const posted = await p.generalLedgerEntry.groupBy({ by: ['sourceVoucherType', 'sourceVoucherId'], where: { companyId } });
+      const has = new Set<string>((posted as any[]).map((r) => `${r.sourceVoucherType}:${r.sourceVoucherId}`));
+      const push = (type: string, v: any, num: string, date: any) => {
+        if (!has.has(`${type}:${v.id}`)) {
+          missing.push({ voucherType: type, voucherTypeLabel: voucherTypeLabel(type), voucherId: v.id, voucherNumber: num, date: date ? new Date(date).toISOString().slice(0, 10) : null });
         }
-      }
-
-      // Reconcile Cash & Bank Vouchers
-      const cashBankVouchers = await (this.prisma as any).cashBankVoucher.findMany({
-        where: { companyId, isDeleted: false, status: VoucherStatus.POSTED },
-      });
-
-      for (const cb of cashBankVouchers) {
-        const glCount = await this.prisma.generalLedgerEntry.count({
-          where: { sourceVoucherType: cb.voucherType as any, sourceVoucherId: cb.id },
-        });
-
-        if (glCount === 0) {
-          const isReceipt = cb.voucherType === 'CASH_RECEIPT' || cb.voucherType === 'BANK_RECEIPT';
-          const isPayment = cb.voucherType === 'CASH_PAYMENT' || cb.voucherType === 'BANK_PAYMENT';
-          const isContra = cb.voucherType === 'CONTRA';
-
-          const mainDc: DebitCreditType = isReceipt ? 'DEBIT' : (isPayment ? 'CREDIT' : 'DEBIT');
-
-          // Main Bank/Cash Account Entry
-          await this.safeCreateGlEntry({
-            companyId,
-            financialYearId: cb.financialYearId,
-            accountId: cb.accountId,
-            voucherDate: cb.voucherDate,
-            debitCredit: mainDc,
-            amount: cb.totalAmount,
-            sourceVoucherType: cb.voucherType as any,
-            sourceVoucherId: cb.id,
-            narration: cb.narration || `Auto-reconciled ${cb.voucherType} #${cb.voucherNumber}`,
-          });
-
-          // Offset Items Entries
-          for (const item of cb.items || []) {
-            let itemDc: DebitCreditType;
-            if (isContra) {
-              itemDc = 'CREDIT';
-            } else if (item.debitCredit) {
-              itemDc = item.debitCredit;
-            } else {
-              itemDc = isReceipt ? 'CREDIT' : 'DEBIT';
-            }
-
-            await this.safeCreateGlEntry({
-              companyId,
-              financialYearId: cb.financialYearId,
-              accountId: item.accountId,
-              voucherDate: cb.voucherDate,
-              debitCredit: itemDc,
-              amount: item.amount,
-              sourceVoucherType: cb.voucherType as any,
-              sourceVoucherId: cb.id,
-              narration: item.narration || cb.narration || `Auto-reconciled item for ${cb.voucherNumber}`,
-            });
-          }
-        }
-      }
-
-      // Reconcile Journal Vouchers
-      const journalVouchers = await (this.prisma as any).journalVoucher.findMany({
-        where: { companyId, isDeleted: false, status: VoucherStatus.POSTED },
-        include: { lines: true },
-      });
-
-      for (const jv of journalVouchers) {
-        const glCount = await this.prisma.generalLedgerEntry.count({
-          where: { sourceVoucherType: 'JOURNAL_VOUCHER' as any, sourceVoucherId: jv.id },
-        });
-
-        if (glCount === 0) {
-          const jvItems = jv.lines || jv.items || [];
-          for (const item of jvItems) {
-            await this.safeCreateGlEntry({
-              companyId,
-              financialYearId: jv.financialYearId,
-              accountId: item.accountId,
-              voucherDate: jv.voucherDate,
-              debitCredit: item.debitCredit,
-              amount: item.amount,
-              sourceVoucherType: 'JOURNAL_VOUCHER' as any,
-              sourceVoucherId: jv.id,
-              narration: item.narration || jv.narration || `Auto-reconciled JV #${jv.voucherNumber}`,
-            });
-          }
-        }
-      }
+      };
+      const liveInvoice = { companyId, isDeleted: false, status: { notIn: ['DRAFT', 'CANCELLED', 'DELETED'] } };
+      const [sales, purchases, cashBank, journals] = await Promise.all([
+        p.saleInvoice.findMany({ where: liveInvoice, select: { id: true, invoiceType: true, billNumber: true, invoiceDate: true } }),
+        p.purchaseInvoice.findMany({ where: liveInvoice, select: { id: true, invoiceType: true, billNumber: true, invoiceDate: true } }),
+        p.cashBankVoucher.findMany({ where: { companyId, isDeleted: false, status: 'POSTED' }, select: { id: true, transactionType: true, voucherNumber: true, voucherDate: true } }),
+        p.journalVoucher.findMany({ where: { companyId, isDeleted: false, status: 'POSTED' }, select: { id: true, voucherNumber: true, voucherDate: true } }),
+      ]);
+      for (const s of sales) push(s.invoiceType, s, s.billNumber, s.invoiceDate);
+      for (const s of purchases) push(s.invoiceType, s, s.billNumber, s.invoiceDate);
+      for (const c of cashBank) push(c.transactionType, c, c.voucherNumber, c.voucherDate);
+      for (const j of journals) push('JOURNAL_VOUCHER', j, j.voucherNumber, j.voucherDate);
     } catch (err) {
-      console.error('Legacy entry reconciliation failed:', err);
+      console.error('Unposted voucher check failed:', err);
     }
+    return { count: missing.length, vouchers: missing };
   }
+
+  // ─── General Ledger ─────────────────────────────────────────
 
   async getLedger(companyId: number, accountId: number | number[], startDateStr?: string, endDateStr?: string) {
-    await this.reconcileLegacyEntries(companyId);
-    const start = startDateStr ? new Date(startDateStr) : null;
-    const end = endDateStr ? new Date(endDateStr) : null;
+    const startDay = toDayStr(startDateStr);
+    const endDay = toDayStr(endDateStr);
+    const start = startDay ? dayStart(startDay) : null;
+    const end = endDay ? dayEnd(endDay) : null;
 
     const ids = Array.isArray(accountId) ? accountId : [accountId];
     const results = [];
 
     for (const id of ids) {
       const account = await this.prisma.account.findFirst({
-        where: { id, companyId, isDeleted: false },
+        where: { id: Number(id), companyId, isDeleted: false },
         include: { accountGroup: true },
       });
-
       if (!account) continue;
 
-      const whereClause: any = { accountId: id, companyId };
+      const rawOpening = Number(account.openingBalanceAmount || 0);
+      let opening = account.openingBalanceType === 'CREDIT' ? -rawOpening : rawOpening;
+
+      // Roll the opening forward to the period start.
+      if (start) {
+        const prior = await this.glTotals(companyId, { lt: start }, [account.id]);
+        const rec = prior.get(account.id);
+        if (rec) opening += rec.dr - rec.cr;
+      }
+      opening = r2(opening);
+
+      const whereClause: any = { accountId: account.id, companyId };
       if (start || end) {
         whereClause.voucherDate = {};
         if (start) whereClause.voucherDate.gte = start;
@@ -272,25 +506,37 @@ export class FinancialReportService {
         where: whereClause,
         orderBy: [{ voucherDate: 'asc' }, { id: 'asc' }],
       });
+      const refs = await this.resolveVoucherRefs(companyId, entries);
 
-      let runningBalance = Number(account.openingBalanceAmount || 0);
+      let runningBalance = opening;
+      let totalDebit = 0;
+      let totalCredit = 0;
 
       const mappedStatements = entries.map((e: any) => {
-        const amt = Number(e.amount);
-        if (e.debitCredit === 'DEBIT') {
-          runningBalance += amt;
+        const amt = r2(Number(e.amount));
+        const isDebit = e.debitCreditType === 'DEBIT';
+        if (isDebit) {
+          runningBalance = r2(runningBalance + amt);
+          totalDebit += amt;
         } else {
-          runningBalance -= amt;
+          runningBalance = r2(runningBalance - amt);
+          totalCredit += amt;
         }
 
         return {
           id: e.id,
           voucherDate: e.voucherDate,
           sourceVoucherType: e.sourceVoucherType,
+          voucherTypeLabel: voucherTypeLabel(e.sourceVoucherType),
           sourceVoucherId: e.sourceVoucherId,
-          debitCredit: e.debitCredit,
+          sourceBillNumber: this.refFor(e, refs),
+          debitCreditType: e.debitCreditType,
+          debitCredit: e.debitCreditType,
           amount: amt,
-          narration: e.narration,
+          originalCurrency: e.originalCurrency || null,
+          originalAmount: e.originalAmount != null ? r2(Number(e.originalAmount)) : null,
+          exchangeRate: e.exchangeRate != null ? Number(e.exchangeRate) : null,
+          narration: humanizeNarration(e.narration),
           runningBalance,
         };
       });
@@ -298,358 +544,303 @@ export class FinancialReportService {
       results.push({
         accountId: account.id,
         accountName: account.accountName,
-        phone: account.phone || '',
-        address: (account as any).address || '',
+        phone: account.phone || account.mobile || '',
+        address: [account.addressLine1, account.addressLine2, account.city].filter(Boolean).join(', '),
         groupName: account.accountGroup?.groupName || 'Unassigned',
-        openingBalance: Number(account.openingBalanceAmount || 0),
+        openingBalance: opening,
+        openingBalanceType: opening < 0 ? 'CREDIT' : 'DEBIT',
         statements: mappedStatements,
-        closingBalance: runningBalance,
+        totalDebit: r2(totalDebit),
+        totalCredit: r2(totalCredit),
+        closingBalance: r2(runningBalance),
+        closingBalanceType: runningBalance < 0 ? 'CREDIT' : 'DEBIT',
       });
     }
 
     return Array.isArray(accountId) ? results : (results[0] || null);
   }
 
+  // ─── Trial Balance ──────────────────────────────────────────
+
   async getTrialBalance(companyId: number, dateStr?: string) {
-    await this.reconcileLegacyEntries(companyId);
-    const asOfDate = dateStr ? new Date(dateStr) : new Date();
+    const asOfDay = toDayStr(dateStr) || localToday();
+    const asOfDate = dayEnd(asOfDay);
 
-    const accounts = await this.prisma.account.findMany({
-      where: { companyId, isDeleted: false },
-      include: { accountGroup: true },
-    });
+    const accounts = await this.loadAccounts(companyId);
+    const gl = await this.glTotals(companyId, { lte: asOfDate });
 
-    const allGlAgg = await (this.prisma as any).generalLedgerEntry.groupBy({
-      by: ['accountId', 'debitCreditType'],
-      where: {
-        companyId,
-        voucherDate: { lte: asOfDate },
-      },
-      _sum: { amount: true },
-    });
-
-    const glMap = new Map<number, { debit: number; credit: number }>();
-    for (const row of allGlAgg) {
-      if (!row.accountId) continue;
-      if (!glMap.has(row.accountId)) glMap.set(row.accountId, { debit: 0, credit: 0 });
-      const rec = glMap.get(row.accountId)!;
-      const type = row.debitCreditType || row.debitCredit;
-      if (type === 'DEBIT') rec.debit += Number(row._sum?.amount || 0);
-      if (type === 'CREDIT') rec.credit += Number(row._sum?.amount || 0);
-    }
+    let ledgerDebit = 0;
+    let ledgerCredit = 0;
+    let openingDebit = 0;
+    let openingCredit = 0;
+    let glDebit = 0;
+    let glCredit = 0;
 
     const trialBalanceRows = accounts.map((acc) => {
-      const gl = glMap.get(acc.id) || { debit: 0, credit: 0 };
-      const totalDebit = gl.debit;
-      const totalCredit = gl.credit;
-
-      const rawOpBal = Number(acc.openingBalanceAmount || 0);
-      const opBal = acc.openingBalanceType === 'CREDIT' ? -rawOpBal : rawOpBal;
-      const netMovement = totalDebit - totalCredit;
-      const closing = opBal + netMovement;
-
-      const debit = closing > 0 ? closing : (totalDebit > totalCredit ? totalDebit - totalCredit : 0);
-      const credit = closing < 0 ? Math.abs(closing) : (totalCredit > totalDebit ? totalCredit - totalDebit : 0);
+      const m = gl.get(acc.id) || { dr: 0, cr: 0 };
+      const closing = r2(acc.opening + m.dr - m.cr);
+      const debit = closing > 0 ? closing : 0;
+      const credit = closing < 0 ? -closing : 0;
+      ledgerDebit += debit;
+      ledgerCredit += credit;
+      if (acc.opening > 0) openingDebit += acc.opening;
+      else openingCredit += -acc.opening;
+      glDebit += m.dr;
+      glCredit += m.cr;
 
       return {
         id: acc.id,
         accountId: acc.id,
         accountName: acc.accountName,
-        groupName: acc.accountGroup?.groupName || 'Primary',
-        nature: acc.accountGroup?.nature || 'Assets',
-        openingBalance: opBal,
-        debitAmount: totalDebit,
-        creditAmount: totalCredit,
-        debit,
-        credit,
+        groupName: acc.groupName,
+        nature: acc.nature,
+        openingBalance: r2(acc.opening),
+        debitAmount: r2(m.dr),
+        creditAmount: r2(m.cr),
+        debit: r2(debit),
+        credit: r2(credit),
         closingBalance: closing,
       };
     });
 
-    const grandTotals = trialBalanceRows.reduce(
-      (acc, r) => ({
-        totalDebit: acc.totalDebit + (r.closingBalance > 0 ? r.closingBalance : 0),
-        totalCredit: acc.totalCredit + (r.closingBalance < 0 ? Math.abs(r.closingBalance) : 0),
-      }),
-      { totalDebit: 0, totalCredit: 0 }
-    );
-
-    const variance = grandTotals.totalDebit - grandTotals.totalCredit;
-
-    return {
-      asOfDate,
-      rows: trialBalanceRows,
-      groups: trialBalanceRows,
-      grandTotals,
-      totalDebit: grandTotals.totalDebit,
-      totalCredit: grandTotals.totalCredit,
-      variance,
-    };
-  }
-
-  async getProfitLoss(companyId: number, startDateStr?: string, endDateStr?: string) {
-    await this.reconcileLegacyEntries(companyId);
-
-    let start: Date;
-    if (startDateStr) {
-      start = new Date(startDateStr);
-      start.setHours(0, 0, 0, 0);
-    } else {
-      const now = new Date();
-      start = now.getMonth() >= 3
-        ? new Date(now.getFullYear(), 3, 1, 0, 0, 0, 0)
-        : new Date(now.getFullYear() - 1, 3, 1, 0, 0, 0, 0);
-    }
-
-    let end: Date;
-    if (endDateStr) {
-      end = new Date(endDateStr);
-      end.setHours(23, 59, 59, 999);
-    } else {
-      end = new Date();
-    }
-
-    // Single bulk SQL query for all GL movements in date range for this company
-    const allGlAgg = await (this.prisma as any).generalLedgerEntry.groupBy({
-      by: ['accountId', 'debitCreditType'],
-      where: {
-        companyId,
-        voucherDate: { gte: start, lte: end },
-      },
-      _sum: { amount: true },
-    });
-
-    const accountIds = Array.from(new Set(allGlAgg.map((r: any) => r.accountId).filter(Boolean))) as number[];
-
-    const accounts = await this.prisma.account.findMany({
-      where: {
-        id: { in: accountIds },
-        companyId,
-        isDeleted: false,
-      },
-      include: { accountGroup: true },
-    });
-
-    const glMap = new Map<number, { debit: number; credit: number }>();
-    for (const row of allGlAgg) {
-      if (!row.accountId) continue;
-      if (!glMap.has(row.accountId)) glMap.set(row.accountId, { debit: 0, credit: 0 });
-      const rec = glMap.get(row.accountId)!;
-      const type = row.debitCredit || row.debitCreditType;
-      if (type === 'DEBIT') rec.debit += Number(row._sum?.amount || 0);
-      if (type === 'CREDIT') rec.credit += Number(row._sum?.amount || 0);
-    }
-
-    const plRows: any[] = [];
-
-    for (const acc of accounts) {
-      const nat = (acc.accountGroup?.nature || '').toUpperCase();
-      const grp = (acc.accountGroup?.groupName || '').toUpperCase();
-      const accName = (acc.accountName || '').toUpperCase();
-
-      // Exclude Balance Sheet party groups (Sundry Debtors, Sundry Creditors, Job Workers, Brokers, Bank Accounts)
-      if (
-        grp.includes('JOB WORKERS') ||
-        grp.includes('DEBTORS') ||
-        grp.includes('CREDITORS') ||
-        grp.includes('BROKERS') ||
-        grp.includes('BANK')
-      ) {
-        continue;
-      }
-
-      const isIncomeGroup = nat.includes('INCOME') || nat.includes('REVENUE') || grp.includes('INCOME') || grp.includes('SALES') || accName.includes('SALES');
-      const isExpenseGroup = nat.includes('EXPENSE') || nat.includes('COST') || grp.includes('EXPENSE') || grp.includes('PURCHASE') || grp.includes('DIRECT') || grp.includes('INDIRECT') || accName.includes('PURCHASE');
-
-      if (!isIncomeGroup && !isExpenseGroup) {
-        // Skip balance sheet asset/liability ledgers
-        continue;
-      }
-
-      const gl = glMap.get(acc.id) || { debit: 0, credit: 0 };
-      const debits = gl.debit;
-      const credits = gl.credit;
-
-      if (debits === 0 && credits === 0) continue;
-
-      const isIncome = isIncomeGroup;
-      const netVal = isIncome ? (credits - debits) : (debits - credits);
-
-      plRows.push({
-        accountId: acc.id,
-        accountName: acc.accountName,
-        groupName: acc.accountGroup?.groupName || 'PL Account',
-        nature: acc.accountGroup?.nature || (isIncome ? 'Income' : 'Expense'),
-        isIncome,
-        debits,
-        credits,
-        netAmount: netVal,
+    // Openings that don't agree (Dr ≠ Cr) are shown on their own line, like Tally's
+    // "Difference in opening balances", instead of being hidden or left as a silent gap.
+    const openingDifference = r2(openingDebit - openingCredit); // > 0 → Dr openings exceed Cr
+    const groups: any[] = [...trialBalanceRows];
+    if (Math.abs(openingDifference) >= 0.01) {
+      groups.push({
+        id: 'opening-difference',
+        accountId: null,
+        accountName: 'Difference in Opening Balances',
+        groupName: 'Difference in Opening Balances',
+        nature: openingDifference > 0 ? 'Liabilities' : 'Assets',
+        openingBalance: -openingDifference,
+        debitAmount: 0,
+        creditAmount: 0,
+        debit: openingDifference < 0 ? -openingDifference : 0,
+        credit: openingDifference > 0 ? openingDifference : 0,
+        closingBalance: -openingDifference,
+        isOpeningDifference: true,
       });
     }
 
+    const totalDebit = r2(ledgerDebit + (openingDifference < 0 ? -openingDifference : 0));
+    const totalCredit = r2(ledgerCredit + (openingDifference > 0 ? openingDifference : 0));
+    // What remains after the opening difference: only possible if posted vouchers don't balance.
+    const variance = r2(totalDebit - totalCredit);
+
+    const unposted = await this.reconcileLegacyEntries(companyId);
+
+    return {
+      asOfDate: asOfDay,
+      rows: trialBalanceRows,
+      groups,
+      grandTotals: { totalDebit, totalCredit },
+      totalDebit,
+      totalCredit,
+      variance,
+      ledgerTotalDebit: r2(ledgerDebit),
+      ledgerTotalCredit: r2(ledgerCredit),
+      ledgerVariance: r2(ledgerDebit - ledgerCredit),
+      openingTotalDebit: r2(openingDebit),
+      openingTotalCredit: r2(openingCredit),
+      openingDifference,
+      postingTotalDebit: r2(glDebit),
+      postingTotalCredit: r2(glCredit),
+      postingDifference: r2(glDebit - glCredit),
+      unpostedVoucherCount: unposted.count,
+      unpostedVouchers: unposted.vouchers.slice(0, 50),
+    };
+  }
+
+  // ─── Profit & Loss ──────────────────────────────────────────
+
+  async getProfitLoss(companyId: number, startDateStr?: string, endDateStr?: string) {
+    const endDay = toDayStr(endDateStr) || localToday();
+    const startDay = toDayStr(startDateStr) || (await this.fyStartFor(companyId, endDay));
+    const start = dayStart(startDay);
+    const end = dayEnd(endDay);
+
+    const [accounts, gl, stock] = await Promise.all([
+      this.loadAccounts(companyId),
+      this.glTotals(companyId, { gte: start, lte: end }),
+      this.loadStock(companyId),
+    ]);
+
+    const plRows: any[] = [];
+    for (const acc of accounts) {
+      if (acc.side !== 'INCOME' && acc.side !== 'EXPENSE') continue;
+      const m = gl.get(acc.id);
+      if (!m || (m.dr === 0 && m.cr === 0)) continue;
+      const isIncome = acc.side === 'INCOME';
+      plRows.push({
+        accountId: acc.id,
+        accountName: acc.accountName,
+        groupName: acc.groupName,
+        nature: acc.nature,
+        isIncome,
+        category: this.plCategory(acc),
+        debits: r2(m.dr),
+        credits: r2(m.cr),
+        netAmount: r2(isIncome ? m.cr - m.dr : m.dr - m.cr),
+      });
+    }
+
+    const sum = (cat: PlCategory) => r2(plRows.filter((r) => r.category === cat).reduce((s, r) => s + r.netAmount, 0));
     const incomeRows = plRows.filter((r) => r.isIncome);
     const expenseRows = plRows.filter((r) => !r.isIncome);
 
-    const totalIncome = incomeRows.reduce((sum, r) => sum + r.netAmount, 0);
-    const totalExpenses = expenseRows.reduce((sum, r) => sum + r.netAmount, 0);
+    const salesIncome = sum('SALES');
+    const jobWorkIncome = sum('JOB_INCOME');
+    const otherIncome = sum('OTHER_INCOME');
+    const purchases = sum('PURCHASES');
+    const jobWorkExpense = sum('JOB_EXPENSE');
+    const directExpense = sum('DIRECT_EXPENSE');
+    const operatingExpense = sum('INDIRECT_EXPENSE');
 
-    // Categorized breakdown for frontend Profit & Loss view
-    const salesIncome = incomeRows
-      .filter((r) => r.groupName.toLowerCase().includes('sales') || r.accountName.toLowerCase().includes('sales'))
-      .reduce((sum, r) => sum + r.netAmount, 0);
+    const opening = this.openingStockFor(stock, startDay, end);
+    const openingStock = opening.total;
+    const closingStock = this.stockValueAt(stock, end);
 
-    const jobWorkIncome = incomeRows
-      .filter((r) => (r.groupName.toLowerCase().includes('job') && !r.groupName.toLowerCase().includes('worker')) || (r.accountName.toLowerCase().includes('job') && !r.accountName.toLowerCase().includes('worker')))
-      .reduce((sum, r) => sum + r.netAmount, 0);
-
-    const otherIncome = incomeRows
-      .filter((r) => !r.groupName.toLowerCase().includes('sales') && !r.groupName.toLowerCase().includes('job') && !r.accountName.toLowerCase().includes('sales') && !r.accountName.toLowerCase().includes('job'))
-      .reduce((sum, r) => sum + r.netAmount, 0);
-
-    const purchases = expenseRows
-      .filter((r) => r.groupName.toLowerCase().includes('purchase') || r.accountName.toLowerCase().includes('purchase'))
-      .reduce((sum, r) => sum + r.netAmount, 0);
-
-    const jobWorkExpense = expenseRows
-      .filter((r) => (r.groupName.toLowerCase().includes('job') && !r.groupName.toLowerCase().includes('worker')) || (r.accountName.toLowerCase().includes('job') && !r.accountName.toLowerCase().includes('worker')))
-      .reduce((sum, r) => sum + r.netAmount, 0);
-
-    const directExpense = expenseRows
-      .filter((r) => (r.nature.toLowerCase().includes('cost of goods') || r.groupName.toLowerCase().includes('direct')) && !r.groupName.toLowerCase().includes('purchase') && !r.groupName.toLowerCase().includes('job'))
-      .reduce((sum, r) => sum + r.netAmount, 0);
-
-    const operatingExpense = expenseRows
-      .filter((r) => !r.groupName.toLowerCase().includes('purchase') && !r.groupName.toLowerCase().includes('job') && !r.groupName.toLowerCase().includes('direct'))
-      .reduce((sum, r) => sum + r.netAmount, 0);
-
-    const totalRevenue = salesIncome + jobWorkIncome;
-    const totalCostOfGoods = purchases + jobWorkExpense + directExpense;
-    const grossProfit = totalRevenue - totalCostOfGoods;
-    const totalOperatingExpense = operatingExpense;
-    const netProfit = grossProfit - totalOperatingExpense + otherIncome;
+    const totalRevenue = r2(salesIncome + jobWorkIncome);
+    const totalCostOfGoods = r2(openingStock + purchases + jobWorkExpense + directExpense - closingStock);
+    const grossProfit = r2(totalRevenue - totalCostOfGoods);
+    const netProfit = r2(grossProfit - operatingExpense + otherIncome);
 
     return {
-      period: { start, end },
+      period: { start: startDay, end: endDay },
       incomeRows,
       expenseRows,
-      totalIncome,
-      totalExpenses,
+      totalIncome: r2(incomeRows.reduce((s, r) => s + r.netAmount, 0)),
+      totalExpenses: r2(expenseRows.reduce((s, r) => s + r.netAmount, 0)),
       netProfitOrLoss: netProfit,
-      // Structured object model consumed by ProfitLossPage component
       revenue: {
         sales: salesIncome,
         jobWorkIncome,
         total: totalRevenue,
       },
       costOfGoods: {
+        openingStock,
+        openingStockCarried: opening.carried,
+        openingStockUnposted: opening.unposted,
         purchases,
         jobWorkExpense,
         directExpense,
+        closingStock,
         total: totalCostOfGoods,
       },
+      stock: { opening: openingStock, closing: closingStock },
       grossProfit,
       expenses: {
         operatingExpense,
-        total: totalOperatingExpense,
+        total: operatingExpense,
       },
       otherIncome,
       netProfit,
     };
   }
 
+  // ─── Balance Sheet ──────────────────────────────────────────
+
   async getBalanceSheet(companyId: number, dateStr?: string) {
-    const tb = await this.getTrialBalance(companyId, dateStr);
-    const pl = await this.getProfitLoss(companyId, undefined, dateStr);
+    const asOfDay = toDayStr(dateStr) || localToday();
+    const fyStart = await this.fyStartFor(companyId, asOfDay);
+    const tb = await this.getTrialBalance(companyId, asOfDay);
+    const pl = await this.getProfitLoss(companyId, fyStart, asOfDay);
+    const accounts = await this.loadAccounts(companyId);
+    const accMap = new Map(accounts.map((a) => [a.id, a]));
 
-    const isAssetNature = (n: string) => n.toUpperCase() === 'ASSET' || n.toUpperCase() === 'ASSETS';
-    const isLiabilityNature = (n: string) => n.toUpperCase() === 'LIABILITY' || n.toUpperCase() === 'LIABILITIES';
+    const label = (r: any) => `${r.accountName} (${r.groupName})`;
+    const line = (name: string, amount: number, extra: Record<string, any> = {}) => ({ name, groupName: name, amount: r2(amount), ...extra });
 
-    const assetRows = tb.rows.filter((r) => isAssetNature(r.nature) && Math.abs(r.closingBalance) > 0.001);
-    const liabilityRows = tb.rows.filter((r) => isLiabilityNature(r.nature) && !r.groupName.toLowerCase().includes('capital') && !r.groupName.toLowerCase().includes('reserve') && Math.abs(r.closingBalance) > 0.001);
-    const equityRows = tb.rows.filter((r) => r.nature?.toUpperCase() === 'EQUITY' || r.groupName.toLowerCase().includes('capital') || r.groupName.toLowerCase().includes('reserve'));
+    const assets: any[] = [];
+    const liabilities: any[] = [];
+    const capital: any[] = [];
 
-    const capital = equityRows.map((r) => ({
-      groupName: `${r.accountName} (${r.groupName})`,
-      amount: Math.abs(r.closingBalance),
-    }));
+    // P&L ledgers before this financial year (no stock adjustment for prior years).
+    const priorPl = await this.glTotals(companyId, { lt: dayStart(fyStart) });
+    let earlierProfit = 0;
 
-    const netProfit = pl.netProfit || pl.netProfitOrLoss || 0;
-    if (Math.abs(netProfit) > 0.001) {
-      capital.push({
-        groupName: netProfit >= 0 ? 'Current Profit & Loss (Net Profit)' : 'Current Profit & Loss (Net Loss)',
-        amount: netProfit,
-      });
-    }
-
-    // Include Opening Balance Difference in Equity if unallocated opening balances exist
-    let openingBalDiff = 0;
     for (const r of tb.rows) {
-      openingBalDiff += r.openingBalance;
+      const acc = accMap.get(r.accountId);
+      if (!acc) continue;
+      if (acc.side === 'INCOME' || acc.side === 'EXPENSE') {
+        const m = priorPl.get(acc.id) || { dr: 0, cr: 0 };
+        earlierProfit += -(acc.opening + m.dr - m.cr);
+        continue;
+      }
+      const bal = r.closingBalance; // Dr-positive
+      if (Math.abs(bal) < 0.005) continue;
+      if (acc.isCapital) {
+        capital.push(line(label(r), -bal, { accountId: acc.id, drCr: bal > 0 ? 'Dr' : 'Cr' }));
+      } else if (acc.side === 'ASSET') {
+        // An asset ledger in credit (e.g. a debtor's advance) is a liability.
+        if (bal > 0) assets.push(line(label(r), bal, { accountId: acc.id }));
+        else liabilities.push(line(`${label(r)} — credit balance`, -bal, { accountId: acc.id }));
+      } else {
+        // A liability ledger in debit (e.g. GST input credit) is an asset.
+        if (bal < 0) liabilities.push(line(label(r), -bal, { accountId: acc.id }));
+        else assets.push(line(`${label(r)} — debit balance`, bal, { accountId: acc.id }));
+      }
     }
 
-    if (Math.abs(openingBalDiff) > 0.001) {
-      capital.push({
-        groupName: 'Opening Balance Difference / Unallocated Capital',
-        amount: openingBalDiff,
-      });
+    const closingStock = pl.costOfGoods.closingStock;
+    if (Math.abs(closingStock) >= 0.005) {
+      assets.push(line('Closing Stock (Stock-in-Trade, at cost)', closingStock, { isStock: true }));
     }
 
-    const liabilities = liabilityRows.map((r) => {
-      // Liabilities have normal Credit balances (credits - debits = -closingBalance)
-      const normalLiabilityAmount = -r.closingBalance;
-      return {
-        groupName: `${r.accountName} (${r.groupName})`,
-        amount: normalLiabilityAmount,
-      };
-    });
+    earlierProfit = r2(earlierProfit);
+    if (Math.abs(earlierProfit) >= 0.005) {
+      capital.push(line(earlierProfit >= 0 ? 'Profit & Loss A/c (earlier periods)' : 'Profit & Loss A/c (earlier periods, loss)', earlierProfit));
+    }
 
-    const assets = assetRows.map((r) => ({
-      groupName: `${r.accountName} (${r.groupName})`,
-      amount: r.closingBalance,
-    }));
+    const netProfit = pl.netProfit;
+    if (Math.abs(netProfit) >= 0.005) {
+      capital.push(line(netProfit >= 0 ? 'Current Period Net Profit' : 'Current Period Net Loss', netProfit));
+    }
 
-    const totalCapital = capital.reduce((sum, item) => sum + item.amount, 0);
-    const totalLiabilities = liabilities.reduce((sum, item) => sum + item.amount, 0);
-    const totalAssets = assets.reduce((sum, item) => sum + item.amount, 0);
+    // Openings that don't agree plus opening stock (which no ledger carries) — the
+    // same figure Tally shows as "Difference in opening balances".
+    const openingStock = pl.costOfGoods.openingStock;
+    const openingDiff = r2(tb.openingDifference + openingStock);
+    if (Math.abs(openingDiff) >= 0.005) {
+      const nm = Math.abs(openingStock) >= 0.005
+        ? `Difference in Opening Balances (incl. opening stock ₹${openingStock.toLocaleString('en-IN', { minimumFractionDigits: 2 })})`
+        : 'Difference in Opening Balances';
+      capital.push(line(nm, openingDiff, { isOpeningDifference: true }));
+    }
 
-    const totalLiabilitiesAndCapital = totalCapital + totalLiabilities;
-    const variance = Math.abs(totalAssets - totalLiabilitiesAndCapital);
-    const isBalanced = variance < 0.01;
+    const totalCapital = r2(capital.reduce((s, i) => s + i.amount, 0));
+    const totalLiabilities = r2(liabilities.reduce((s, i) => s + i.amount, 0));
+    const totalAssets = r2(assets.reduce((s, i) => s + i.amount, 0));
+    const totalLiabilitiesAndCapital = r2(totalCapital + totalLiabilities);
+    const variance = r2(Math.abs(totalAssets - totalLiabilitiesAndCapital));
 
     return {
-      asOfDate: tb.asOfDate,
+      asOfDate: asOfDay,
+      periodStart: fyStart,
       assets,
       liabilities,
       capital,
       totalAssets,
       totalLiabilities,
       totalCapital,
+      totalLiabilitiesAndCapital,
       variance,
-      isBalanced,
+      isBalanced: variance < 0.01,
+      openingDifference: openingDiff,
       profitLossDetails: {
-        revenue: {
-          sales: pl.revenue?.sales || 0,
-          jobWorkIncome: pl.revenue?.jobWorkIncome || 0,
-          total: pl.revenue?.total || 0,
-        },
-        costOfGoods: {
-          purchases: pl.costOfGoods?.purchases || 0,
-          jobWorkExpense: pl.costOfGoods?.jobWorkExpense || 0,
-          directExpense: pl.costOfGoods?.directExpense || 0,
-          total: pl.costOfGoods?.total || 0,
-        },
-        expenses: {
-          operatingExpense: pl.expenses?.operatingExpense || 0,
-          total: pl.expenses?.total || 0,
-        },
-        otherIncome: pl.otherIncome || 0,
+        revenue: { ...pl.revenue },
+        costOfGoods: { ...pl.costOfGoods },
+        expenses: { ...pl.expenses },
+        otherIncome: pl.otherIncome,
+        grossProfit: pl.grossProfit,
         netProfit,
       },
     };
   }
 
   async getOutstanding(companyId: number, type: 'RECEIVABLE' | 'PAYABLE') {
-    await this.reconcileLegacyEntries(companyId);
     const isReceivable = type === 'RECEIVABLE';
 
     // Find all Customer or Supplier accounts
@@ -723,365 +914,227 @@ export class FinancialReportService {
     return outstandingList;
   }
 
+  // ─── Day Book ───────────────────────────────────────────────
+
+  /** Cash / bank ledgers with their buckets and balance before `before`. */
+  private async cashBankPosition(companyId: number, before: Date) {
+    const accounts = (await this.loadAccounts(companyId)).filter((a) => this.isCashOrBank(a));
+    const meta = new Map<number, { isCash: boolean; isUsd: boolean }>();
+    const bal = { cashInr: 0, cashUsd: 0, bankInr: 0, bankUsd: 0 };
+    const bump = (m: { isCash: boolean; isUsd: boolean }, inr: number, usd: number) => {
+      if (m.isCash) {
+        if (m.isUsd) bal.cashUsd += usd; else bal.cashInr += inr;
+      } else if (m.isUsd) bal.bankUsd += usd; else bal.bankInr += inr;
+    };
+    for (const a of accounts) {
+      const m = { isCash: this.isCash(a), isUsd: this.isUsd(a) };
+      meta.set(a.id, m);
+      bump(m, a.opening, a.opening);
+    }
+    const ids = accounts.map((a) => a.id);
+    if (ids.length) {
+      const prior = await (this.prisma as any).generalLedgerEntry.groupBy({
+        by: ['accountId', 'debitCreditType'],
+        where: { companyId, accountId: { in: ids }, voucherDate: { lt: before } },
+        _sum: { amount: true, originalAmount: true },
+      });
+      for (const p of prior as any[]) {
+        const m = meta.get(p.accountId);
+        if (!m) continue;
+        const sign = p.debitCreditType === 'DEBIT' ? 1 : -1;
+        const inr = Number(p._sum?.amount || 0);
+        const usd = p._sum?.originalAmount != null ? Number(p._sum.originalAmount) : inr;
+        bump(m, sign * inr, sign * usd);
+      }
+    }
+    return { meta, bal, ids };
+  }
+
   async getDayBookSummary(companyId: number, dateStr: string) {
-    const start = new Date(dateStr + 'T00:00:00');
-    const end = new Date(dateStr + 'T23:59:59.999');
+    const day = toDayStr(dateStr) || localToday();
+    const start = dayStart(day);
+    const end = dayEnd(day);
 
-    // Fetch all cash and bank accounts
-    const accounts = await this.prisma.account.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        accountGroup: {
-          groupName: { in: ['Cash-in-Hand', 'Bank Accounts', 'Cash & Bank Accounts', 'Cash', 'Bank'] },
-        },
-      },
-      include: { accountGroup: true },
-    });
+    const { meta, bal } = await this.cashBankPosition(companyId, start);
+    const opening = { ...bal };
+    const closing = { ...bal };
 
-    const accountIds = accounts.map((a) => a.id);
-
-    // Fetch all GL entries on this date for cash & bank accounts
+    // Every voucher of the day, not just the cash / bank side.
     const entries = await (this.prisma as any).generalLedgerEntry.findMany({
-      where: {
-        companyId,
-        accountId: { in: accountIds },
-        voucherDate: { gte: start, lte: end },
-      },
-      include: {
-        account: true,
-      },
-      orderBy: { id: 'asc' },
+      where: { companyId, voucherDate: { gte: start, lte: end } },
+      include: { account: { select: { accountName: true } } },
+      orderBy: [{ id: 'asc' }],
     });
-
-    const accountMap = new Map<number, { isCash: boolean; isUsd: boolean }>();
-    let openingCashInr = 0;
-    let openingCashUsd = 0;
-    let openingBankInr = 0;
-    let openingBankUsd = 0;
-
-    for (const acc of accounts) {
-      const name = acc.accountName.toLowerCase();
-      const groupName = acc.accountGroup?.groupName?.toLowerCase() || '';
-      const isCash = name.includes('cash') || groupName.includes('cash');
-      const isUsd = name.includes('usd') || (acc as any).currency === 'USD';
-
-      accountMap.set(acc.id, { isCash, isUsd });
-      const opening = Number(acc.openingBalanceAmount || 0);
-
-      if (isCash) {
-        if (isUsd) openingCashUsd += opening;
-        else openingCashInr += opening;
-      } else {
-        if (isUsd) openingBankUsd += opening;
-        else openingBankInr += opening;
-      }
-    }
-
-    const priorSummary = await (this.prisma as any).generalLedgerEntry.groupBy({
-      by: ['accountId', 'debitCreditType'],
-      where: {
-        companyId,
-        accountId: { in: accountIds },
-        voucherDate: { lt: start },
-      },
-      _sum: { amount: true, originalAmount: true },
-    });
-
-    for (const p of priorSummary) {
-      const meta = accountMap.get(p.accountId);
-      if (!meta) continue;
-      const isDebit = p.debitCreditType === 'DEBIT';
-      const amtInr = Number(p._sum.amount || 0);
-      const amtUsd = p._sum.originalAmount !== null && p._sum.originalAmount !== undefined ? Number(p._sum.originalAmount) : amtInr;
-
-      if (meta.isCash) {
-        if (meta.isUsd) openingCashUsd += isDebit ? amtUsd : -amtUsd;
-        else openingCashInr += isDebit ? amtInr : -amtInr;
-      } else {
-        if (meta.isUsd) openingBankUsd += isDebit ? amtUsd : -amtUsd;
-        else openingBankInr += isDebit ? amtInr : -amtInr;
-      }
-    }
+    const refs = await this.resolveVoucherRefs(companyId, entries);
 
     let dayTotalReceiptsInr = 0;
     let dayTotalPaymentsInr = 0;
-    let closingCashInr = openingCashInr;
-    let closingCashUsd = openingCashUsd;
-    let closingBankInr = openingBankInr;
-    let closingBankUsd = openingBankUsd;
+    let dayDebit = 0;
+    let dayCredit = 0;
+    const vouchers = new Set<string>();
 
     const mappedEntries = entries.map((e: any) => {
-      const amtInr = Number(e.amount);
-      const amtUsd = e.originalAmount !== null && e.originalAmount !== undefined ? Number(e.originalAmount) : amtInr;
-      const isReceipt = e.debitCreditType === 'DEBIT' || e.debitCredit === 'DEBIT';
+      const amtInr = r2(Number(e.amount));
+      const amtUsd = e.originalAmount != null ? Number(e.originalAmount) : amtInr;
+      const isDebit = e.debitCreditType === 'DEBIT';
+      vouchers.add(`${e.sourceVoucherType}:${e.sourceVoucherId}`);
+      if (isDebit) dayDebit += amtInr; else dayCredit += amtInr;
 
-      if (isReceipt) dayTotalReceiptsInr += amtInr;
-      else dayTotalPaymentsInr += amtInr;
-
-      const meta = accountMap.get(e.accountId);
-      if (meta) {
-        if (meta.isCash) {
-          if (meta.isUsd) closingCashUsd += isReceipt ? amtUsd : -amtUsd;
-          else closingCashInr += isReceipt ? amtInr : -amtInr;
-        } else {
-          if (meta.isUsd) closingBankUsd += isReceipt ? amtUsd : -amtUsd;
-          else closingBankInr += isReceipt ? amtInr : -amtInr;
-        }
+      const m = meta.get(e.accountId);
+      if (m) {
+        if (isDebit) dayTotalReceiptsInr += amtInr; else dayTotalPaymentsInr += amtInr;
+        const sign = isDebit ? 1 : -1;
+        if (m.isCash) {
+          if (m.isUsd) closing.cashUsd += sign * amtUsd; else closing.cashInr += sign * amtInr;
+        } else if (m.isUsd) closing.bankUsd += sign * amtUsd; else closing.bankInr += sign * amtInr;
       }
 
       return {
         id: e.id,
-        voucherDate: e.voucherDate,
-        voucherType: e.sourceVoucherType,
+        voucherDate: day,
+        voucherType: voucherTypeLabel(e.sourceVoucherType),
+        voucherTypeCode: e.sourceVoucherType,
         voucherId: e.sourceVoucherId,
-        voucherNumber: e.sourceBillNumber || e.sourceVoucherId,
-        accountName: e.account?.accountName || 'Unknown',
-        debitCredit: e.debitCreditType || e.debitCredit,
-        debitCreditType: e.debitCreditType || e.debitCredit,
+        voucherNumber: this.refFor(e, refs) || `#${e.sourceVoucherId}`,
+        accountName: e.account?.accountName || '—',
+        isCashBank: !!m,
+        debitCredit: e.debitCreditType,
+        debitCreditType: e.debitCreditType,
         amount: amtInr,
-        originalAmount: amtUsd,
-        originalCurrency: e.originalCurrency || (meta?.isUsd ? 'USD' : 'INR'),
-        exchangeRate: e.exchangeRate || 1.0,
-        narration: e.narration,
+        originalAmount: r2(amtUsd),
+        originalCurrency: e.originalCurrency || 'INR',
+        exchangeRate: e.exchangeRate != null ? Number(e.exchangeRate) : 1,
+        narration: humanizeNarration(e.narration),
       };
     });
 
     return {
-      dateStr,
-      openingCash: Math.round(openingCashInr * 100) / 100,
-      openingCashInr: Math.round(openingCashInr * 100) / 100,
-      openingCashUsd: Math.round(openingCashUsd * 100) / 100,
-      openingBank: Math.round(openingBankInr * 100) / 100,
-      openingBankInr: Math.round(openingBankInr * 100) / 100,
-      openingBankUsd: Math.round(openingBankUsd * 100) / 100,
-      totalReceipts: Math.round(dayTotalReceiptsInr * 100) / 100,
-      totalPayments: Math.round(dayTotalPaymentsInr * 100) / 100,
-      closingCash: Math.round(closingCashInr * 100) / 100,
-      closingCashInr: Math.round(closingCashInr * 100) / 100,
-      closingCashUsd: Math.round(closingCashUsd * 100) / 100,
-      closingBank: Math.round(closingBankInr * 100) / 100,
-      closingBankInr: Math.round(closingBankInr * 100) / 100,
-      closingBankUsd: Math.round(closingBankUsd * 100) / 100,
+      dateStr: day,
+      voucherCount: vouchers.size,
+      openingCash: r2(opening.cashInr),
+      openingCashInr: r2(opening.cashInr),
+      openingCashUsd: r2(opening.cashUsd),
+      openingBank: r2(opening.bankInr),
+      openingBankInr: r2(opening.bankInr),
+      openingBankUsd: r2(opening.bankUsd),
+      totalReceipts: r2(dayTotalReceiptsInr),
+      totalPayments: r2(dayTotalPaymentsInr),
+      totalDebit: r2(dayDebit),
+      totalCredit: r2(dayCredit),
+      closingCash: r2(closing.cashInr),
+      closingCashInr: r2(closing.cashInr),
+      closingCashUsd: r2(closing.cashUsd),
+      closingBank: r2(closing.bankInr),
+      closingBankInr: r2(closing.bankInr),
+      closingBankUsd: r2(closing.bankUsd),
       entries: mappedEntries,
       transactions: mappedEntries,
     };
   }
 
   async getDayBookDatesList(companyId: number, startDateStr?: string, endDateStr?: string) {
-    const end = endDateStr ? new Date(endDateStr + 'T23:59:59.999') : new Date();
-    const start = startDateStr ? new Date(startDateStr + 'T00:00:00') : new Date(end.getTime() - 30 * 24 * 3600 * 1000);
+    const endDay = toDayStr(endDateStr) || localToday();
+    const startDay = toDayStr(startDateStr) || addDays(endDay, -30);
+    const start = dayStart(startDay);
+    const end = dayEnd(endDay);
 
-    const accounts = await this.prisma.account.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        accountGroup: {
-          groupName: { in: ['Cash-in-Hand', 'Bank Accounts', 'Cash & Bank Accounts', 'Cash', 'Bank'] },
-        },
-      },
-      include: { accountGroup: true },
+    const { meta, bal, ids } = await this.cashBankPosition(companyId, start);
+
+    // Distinct vouchers per day across all ledgers.
+    const voucherRows = await (this.prisma as any).generalLedgerEntry.groupBy({
+      by: ['voucherDate', 'sourceVoucherType', 'sourceVoucherId'],
+      where: { companyId, voucherDate: { gte: start, lte: end } },
     });
 
-    const accountMap = new Map<number, { isCash: boolean; isUsd: boolean }>();
-    let initialCashInr = 0;
-    let initialCashUsd = 0;
-    let initialBankInr = 0;
-    let initialBankUsd = 0;
+    const cashRows = ids.length
+      ? await (this.prisma as any).generalLedgerEntry.findMany({
+        where: { companyId, accountId: { in: ids }, voucherDate: { gte: start, lte: end } },
+        select: { accountId: true, voucherDate: true, debitCreditType: true, amount: true, originalAmount: true },
+      })
+      : [];
 
-    for (const acc of accounts) {
-      const name = acc.accountName.toLowerCase();
-      const groupName = acc.accountGroup?.groupName?.toLowerCase() || '';
-      const isCash = name.includes('cash') || groupName.includes('cash');
-      const isUsd = name.includes('usd') || (acc as any).currency === 'USD';
+    const dailyMap = new Map<string, { cashInr: number; cashUsd: number; bankInr: number; bankUsd: number; count: number }>();
+    const dayOf = (d: any) => new Date(d).toISOString().slice(0, 10);
+    const getDay = (k: string) => {
+      if (!dailyMap.has(k)) dailyMap.set(k, { cashInr: 0, cashUsd: 0, bankInr: 0, bankUsd: 0, count: 0 });
+      return dailyMap.get(k)!;
+    };
 
-      accountMap.set(acc.id, { isCash, isUsd });
-      const opening = Number(acc.openingBalanceAmount || 0);
-      if (isCash) {
-        if (isUsd) initialCashUsd += opening;
-        else initialCashInr += opening;
-      } else {
-        if (isUsd) initialBankUsd += opening;
-        else initialBankInr += opening;
-      }
+    for (const v of voucherRows as any[]) getDay(dayOf(v.voucherDate)).count += 1;
+
+    for (const e of cashRows as any[]) {
+      const m = meta.get(e.accountId);
+      if (!m) continue;
+      const d = getDay(dayOf(e.voucherDate));
+      const sign = e.debitCreditType === 'DEBIT' ? 1 : -1;
+      const inr = Number(e.amount || 0);
+      const usd = e.originalAmount != null ? Number(e.originalAmount) : inr;
+      if (m.isCash) {
+        if (m.isUsd) d.cashUsd += sign * usd; else d.cashInr += sign * inr;
+      } else if (m.isUsd) d.bankUsd += sign * usd; else d.bankInr += sign * inr;
     }
 
-    const accountIds = Array.from(accountMap.keys());
-
-    // Bulk prior GL aggregation before range start
-    const priorSummary = await (this.prisma as any).generalLedgerEntry.groupBy({
-      by: ['accountId', 'debitCreditType'],
-      where: {
-        companyId,
-        accountId: { in: accountIds },
-        voucherDate: { lt: start },
-      },
-      _sum: { amount: true, originalAmount: true },
-    });
-
-    for (const p of priorSummary) {
-      const meta = accountMap.get(p.accountId);
-      if (!meta) continue;
-      const isDebit = p.debitCreditType === 'DEBIT';
-      const amtInr = Number(p._sum.amount || 0);
-      const amtUsd = p._sum.originalAmount !== null && p._sum.originalAmount !== undefined ? Number(p._sum.originalAmount) : amtInr;
-
-      if (meta.isCash) {
-        if (meta.isUsd) initialCashUsd += isDebit ? amtUsd : -amtUsd;
-        else initialCashInr += isDebit ? amtInr : -amtInr;
-      } else {
-        if (meta.isUsd) initialBankUsd += isDebit ? amtUsd : -amtUsd;
-        else initialBankInr += isDebit ? amtInr : -amtInr;
-      }
-    }
-
-    // Single query for range entries
-    const rangeEntries = await (this.prisma as any).generalLedgerEntry.findMany({
-      where: {
-        companyId,
-        accountId: { in: accountIds },
-        voucherDate: { gte: start, lte: end },
-      },
-      orderBy: { voucherDate: 'asc' },
-    });
-
-    const dailyMap = new Map<string, { cashInrNet: number; cashUsdNet: number; bankInrNet: number; bankUsdNet: number; count: number }>();
-
-    for (const e of rangeEntries) {
-      const dStr = new Date(e.voucherDate).toISOString().split('T')[0];
-      if (!dailyMap.has(dStr)) {
-        dailyMap.set(dStr, { cashInrNet: 0, cashUsdNet: 0, bankInrNet: 0, bankUsdNet: 0, count: 0 });
-      }
-      const day = dailyMap.get(dStr)!;
-      day.count += 1;
-
-      const meta = accountMap.get(e.accountId);
-      if (!meta) continue;
-
-      const amtInr = Number(e.amount || 0);
-      const amtUsd = e.originalAmount !== null && e.originalAmount !== undefined ? Number(e.originalAmount) : amtInr;
-      const isDebit = e.debitCreditType === 'DEBIT';
-
-      if (meta.isCash) {
-        if (meta.isUsd) day.cashUsdNet += isDebit ? amtUsd : -amtUsd;
-        else day.cashInrNet += isDebit ? amtInr : -amtInr;
-      } else {
-        if (meta.isUsd) day.bankUsdNet += isDebit ? amtUsd : -amtUsd;
-        else day.bankInrNet += isDebit ? amtInr : -amtInr;
-      }
-    }
-
-    const dates = Array.from(dailyMap.keys()).sort();
-    let currentCashInr = initialCashInr;
-    let currentCashUsd = initialCashUsd;
-    let currentBankInr = initialBankInr;
-    let currentBankUsd = initialBankUsd;
-
+    const cur = { ...bal };
     const results = [];
-    for (const dStr of dates) {
-      const day = dailyMap.get(dStr)!;
-      const openingCashInr = currentCashInr;
-      const openingCashUsd = currentCashUsd;
-      const openingBankInr = currentBankInr;
-      const openingBankUsd = currentBankUsd;
-
-      const closingCashInr = openingCashInr + day.cashInrNet;
-      const closingCashUsd = openingCashUsd + day.cashUsdNet;
-      const closingBankInr = openingBankInr + day.bankInrNet;
-      const closingBankUsd = openingBankUsd + day.bankUsdNet;
-
+    for (const dStr of Array.from(dailyMap.keys()).sort()) {
+      const d = dailyMap.get(dStr)!;
+      const open = { ...cur };
+      cur.cashInr += d.cashInr;
+      cur.cashUsd += d.cashUsd;
+      cur.bankInr += d.bankInr;
+      cur.bankUsd += d.bankUsd;
       results.push({
         dateStr: dStr,
-        transactionCount: day.count,
-        openingCash: Math.round(openingCashInr * 100) / 100,
-        openingCashInr: Math.round(openingCashInr * 100) / 100,
-        openingCashUsd: Math.round(openingCashUsd * 100) / 100,
-        openingBank: Math.round(openingBankInr * 100) / 100,
-        openingBankInr: Math.round(openingBankInr * 100) / 100,
-        openingBankUsd: Math.round(openingBankUsd * 100) / 100,
-        closingCash: Math.round(closingCashInr * 100) / 100,
-        closingCashInr: Math.round(closingCashInr * 100) / 100,
-        closingCashUsd: Math.round(closingCashUsd * 100) / 100,
-        closingBank: Math.round(closingBankInr * 100) / 100,
-        closingBankInr: Math.round(closingBankInr * 100) / 100,
-        closingBankUsd: Math.round(closingBankUsd * 100) / 100,
+        transactionCount: d.count,
+        openingCash: r2(open.cashInr),
+        openingCashInr: r2(open.cashInr),
+        openingCashUsd: r2(open.cashUsd),
+        openingBank: r2(open.bankInr),
+        openingBankInr: r2(open.bankInr),
+        openingBankUsd: r2(open.bankUsd),
+        closingCash: r2(cur.cashInr),
+        closingCashInr: r2(cur.cashInr),
+        closingCashUsd: r2(cur.cashUsd),
+        closingBank: r2(cur.bankInr),
+        closingBankInr: r2(cur.bankInr),
+        closingBankUsd: r2(cur.bankUsd),
       });
-
-      currentCashInr = closingCashInr;
-      currentCashUsd = closingCashUsd;
-      currentBankInr = closingBankInr;
-      currentBankUsd = closingBankUsd;
     }
 
     return results.reverse();
   }
 
+  // ─── Cash Flow ──────────────────────────────────────────────
+
   async getCashFlow(companyId: number, startDateStr?: string, endDateStr?: string) {
-    await this.reconcileLegacyEntries(companyId);
+    const endDay = toDayStr(endDateStr) || localToday();
+    const startDay = toDayStr(startDateStr) || (await this.fyStartFor(companyId, endDay));
+    const start = dayStart(startDay);
+    const end = dayEnd(endDay);
 
-    const end = endDateStr ? new Date(endDateStr + 'T23:59:59.999Z') : new Date();
-    const start = startDateStr ? new Date(startDateStr + 'T00:00:00.000Z') : new Date(new Date().getFullYear(), 3, 1);
-
-    // Fetch cash & bank accounts
-    const cashAccounts = await this.prisma.account.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        accountGroup: {
-          nature: { in: ['ASSET', 'Assets'] },
-          OR: [
-            { groupName: { contains: 'Cash' } },
-            { groupName: { contains: 'Bank' } },
-            { groupName: { contains: 'cash' } },
-            { groupName: { contains: 'bank' } },
-          ],
-        },
-      },
-      include: {
-        accountGroup: true,
-      },
-    });
-
+    const cashAccounts = (await this.loadAccounts(companyId)).filter((a) => this.isCashOrBank(a));
     const cashAccountIds = cashAccounts.map((a) => a.id);
 
-    // 1. Compute Opening Cash & Bank Balance prior to start date
-    let openingCashBalance = 0;
-    for (const acc of cashAccounts) {
-      const rawOp = Number(acc.openingBalanceAmount || 0);
-      const op = acc.openingBalanceType === 'CREDIT' ? -rawOp : rawOp;
+    let openingCashBalance = cashAccounts.reduce((s, a) => s + a.opening, 0);
+    const prior = await this.glTotals(companyId, { lt: start }, cashAccountIds);
+    for (const rec of prior.values()) openingCashBalance += rec.dr - rec.cr;
 
-      const priorAgg = await (this.prisma as any).generalLedgerEntry.groupBy({
-        by: ['debitCreditType'],
-        where: {
-          companyId,
-          accountId: acc.id,
-          voucherDate: { lt: start },
-        },
-        _sum: { amount: true },
-      });
+    // Entries dated before the period but entered after it began change the
+    // opening balance; list them instead of shifting the opening silently.
+    const backdated = cashAccountIds.length
+      ? await (this.prisma as any).generalLedgerEntry.findMany({
+        where: { companyId, accountId: { in: cashAccountIds }, voucherDate: { lt: start }, createdAt: { gte: start } },
+        orderBy: [{ voucherDate: 'asc' }, { id: 'asc' }],
+      })
+      : [];
 
-      let priorDebit = 0;
-      let priorCredit = 0;
-      for (const r of priorAgg) {
-        const dc = r.debitCreditType || r.debitCredit;
-        if (dc === 'DEBIT') priorDebit += Number(r._sum?.amount || 0);
-        if (dc === 'CREDIT') priorCredit += Number(r._sum?.amount || 0);
-      }
-      openingCashBalance += op + priorDebit - priorCredit;
-    }
-
-    // 2. Fetch all cash & bank GL movements within the specified period
-    const glEntries = await (this.prisma as any).generalLedgerEntry.findMany({
-      where: {
-        companyId,
-        accountId: { in: cashAccountIds },
-        voucherDate: { gte: start, lte: end },
-      },
-      include: {
-        account: { select: { id: true, accountName: true } },
-      },
-      orderBy: { voucherDate: 'asc' },
-    });
+    const glEntries = cashAccountIds.length
+      ? await (this.prisma as any).generalLedgerEntry.findMany({
+        where: { companyId, accountId: { in: cashAccountIds }, voucherDate: { gte: start, lte: end } },
+        orderBy: [{ voucherDate: 'asc' }, { id: 'asc' }],
+      })
+      : [];
+    const refs = await this.resolveVoucherRefs(companyId, [...glEntries, ...backdated]);
 
     let operatingInflow = 0;
     let operatingOutflow = 0;
@@ -1090,219 +1143,215 @@ export class FinancialReportService {
     let financingInflow = 0;
     let financingOutflow = 0;
 
-    const details: Array<{
-      date: string;
-      category: 'OPERATING' | 'INVESTING' | 'FINANCING';
-      description: string;
-      amount: number;
-      voucherType: string;
-    }> = [];
+    const details: Array<{ date: string; category: 'OPERATING' | 'INVESTING' | 'FINANCING'; description: string; amount: number; voucherType: string; voucherTypeLabel: string; reference: string | null }> = [];
+
+    // Loans given (and their recovery) are investing flows; loans taken and
+    // their repayment are financing (LOAN-05).
+    const loanIds = Array.from(new Set(
+      (glEntries as any[]).filter((e) => e.sourceVoucherType === 'LOAN_VOUCHER' && e.sourceVoucherId).map((e) => Number(e.sourceVoucherId)),
+    ));
+    const givenLoanIds = new Set<number>(
+      loanIds.length
+        ? (await (this.prisma as any).loan.findMany({ where: { companyId, id: { in: loanIds }, loanType: 'GIVEN' }, select: { id: true } })).map((l: any) => Number(l.id))
+        : [],
+    );
 
     for (const entry of glEntries) {
       const amt = Number(entry.amount || 0);
-      const dc = entry.debitCreditType || entry.debitCredit;
-      const isDebit = dc === 'DEBIT'; // Inflow to Cash/Bank is DEBIT
-      const signedAmt = isDebit ? amt : -amt;
-      const vType = (entry.sourceVoucherType || '').toString();
+      const isDebit = entry.debitCreditType === 'DEBIT'; // inflow to cash / bank
+      const vType = String(entry.sourceVoucherType || '');
 
       let category: 'OPERATING' | 'INVESTING' | 'FINANCING' = 'OPERATING';
-
-      if (vType === 'LOAN_VOUCHER' || vType.includes('CAPITAL')) {
+      if (vType === 'LOAN_VOUCHER' && givenLoanIds.has(Number(entry.sourceVoucherId))) {
+        category = 'INVESTING';
+        if (isDebit) investingInflow += amt; else investingOutflow += amt;
+      } else if (vType === 'LOAN_VOUCHER' || vType.includes('CAPITAL')) {
         category = 'FINANCING';
-        if (isDebit) financingInflow += amt;
-        else financingOutflow += amt;
+        if (isDebit) financingInflow += amt; else financingOutflow += amt;
       } else if (vType.includes('ASSET') || vType.includes('INVEST')) {
         category = 'INVESTING';
-        if (isDebit) investingInflow += amt;
-        else investingOutflow += amt;
-      } else {
-        category = 'OPERATING';
-        if (isDebit) operatingInflow += amt;
-        else operatingOutflow += amt;
-      }
+        if (isDebit) investingInflow += amt; else investingOutflow += amt;
+      } else if (isDebit) operatingInflow += amt;
+      else operatingOutflow += amt;
 
+      const ref = this.refFor(entry, refs);
       details.push({
-        date: new Date(entry.voucherDate).toISOString().split('T')[0],
+        date: new Date(entry.voucherDate).toISOString().slice(0, 10),
         category,
-        description: entry.narration || `${vType} #${entry.sourceBillNumber || entry.sourceVoucherId}`,
-        amount: signedAmt,
+        description: humanizeNarration(entry.narration) || `${voucherTypeLabel(vType)}${ref ? ` ${ref}` : ''}`,
+        amount: r2(isDebit ? amt : -amt),
         voucherType: vType,
+        voucherTypeLabel: voucherTypeLabel(vType),
+        reference: ref,
       });
     }
 
     const netOperating = operatingInflow - operatingOutflow;
     const netInvesting = investingInflow - investingOutflow;
     const netFinancing = financingInflow - financingOutflow;
-    const netChange = netOperating + netInvesting + netFinancing;
-
-    const openingCash = Math.round(openingCashBalance * 100) / 100;
-    const netCashChange = Math.round(netChange * 100) / 100;
-    const closingCash = Math.round((openingCash + netChange) * 100) / 100;
+    const netChange = r2(netOperating + netInvesting + netFinancing);
+    const openingCash = r2(openingCashBalance);
+    const closingCash = r2(openingCash + netChange);
 
     return {
-      period: { start, end },
+      period: { start: startDay, end: endDay },
       openingCash,
       openingCashBalance: openingCash,
-      operating: {
-        inflow: Math.round(operatingInflow * 100) / 100,
-        outflow: Math.round(operatingOutflow * 100) / 100,
-        net: Math.round(netOperating * 100) / 100,
-      },
-      investing: {
-        inflow: Math.round(investingInflow * 100) / 100,
-        outflow: Math.round(investingOutflow * 100) / 100,
-        net: Math.round(netInvesting * 100) / 100,
-      },
-      financing: {
-        inflow: Math.round(financingInflow * 100) / 100,
-        outflow: Math.round(financingOutflow * 100) / 100,
-        net: Math.round(netFinancing * 100) / 100,
-      },
-      netChange: netCashChange,
-      netCashChange,
+      operating: { inflow: r2(operatingInflow), outflow: r2(operatingOutflow), net: r2(netOperating) },
+      investing: { inflow: r2(investingInflow), outflow: r2(investingOutflow), net: r2(netInvesting) },
+      financing: { inflow: r2(financingInflow), outflow: r2(financingOutflow), net: r2(netFinancing) },
+      netChange,
+      netCashChange: netChange,
       closingCash,
       closingCashBalance: closingCash,
       details,
+      backdatedEntries: (backdated as any[]).map((e) => ({
+        date: new Date(e.voucherDate).toISOString().slice(0, 10),
+        enteredOn: new Date(e.createdAt).toISOString().slice(0, 10),
+        voucherTypeLabel: voucherTypeLabel(e.sourceVoucherType),
+        reference: this.refFor(e, refs),
+        amount: r2(e.debitCreditType === 'DEBIT' ? Number(e.amount) : -Number(e.amount)),
+      })),
     };
   }
 
+  // ─── Fund Flow ──────────────────────────────────────────────
+
+  private isWorkingCapital(a: AcctInfo): boolean {
+    if (a.isCapital) return false;
+    if (a.side === 'ASSET') {
+      if (this.chainHas(a, 'fixed asset', 'investment')) return false;
+      return this.chainHas(a, 'current asset', 'debtor', 'cash', 'bank', 'stock', 'deposit', 'advance');
+    }
+    if (a.side === 'LIABILITY') {
+      if (this.chainHas(a, 'loan', 'secured', 'unsecured')) return false;
+      return this.chainHas(a, 'current liabilit', 'creditor', 'duties', 'tax', 'provision', 'broker', 'job worker', 'suspense', 'payable');
+    }
+    return false;
+  }
+
   async getFundFlow(companyId: number, startDateStr?: string, endDateStr?: string) {
-    await this.reconcileLegacyEntries(companyId);
+    const endDay = toDayStr(endDateStr) || localToday();
+    const startDay = toDayStr(startDateStr) || (await this.fyStartFor(companyId, endDay));
+    const start = dayStart(startDay);
+    const end = dayEnd(endDay);
 
-    const start = startDateStr ? new Date(startDateStr + 'T00:00:00.000Z') : new Date(new Date().getFullYear(), 3, 1);
-    const end = endDateStr ? new Date(endDateStr + 'T23:59:59.999Z') : new Date();
+    const pl = await this.getProfitLoss(companyId, startDay, endDay);
+    const netProfit = pl.netProfit;
 
-    const pl = await this.getProfitLoss(companyId, startDateStr, endDateStr);
-    const netProfit = pl.netProfit || pl.netProfitOrLoss || 0;
+    const accounts = await this.loadAccounts(companyId);
+    const prior = await this.glTotals(companyId, { lt: start });
+    const period = await this.glTotals(companyId, { gte: start, lte: end });
 
-    // Working Capital Accounts (Current Assets & Current Liabilities)
-    const accounts = await this.prisma.account.findMany({
-      where: { companyId, isDeleted: false },
-      include: { accountGroup: true },
-    });
+    let openingCA = 0;
+    let closingCA = 0;
+    let openingCL = 0;
+    let closingCL = 0;
 
-    let openingWorkingCapital = 0;
-    let closingWorkingCapital = 0;
-
-    const wcDetails: Array<{
-      accountName: string;
-      groupName: string;
-      opening: number;
-      closing: number;
-      type: 'ASSET' | 'LIABILITY';
-    }> = [];
-
-    // Batch fetch prior and period aggregations for all accounts in one go
-    const allPriorAgg = await (this.prisma as any).generalLedgerEntry.groupBy({
-      by: ['accountId', 'debitCreditType'],
-      where: { companyId, voucherDate: { lt: start } },
-      _sum: { amount: true },
-    });
-
-    const allPeriodAgg = await (this.prisma as any).generalLedgerEntry.groupBy({
-      by: ['accountId', 'debitCreditType'],
-      where: { companyId, voucherDate: { gte: start, lte: end } },
-      _sum: { amount: true },
-    });
-
-    const priorMap = new Map<number, { dr: number; cr: number }>();
-    for (const r of allPriorAgg) {
-      if (!r.accountId) continue;
-      if (!priorMap.has(r.accountId)) priorMap.set(r.accountId, { dr: 0, cr: 0 });
-      const rec = priorMap.get(r.accountId)!;
-      const dc = r.debitCreditType || r.debitCredit;
-      if (dc === 'DEBIT') rec.dr += Number(r._sum?.amount || 0);
-      if (dc === 'CREDIT') rec.cr += Number(r._sum?.amount || 0);
-    }
-
-    const periodMap = new Map<number, { dr: number; cr: number }>();
-    for (const r of allPeriodAgg) {
-      if (!r.accountId) continue;
-      if (!periodMap.has(r.accountId)) periodMap.set(r.accountId, { dr: 0, cr: 0 });
-      const rec = periodMap.get(r.accountId)!;
-      const dc = r.debitCreditType || r.debitCredit;
-      if (dc === 'DEBIT') rec.dr += Number(r._sum?.amount || 0);
-      if (dc === 'CREDIT') rec.cr += Number(r._sum?.amount || 0);
-    }
-
-    for (const acc of accounts) {
-      const gName = (acc.accountGroup?.groupName || '').toLowerCase();
-      const nature = (acc.accountGroup?.nature || '').toUpperCase();
-
-      const isCA = (nature === 'ASSETS' || nature === 'ASSET') && (gName.includes('current') || gName.includes('debtors') || gName.includes('stock') || gName.includes('cash') || gName.includes('bank'));
-      const isCL = (nature === 'LIABILITIES' || nature === 'LIABILITY') && (gName.includes('current') || gName.includes('creditors') || gName.includes('duties') || gName.includes('suspense') || gName.includes('job worker'));
-
-      if (!isCA && !isCL) continue;
-
-      const rawOp = Number(acc.openingBalanceAmount || 0);
-      const opBal = acc.openingBalanceType === 'CREDIT' ? -rawOp : rawOp;
-
-      const pRec = priorMap.get(acc.id) || { dr: 0, cr: 0 };
-      const prRec = periodMap.get(acc.id) || { dr: 0, cr: 0 };
-
-      const openingBal = opBal + pRec.dr - pRec.cr;
-      const closingBal = openingBal + prRec.dr - prRec.cr;
-
-      // Normal sign representation
-      const opening = isCA ? openingBal : -openingBal;
-      const closing = isCA ? closingBal : -closingBal;
-
-      if (Math.abs(opening) > 0.001 || Math.abs(closing) > 0.001) {
-        wcDetails.push({
-          accountName: acc.accountName,
-          groupName: acc.accountGroup?.groupName || 'Primary',
-          opening: Math.round(opening * 100) / 100,
-          closing: Math.round(closing * 100) / 100,
-          type: isCA ? 'ASSET' : 'LIABILITY',
-        });
-      }
-
-      if (isCA) {
-        openingWorkingCapital += opening;
-        closingWorkingCapital += closing;
-      } else {
-        openingWorkingCapital -= opening;
-        closingWorkingCapital -= closing;
-      }
-    }
-
-    const wcChange = Math.round((closingWorkingCapital - openingWorkingCapital) * 100) / 100;
-
+    const drCr = (v: number) => (v < 0 ? 'Cr' : 'Dr');
+    const wcDetails: any[] = [];
     const sources: Array<{ description: string; amount: number }> = [];
     const applications: Array<{ description: string; amount: number }> = [];
 
-    if (netProfit > 0) {
-      sources.push({ description: 'Funds from Operations (Net Profit)', amount: Math.round(netProfit * 100) / 100 });
-    } else if (netProfit < 0) {
-      applications.push({ description: 'Operating Loss from Operations', amount: Math.round(Math.abs(netProfit) * 100) / 100 });
+    for (const acc of accounts) {
+      if (acc.side === 'INCOME' || acc.side === 'EXPENSE') continue;
+      const p = prior.get(acc.id) || { dr: 0, cr: 0 };
+      const m = period.get(acc.id) || { dr: 0, cr: 0 };
+      const openingBal = r2(acc.opening + p.dr - p.cr); // Dr-positive
+      const closingBal = r2(openingBal + m.dr - m.cr);
+
+      if (this.isWorkingCapital(acc)) {
+        // A debit balance is a current asset, a credit balance a current liability,
+        // whatever the ledger's group (e.g. GST input credit, customer advances).
+        if (openingBal > 0) openingCA += openingBal; else openingCL += -openingBal;
+        if (closingBal > 0) closingCA += closingBal; else closingCL += -closingBal;
+        if (Math.abs(openingBal) >= 0.005 || Math.abs(closingBal) >= 0.005) {
+          wcDetails.push({
+            accountName: acc.accountName,
+            groupName: acc.groupName,
+            opening: Math.abs(openingBal),
+            closing: Math.abs(closingBal),
+            openingDrCr: drCr(openingBal),
+            closingDrCr: drCr(closingBal),
+            openingBalance: openingBal,
+            closingBalance: closingBal,
+            type: acc.side === 'ASSET' ? 'ASSET' : 'LIABILITY',
+          });
+        }
+        continue;
+      }
+
+      // Non-current items: their movement in the period is a source or an application.
+      const change = r2(closingBal - openingBal); // > 0 → more debit
+      if (Math.abs(change) < 0.005) continue;
+      if (acc.side === 'ASSET' && !acc.isCapital) {
+        if (change > 0) applications.push({ description: `Purchase / increase of ${acc.accountName}`, amount: change });
+        else sources.push({ description: `Sale / reduction of ${acc.accountName}`, amount: -change });
+      } else if (change < 0) {
+        sources.push({ description: `${acc.isCapital ? 'Capital introduced' : 'Increase in'} — ${acc.accountName}`, amount: -change });
+      } else {
+        applications.push({ description: `${acc.isCapital ? 'Drawings / capital withdrawn' : 'Repayment / decrease of'} — ${acc.accountName}`, amount: change });
+      }
     }
 
-    if (wcChange < 0) {
-      sources.push({ description: 'Decrease in Working Capital', amount: Math.round(Math.abs(wcChange) * 100) / 100 });
-    } else if (wcChange > 0) {
-      applications.push({ description: 'Increase in Working Capital', amount: Math.round(wcChange * 100) / 100 });
+    // Stock in trade is part of current assets.
+    const openingStock = pl.costOfGoods.openingStock;
+    const closingStock = pl.costOfGoods.closingStock;
+    openingCA += openingStock;
+    closingCA += closingStock;
+    if (Math.abs(openingStock) >= 0.005 || Math.abs(closingStock) >= 0.005) {
+      wcDetails.unshift({
+        accountName: 'Stock-in-Trade (at cost)',
+        groupName: 'Current Assets',
+        opening: openingStock,
+        closing: closingStock,
+        openingDrCr: 'Dr',
+        closingDrCr: 'Dr',
+        openingBalance: openingStock,
+        closingBalance: closingStock,
+        type: 'ASSET',
+        isStock: true,
+      });
     }
 
-    const sourcesTotal = sources.reduce((sum, item) => sum + item.amount, 0);
-    const applicationsTotal = applications.reduce((sum, item) => sum + item.amount, 0);
+    const openingWorkingCapital = r2(openingCA - openingCL);
+    const closingWorkingCapital = r2(closingCA - closingCL);
+    const wcChange = r2(closingWorkingCapital - openingWorkingCapital);
+
+    if (netProfit > 0) sources.unshift({ description: 'Funds from Operations (Net Profit)', amount: r2(netProfit) });
+    else if (netProfit < 0) applications.unshift({ description: 'Funds lost in Operations (Net Loss)', amount: r2(-netProfit) });
+
+    if (wcChange < 0) sources.push({ description: 'Decrease in Working Capital', amount: r2(-wcChange) });
+    else if (wcChange > 0) applications.push({ description: 'Increase in Working Capital', amount: wcChange });
+
+    const sourcesTotal = r2(sources.reduce((s, i) => s + i.amount, 0));
+    const applicationsTotal = r2(applications.reduce((s, i) => s + i.amount, 0));
+    const difference = r2(sourcesTotal - applicationsTotal);
 
     return {
-      period: { start, end },
+      period: { start: startDay, end: endDay },
       workingCapital: {
-        openingWorkingCapital: Math.round(openingWorkingCapital * 100) / 100,
-        closingWorkingCapital: Math.round(closingWorkingCapital * 100) / 100,
-        start: Math.round(openingWorkingCapital * 100) / 100,
-        end: Math.round(closingWorkingCapital * 100) / 100,
+        openingCurrentAssets: r2(openingCA),
+        closingCurrentAssets: r2(closingCA),
+        openingCurrentLiabilities: r2(openingCL),
+        closingCurrentLiabilities: r2(closingCL),
+        openingWorkingCapital,
+        closingWorkingCapital,
+        start: openingWorkingCapital,
+        end: closingWorkingCapital,
         change: wcChange,
         details: wcDetails,
       },
+      netProfit,
       sources,
       applications,
       uses: applications,
-      sourcesTotal: Math.round(sourcesTotal * 100) / 100,
-      applicationsTotal: Math.round(applicationsTotal * 100) / 100,
-      totalSources: Math.round(sourcesTotal * 100) / 100,
-      totalUses: Math.round(applicationsTotal * 100) / 100,
+      sourcesTotal,
+      applicationsTotal,
+      totalSources: sourcesTotal,
+      totalUses: applicationsTotal,
+      difference,
+      isBalanced: Math.abs(difference) < 0.01,
     };
   }
 }

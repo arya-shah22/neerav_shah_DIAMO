@@ -3,10 +3,54 @@ import { Printer, X } from 'lucide-react';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Button } from './Button';
 import { IPrintLayoutConfig, mergeWithDefaults } from '../../../shared/types/print-template.types';
+import { STATE_CODES } from '../../../shared/constants/seed-data';
 
 const isValidImageSrc = (src: any): src is string => {
   if (!src || typeof src !== 'string') return false;
   return src.startsWith('data:image/') || src.startsWith('http://') || src.startsWith('https://') || src.startsWith('file://') || src.startsWith('/');
+};
+
+/** Reads a date that may be an ISO string, a Date or an already formatted dd/mm/yyyy string. */
+const formatPrintDate = (value: any): string => {
+  if (!value) return '—';
+  if (typeof value === 'string' && /^\d{2}\/\d{2}\/\d{4}$/.test(value.trim())) return value.trim();
+  const d = new Date(value);
+  return isNaN(d.getTime()) ? '—' : d.toLocaleDateString('en-IN');
+};
+
+const stateLabel = (code: any): string => {
+  if (!code) return '';
+  const hit = STATE_CODES.find((st) => st.code === String(code).padStart(2, '0'));
+  return hit ? hit.name : String(code);
+};
+
+/** Turns a stored narration (plain text, JSON array or JSON object) into readable text. */
+const readableRemarks = (raw: any): string => {
+  if (raw == null) return '';
+  let value: any = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.replace(/__EXTRA_CHARGES__:.*?(?:__END__|$)/s, '').trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try { value = JSON.parse(trimmed); } catch { return trimmed; }
+    } else {
+      return trimmed;
+    }
+  }
+  if (Array.isArray(value)) return value.map((v) => String(v ?? '').trim()).filter(Boolean).join(' | ');
+  if (value && typeof value === 'object') {
+    return [value.remark1, value.remark2, value.remark3].map((v) => String(v ?? '').trim()).filter(Boolean).join(' | ');
+  }
+  return String(value);
+};
+
+const INVOICE_TITLES: Record<string, string> = {
+  SALE_INVOICE: 'TAX INVOICE',
+  PURCHASE_INVOICE: 'PURCHASE INVOICE',
+  SALE_RETURN: 'SALE RETURN (CREDIT NOTE)',
+  PURCHASE_RETURN: 'PURCHASE RETURN (DEBIT NOTE)',
+  SALE_DEBIT_NOTE: 'SALE DEBIT NOTE',
+  PURCHASE_DEBIT_NOTE: 'PURCHASE CREDIT NOTE',
 };
 
 interface PrintTemplateProps {
@@ -39,13 +83,24 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
     )
   );
 
-  const resolvedTermsText = qualityTerms.length > 0
-    ? qualityTerms.join('\n')
-    : (cfg.footer.customTermsText || 'Goods on memo are held at recipient risk. Subject to Surat jurisdiction.');
+  // The declaration is printed once, in its own block: a "We declare..." line
+  // inside the terms text would repeat it (PRN-12).
+  const stripDeclarationLines = (text: string) =>
+    cfg.footer.showDeclaration
+      ? text.split('\n').filter((line) => !/^\s*(\d+[.)]\s*)?we declare\b/i.test(line)).join('\n').trim()
+      : text;
+
+  const resolvedTermsText = stripDeclarationLines(
+    qualityTerms.length > 0 ? qualityTerms.join('\n') : (cfg.footer.customTermsText || ''),
+  );
 
   const resolvedDeclarationText = qualityDeclarations.length > 0
     ? qualityDeclarations.join('\n')
-    : (cfg.footer.declarationText || 'We declare that this invoice shows the actual price of the goods described.');
+    : (cfg.footer.declarationText || '');
+
+  // Invoice terms and the invoice declaration belong on invoices (and job cards) only;
+  // a JV, cash/bank voucher or loan voucher is not an invoice (PRN-10).
+  const showInvoiceFooterText = type === 'INVOICE' || type === 'JOB';
 
   // Helper to convert number to currency words (USD / INR)
   const numberToWords = (num: number, currency: 'USD' | 'INR' = 'INR'): string => {
@@ -69,8 +124,12 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
         return str;
       };
 
-      let n = Math.floor(num);
-      if (n === 0) return currency === 'USD' ? 'US Dollars Zero Only' : 'Rupees Zero Only';
+      const total = Math.round(Math.abs(Number(num) || 0) * 100) / 100;
+      let n = Math.floor(total);
+      const minor = Math.round((total - n) * 100);
+      const major = currency === 'USD' ? 'US Dollars' : 'Rupees';
+      const minorName = currency === 'USD' ? 'Cents' : 'Paise';
+      if (n === 0 && minor === 0) return `${major} Zero Only`;
 
       let i = 0;
       let word = '';
@@ -92,8 +151,11 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
         i++;
       }
 
-      const prefix = currency === 'USD' ? 'US Dollars ' : 'Rupees ';
-      return prefix + word.trim().replace(/\s+/g, ' ') + ' Only';
+      const majorWords = word.trim().replace(/\s+/g, ' ');
+      const minorWords = minor > 0 ? chunk(minor).trim().replace(/\s+/g, ' ') : '';
+      let out = majorWords ? `${major} ${majorWords}` : '';
+      if (minorWords) out += `${out ? ' and ' : ''}${minorWords} ${minorName}`;
+      return `${out} Only`;
     } catch {
       return '';
     }
@@ -104,7 +166,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
       return Number(data.totalDebit || 0);
     }
     if (type === 'LOAN') {
-      return Number((data.principalAmount || 0) + (data.totalInterest || 0));
+      return Number(data.totalRepayable || (Number(data.principalAmount || 0) + Number(data.totalInterest || 0)));
     }
     return Number(data.netAmount || data.amount || 0);
   };
@@ -112,9 +174,9 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
   const getDocTitle = () => {
     switch (type) {
       case 'INVOICE':
-        return data.invoiceType?.replace('_', ' ') || 'TAX INVOICE';
+        return INVOICE_TITLES[data.invoiceType] || (data.invoiceType ? String(data.invoiceType).replace(/_/g, ' ') : 'TAX INVOICE');
       case 'VOUCHER':
-        return data.transactionType?.replace('_', ' ') || 'CASH/BANK VOUCHER';
+        return data.transactionType ? String(data.transactionType).replace(/_/g, ' ') : 'CASH/BANK VOUCHER';
       case 'JOURNAL':
         return 'JOURNAL VOUCHER';
       case 'JOB':
@@ -124,6 +186,16 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
       default:
         return 'DOCUMENT';
     }
+  };
+
+  // The Windows print job takes its name from the page title (PRN-14).
+  const handlePrint = () => {
+    const previousTitle = document.title;
+    const docNo = data?.voucherNumber || data?.invoiceNumber || data?.billNumber || '';
+    document.title = [getDocTitle(), docNo].filter(Boolean).join(' ').replace(/[\/:*?"<>|]/g, '-');
+    const restore = () => { document.title = previousTitle; window.removeEventListener('afterprint', restore); };
+    window.addEventListener('afterprint', restore);
+    window.print();
   };
 
   const chunkSignatures = (sigs: string[], count: number) => {
@@ -136,6 +208,11 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
   };
 
   const party = data.party || data.customer || data.supplier;
+  const docIsUsd = data?.transactionCurrency === 'USD';
+  const money = (v: any, usd: boolean = docIsUsd) =>
+    usd
+      ? `$${Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+      : `₹${Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   const isBankTx = type === 'VOUCHER' && (data.transactionType === 'BANK_PAYMENT' || data.transactionType === 'BANK_RECEIPT');
 
   // Config-driven layout variables
@@ -230,7 +307,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
           Print Preview — {selectedSize} {selectedOrientation.toUpperCase()} {isTwinLayout ? '(Side-by-Side Twin Copy)' : ''}
         </span>
         <div style={{ display: 'flex', gap: '8px' }}>
-          <Button variant="primary" size="sm" onClick={() => window.print()} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <Button variant="primary" size="sm" onClick={handlePrint} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             <Printer size={14} /> Print Document
           </Button>
           <Button variant="ghost" size="sm" onClick={onClose} style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#cbd5e1' }}>
@@ -338,21 +415,27 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                   <div style={{ display: 'flex', flexDirection: 'column', gap: isCompact ? '3px' : '6px', ...(cfg.header.headerAlignment === 'center' ? { alignItems: 'center', textAlign: 'center' } : {}) }}>
                     {cfg.header.showCompanyName && (
                       <h1 style={{ fontSize: isCompact ? (isTwinLayout ? '0.95em' : '1.2em') : isTwinLayout ? '1.3em' : '1.8em', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.5px', margin: 0, marginBottom: isCompact ? '3px' : '6px' }}>
-                        {activeCompany?.companyName || 'DIAMO ERP'}
+                        {activeCompany?.companyName || ''}
                       </h1>
                     )}
-                    {cfg.header.showAddress && (
+                    {cfg.header.showAddress && [activeCompany?.addressLine1, activeCompany?.addressLine2].filter(Boolean).length > 0 && (
                       <span style={{ fontSize: isCompact ? '0.68em' : '0.85em', color: '#475569', lineHeight: 1.45 }}>
-                        {activeCompany?.addressLine1 || 'Surat, Gujarat, India'} {activeCompany?.addressLine2 || ''}
+                        {[activeCompany?.addressLine1, activeCompany?.addressLine2].filter(Boolean).join(' ')}
                       </span>
                     )}
-                    <span style={{ fontSize: isCompact ? '0.68em' : '0.85em', color: '#475569', lineHeight: 1.45 }}>
-                      {cfg.header.showGstin && `GSTIN: ${activeCompany?.gstinNumber || '24AAAAA0000A1Z0'}`}
-                      {cfg.header.showGstin && cfg.header.showPan && ' | '}
-                      {cfg.header.showPan && `PAN: ${activeCompany?.panNumber || 'AAAAA0000A'}`}
-                      {cfg.header.showTan && ` | TAN: ${(activeCompany as any)?.tanNumber || '—'}`}
-                      {cfg.header.showMsme && ` | MSME: ${(activeCompany as any)?.udyamMsme || '—'}`}
-                    </span>
+                    {(() => {
+                      // Only registered details are printed; a blank field is left out, never invented.
+                      const ids: string[] = [];
+                      if (cfg.header.showGstin && activeCompany?.gstinNumber) ids.push(`GSTIN: ${activeCompany.gstinNumber}`);
+                      if (cfg.header.showPan && activeCompany?.panNumber) ids.push(`PAN: ${activeCompany.panNumber}`);
+                      if (cfg.header.showTan && (activeCompany as any)?.tanNumber) ids.push(`TAN: ${(activeCompany as any).tanNumber}`);
+                      if (cfg.header.showMsme && (activeCompany as any)?.udyamMsme) ids.push(`MSME: ${(activeCompany as any).udyamMsme}`);
+                      return ids.length > 0 ? (
+                        <span style={{ fontSize: isCompact ? '0.68em' : '0.85em', color: '#475569', lineHeight: 1.45 }}>
+                          {ids.join(' | ')}
+                        </span>
+                      ) : null;
+                    })()}
                     {cfg.header.showContact && (
                       <span style={{ fontSize: isCompact ? '0.68em' : '0.85em', color: '#475569', lineHeight: 1.45 }}>
                         {activeCompany?.mobile && `Mob: ${activeCompany.mobile}`}
@@ -374,26 +457,29 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
               {/* E-Invoice Section */}
               {(cfg.eInvoice.showIrnNumber || cfg.eInvoice.showEInvoiceQr) && (
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '3px 0', borderBottom: '1px dashed #cbd5e1', fontSize: isCompact ? '0.7em' : '0.8em', color: '#475569' }}>
-                  {cfg.eInvoice.showIrnNumber && <span><strong>IRN:</strong> {data.irnNumber || 'e89f3a2b-xxxx-xxxx-xxxx-xxxxxxxxxxxx'}</span>}
+                  {cfg.eInvoice.showIrnNumber && <span><strong>IRN:</strong> {data.irnNumber || '—'}</span>}
                   {cfg.eInvoice.showEInvoiceQr && <div style={{ width: isCompact ? '32px' : '45px', height: isCompact ? '32px' : '45px', background: '#f8fafc', border: '1px solid #cbd5e1', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.55em' }}>QR Code</div>}
                 </div>
               )}
 
               {/* Party Details & Document Meta */}
               <div style={{ display: 'grid', gridTemplateColumns: cfg.party.showShippingAddress || cfg.party.showTransportDetails ? (isCompact ? '1fr 1fr' : '1fr 1fr 1fr') : isTwinLayout ? '1.2fr 1fr' : '1.5fr 1fr', gap: isCompact ? '4px' : '10px', fontSize: isCompact ? '0.75em' : '0.9em' }}>
-                {cfg.party.showBillingAddress && (
+                {cfg.party.showBillingAddress && type !== 'JOURNAL' && (
                   <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '4px 6px' : '8px', borderRadius: '4px' }}>
                     <h3 style={{ margin: '0 0 1px 0', fontSize: isCompact ? '0.7em' : '0.85em', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
                       Party / Client
                     </h3>
                     <div style={{ fontWeight: 700, fontSize: isCompact ? '0.85em' : '1em' }}>
-                      {party?.accountName || 'Cash Account'}
+                      {party?.accountName || '—'}
                     </div>
                     {party && (
                       <div style={{ color: '#334155', fontSize: '0.75em', lineHeight: '1.2' }}>
                         {cfg.party.showPartyGstin && party.gstinNumber && <div>GSTIN: {party.gstinNumber}</div>}
                         {party.addressLine1 && <div>{party.addressLine1} {party.addressLine2 || ''}</div>}
-                        {party.city && <div>{party.city}, {party.stateCode || ''}</div>}
+                        {(party.city || party.stateCode) && <div>{[party.city, stateLabel(party.stateCode)].filter(Boolean).join(', ')}</div>}
+                        {party.stateCode && (type === 'INVOICE' || type === 'JOB') && (
+                          <div>Place of Supply: {stateLabel(party.stateCode)}</div>
+                        )}
                         {cfg.party.showPartyContact && party.mobile && <div>Mob: {party.mobile}</div>}
                       </div>
                     )}
@@ -406,7 +492,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                       Shipped To
                     </h3>
                     <div style={{ color: '#334155', fontSize: '0.75em', lineHeight: '1.2' }}>
-                      <div>{data.shippingAddress || party?.addressLine1 || 'Same as Billing'}</div>
+                      <div>{data.shippingAddress || party?.addressLine1 || '—'}</div>
                     </div>
                   </div>
                 )}
@@ -426,9 +512,9 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
 
                 <div style={{ border: '1px solid #cbd5e1', padding: isCompact ? '4px 6px' : '8px', borderRadius: '4px', fontSize: isCompact ? '0.75em' : '0.85em' }}>
                   <div><strong>VOUCHER NO:</strong> <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>{data.voucherNumber || data.invoiceNumber || '—'}</span></div>
-                  <div style={{ marginTop: '1px' }}><strong>DATE:</strong> {data.voucherDate || data.invoiceDate ? new Date(data.voucherDate || data.invoiceDate).toLocaleDateString('en-IN') : new Date().toLocaleDateString('en-IN')}</div>
+                  <div style={{ marginTop: '1px' }}><strong>DATE:</strong> {formatPrintDate(data.voucherDate || data.invoiceDate || data.loanDate)}</div>
                   {data.expectedReturnDate && (
-                    <div style={{ marginTop: '1px', color: '#dc2626' }}><strong>VALID UPTO:</strong> {new Date(data.expectedReturnDate).toLocaleDateString('en-IN')}</div>
+                    <div style={{ marginTop: '1px', color: '#dc2626' }}><strong>{/ORDER/i.test(String(data.invoiceType || '')) ? 'DELIVERY BY' : 'RETURN BY'}:</strong> {formatPrintDate(data.expectedReturnDate)}</div>
                   )}
                 </div>
               </div>
@@ -454,7 +540,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                         <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Principal Amount</td>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700 }}>
-                            ₹{Number(data.principalAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            {money(data.principalAmount)}
                           </td>
                         </tr>
                         <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
@@ -472,20 +558,34 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                         <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Total Estimated Interest</td>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right' }}>
-                            ₹{Number(data.totalInterest || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            {money(data.totalInterest)}
                           </td>
                         </tr>
                         <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
-                          <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Repayable Balance</td>
-                          <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700, color: 'var(--color-primary)' }}>
-                            ₹{Number((data.principalAmount || 0) + (data.totalInterest || 0)).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                          <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Total Repayable</td>
+                          <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right' }}>
+                            {money(getFinalAmount())}
                           </td>
                         </tr>
-                        {data.remarks && (
+                        {Number(data.amountRepaid || 0) > 0 && (
+                          <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
+                            <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Amount Repaid</td>
+                            <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right' }}>
+                              {money(data.amountRepaid)}
+                            </td>
+                          </tr>
+                        )}
+                        <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
+                          <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Repayable Balance</td>
+                          <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700, color: 'var(--color-primary)' }}>
+                            {money(data.balanceRemaining != null ? data.balanceRemaining : getFinalAmount())}
+                          </td>
+                        </tr>
+                        {readableRemarks(data.remarks || data.narration) && (
                           <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
                             <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Remarks / Narration</td>
                             <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontStyle: 'italic', color: '#475569' }}>
-                              {data.remarks}
+                              {readableRemarks(data.remarks || data.narration)}
                             </td>
                           </tr>
                         )}
@@ -505,21 +605,29 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                         <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Transaction Type</td>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', textTransform: 'uppercase', fontWeight: 700 }}>
-                            {data.transactionType?.replace('_', ' ') || 'CASH/BANK VOUCHER'}
+                            {data.transactionType ? String(data.transactionType).replace(/_/g, ' ') : 'CASH/BANK VOUCHER'}
                           </td>
                         </tr>
                         <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Party / Account Name</td>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700 }}>
-                            {party?.accountName || 'Cash Account'}
+                            {party?.accountName || '—'}
                           </td>
                         </tr>
                         <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Amount</td>
                           <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 700, color: 'var(--color-primary)' }}>
-                            ₹{Number(data.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            {money(data.amount)}
                           </td>
                         </tr>
+                        {docIsUsd && Number(data.exchangeRate) > 0 && (
+                          <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
+                            <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Equivalent (INR @ ₹{Number(data.exchangeRate)}/$)</td>
+                            <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontWeight: 600 }}>
+                              {money(data.amountAlt ? Number(data.amountAlt) : Math.round(Number(data.amount || 0) * Number(data.exchangeRate) * 100) / 100, false)}
+                            </td>
+                          </tr>
+                        )}
                         {data.referenceBillNo && (
                           <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
                             <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Reference Bill Number</td>
@@ -528,11 +636,11 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                             </td>
                           </tr>
                         )}
-                        {(data.narration || data.remarks) && (
+                        {readableRemarks(data.narration || data.remarks) && (
                           <tr style={{ borderBottom: '1px solid #e2e8f0' }}>
                             <td style={{ padding: isCompact ? '4px 6px' : '8px', fontWeight: 600 }}>Remarks / Narration</td>
                             <td style={{ padding: isCompact ? '4px 6px' : '8px', textAlign: 'right', fontStyle: 'italic', color: '#475569' }}>
-                              {data.narration || data.remarks}
+                              {readableRemarks(data.narration || data.remarks)}
                             </td>
                           </tr>
                         )}
@@ -574,12 +682,20 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                       try {
                         if (!data.narration) return null;
                         const parsed = JSON.parse(data.narration);
+                        if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+                          const plain = readableRemarks(data.narration);
+                          return plain ? (
+                            <div style={{ fontSize: '0.8em', color: '#475569', background: '#f8fafc', padding: '6px 8px', borderRadius: '4px', border: '1px solid #e2e8f0', marginTop: '8px' }}>
+                              <strong>Narration:</strong> {plain}
+                            </div>
+                          ) : null;
+                        }
                         const remarks = [parsed.remark1, parsed.remark2, parsed.remark3].filter(Boolean).join(' | ');
                         const taxes = [];
-                        if (parsed.sgst) taxes.push(`SGST: ${parsed.sgst}`);
-                        if (parsed.cgst) taxes.push(`CGST: ${parsed.cgst}`);
-                        if (parsed.igst) taxes.push(`IGST: ${parsed.igst}`);
-                        if (parsed.tds) taxes.push(`TDS: ${parsed.tds}`);
+                        if (parsed.sgst) taxes.push(`SGST @ ${parsed.sgst}%`);
+                        if (parsed.cgst) taxes.push(`CGST @ ${parsed.cgst}%`);
+                        if (parsed.igst) taxes.push(`IGST @ ${parsed.igst}%`);
+                        if (parsed.tds) taxes.push(`TDS @ ${parsed.tds}%`);
                         
                         if (!remarks && taxes.length === 0) return null;
                         
@@ -601,9 +717,9 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                 ) : (
                   (() => {
                     const isDocUsd = data.transactionCurrency === 'USD';
-                    const docExchRate = Number(data.exchangeRate) || 90;
+                    const docExchRate = Number(data.exchangeRate) || 0;
                     const finalAmt = getFinalAmount();
-                    const altInrVal = data.totalAmountAlt ? Number(data.totalAmountAlt) : Math.round(finalAmt * docExchRate * 100) / 100;
+                    const altInrVal = data.totalAmountAlt ? Number(data.totalAmountAlt) : (docExchRate > 0 ? Math.round(finalAmt * docExchRate * 100) / 100 : 0);
 
                     const extraChargesList: Array<{ name: string; hsn?: string; amount: number }> = (() => {
                       if (Array.isArray(data.extraCharges) && data.extraCharges.length > 0) {
@@ -653,14 +769,14 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                                   </td>
                                   {cfg.itemTable.showHsnColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'center', fontSize: '0.85em' }}>{item.hsnCode || item.hsnNumber || '—'}</td>}
                                   {cfg.itemTable.showQuantityColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{Number(item.quantity || 0) > 0 ? Number(item.quantity).toFixed(2) : '—'}</td>}
-                                  {cfg.itemTable.showPurityColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{Number(item.carats || 0).toFixed(2)}</td>}
+                                  {cfg.itemTable.showPurityColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{Number(item.carats || 0).toFixed(3)}</td>}
                                   <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>
                                     {item.pieces === 0 || item.pieces === null || item.pieces === undefined ? '—' : item.pieces}
                                   </td>
                                   <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>
                                     {isDocUsd ? `$${itemRate.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : `₹${itemRate.toLocaleString('en-IN')}`}
                                   </td>
-                                  {cfg.itemTable.showDiscountColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{item.discountPercent || 0}%</td>}
+                                  {cfg.itemTable.showDiscountColumn && <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right' }}>{Number(item.discountPct ?? item.discountPercent ?? 0)}%</td>}
                                   <td style={{ padding: isCompact ? '2px' : '6px', textAlign: 'right', fontWeight: 700 }}>
                                     {isDocUsd ? `$${itemAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : `₹${itemAmt.toLocaleString('en-IN')}`}
                                   </td>
@@ -690,7 +806,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                                   const chgAmt = Number(chg.amount || 0);
                                   const isSameCurr = (chgCurr === 'USD' && isDocUsd) || (chgCurr === 'INR' && !isDocUsd);
                                   let finalChgAmt = chgAmt;
-                                  if (chgCurr === 'USD' && !isDocUsd) finalChgAmt = Math.round(chgAmt * docExchRate * 100) / 100;
+                                  if (chgCurr === 'USD' && !isDocUsd && docExchRate > 0) finalChgAmt = Math.round(chgAmt * docExchRate * 100) / 100;
                                   if (chgCurr === 'INR' && isDocUsd) finalChgAmt = Math.round((chgAmt / (docExchRate > 0 ? docExchRate : 1)) * 100) / 100;
 
                                   return (
@@ -704,7 +820,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                                           </span>
                                         )}
                                       </td>
-                                      <td style={{ padding: isCompact ? '2px 4px' : '4px 6px', textAlign: 'center', fontSize: '0.85em' }}>{chg.hsn || '9968'}</td>
+                                      <td style={{ padding: isCompact ? '2px 4px' : '4px 6px', textAlign: 'center', fontSize: '0.85em' }}>{chg.hsn || '—'}</td>
                                       <td style={{ padding: isCompact ? '2px 4px' : '4px 6px', textAlign: 'right', fontWeight: 700 }}>
                                         {isDocUsd ? `$${finalChgAmt.toLocaleString('en-US', { minimumFractionDigits: 2 })}` : `₹${finalChgAmt.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
                                       </td>
@@ -720,7 +836,7 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                         <div style={{ borderTop: '2px solid #000', paddingTop: isCompact ? '3px' : '6px', marginTop: '6px', display: 'flex', justifyContent: 'space-between', fontWeight: 700, fontSize: isCompact ? '0.8em' : '0.95em' }}>
                           <div style={{ fontSize: isCompact ? '0.72em' : '0.85em', color: '#475569', fontWeight: 500 }}>
                             <div>{numberToWords(finalAmt, isDocUsd ? 'USD' : 'INR')}</div>
-                            {isDocUsd && (
+                            {isDocUsd && altInrVal > 0 && (
                               <div style={{ marginTop: '2px', fontStyle: 'italic', fontSize: '0.9em', color: '#64748b' }}>
                                 Equivalent: {numberToWords(altInrVal, 'INR')}
                               </div>
@@ -728,11 +844,49 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
                             {isBankTx && party?.bankName && <div style={{ marginTop: '1px' }}>Bank: {party.bankName}</div>}
                           </div>
                           <div style={{ textAlign: 'right' }}>
+                            {(() => {
+                              // Tax summary (PRN-01): taxable value, discounts and GST with rates.
+                              const cgst = Number(data.totalCgst || 0);
+                              const sgst = Number(data.totalSgst || 0);
+                              const igst = Number(data.totalIgst || 0);
+                              const roundOff = Number(data.roundOff || 0);
+                              const hasTaxFields = data.totalGrossAmount != null && data.invoiceType != null && data.totalCgst != null;
+                              if (!hasTaxFields) return null;
+                              const gross = Number(data.totalGrossAmount || 0);
+                              const discount = Number(data.totalDiscount || 0);
+                              const taxable = Math.round((finalAmt - roundOff - cgst - sgst - igst) * 100) / 100;
+                              const add = Math.round((taxable - (gross - discount)) * 100) / 100;
+                              const itemsList: any[] = data.items || [];
+                              const rateOf = (amtKey: string, divisor: number) => {
+                                const rates = Array.from(new Set(itemsList.filter((it) => Number(it[amtKey] || 0) > 0).map((it) => Number(it.gstPct || 0) / divisor)));
+                                return rates.length === 1 ? ` @ ${rates[0]}%` : '';
+                              };
+                              const headerLessPct = itemsList.length > 0
+                                ? Math.max(0, ...itemsList.map((it) => Number(it.lessPct || 0) - Number(it.discountPct || 0)))
+                                : 0;
+                              const row = (label: string, value: number, bold = false) => (
+                                <div key={label} style={{ display: 'flex', justifyContent: 'space-between', gap: '24px', fontWeight: bold ? 700 : 500, fontSize: '0.92em' }}>
+                                  <span>{label}</span><span>{money(value)}</span>
+                                </div>
+                              );
+                              return (
+                                <div style={{ marginBottom: '4px', minWidth: '220px' }}>
+                                  {row('Gross Amount', gross)}
+                                  {discount > 0.005 && row(headerLessPct > 0 ? `Less: Discount / Less ${headerLessPct}%` : 'Less: Discount', -discount)}
+                                  {add > 0.005 && row('Add', add)}
+                                  {row('Taxable Value', taxable, true)}
+                                  {cgst > 0 && row(`CGST${rateOf('cgstAmount', 2)}`, cgst)}
+                                  {sgst > 0 && row(`SGST${rateOf('sgstAmount', 2)}`, sgst)}
+                                  {igst > 0 && row(`IGST${rateOf('igstAmount', 1)}`, igst)}
+                                  {Math.abs(roundOff) > 0.005 && row('Round Off', roundOff)}
+                                </div>
+                              );
+                            })()}
                             <div>
                               <span>NET AMOUNT: </span>
                               <span>{isDocUsd ? `$${finalAmt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : `₹${finalAmt.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}</span>
                             </div>
-                            {isDocUsd && (
+                            {isDocUsd && altInrVal > 0 && (
                               <div style={{ fontSize: '0.85em', color: '#475569', fontWeight: 600, marginTop: '2px' }}>
                                 (₹{altInrVal.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} @ ₹{docExchRate}/$)
                               </div>
@@ -801,14 +955,14 @@ export const PrintTemplate: React.FC<PrintTemplateProps> = ({ type, data, onClos
               )}
 
               {/* Terms & Conditions Block */}
-              {cfg.footer.showTermsConditions && (
+              {cfg.footer.showTermsConditions && showInvoiceFooterText && resolvedTermsText && (
                 <div style={{ borderTop: '1px solid #cbd5e1', paddingTop: isCompact ? '2px' : '6px', fontSize: isCompact ? '0.68em' : '0.78em', color: '#0f172a', fontWeight: 600, lineHeight: 1.3, whiteSpace: 'pre-wrap' }}>
                   <strong style={{ color: '#000', fontWeight: 700 }}>Terms:</strong> {resolvedTermsText}
                 </div>
               )}
 
               {/* Declaration */}
-              {cfg.footer.showDeclaration && (
+              {cfg.footer.showDeclaration && showInvoiceFooterText && resolvedDeclarationText && (
                 <div style={{ fontSize: isCompact ? '0.62em' : '0.78em', color: '#1e293b', fontWeight: 600, fontStyle: 'italic', lineHeight: 1.3, whiteSpace: 'pre-wrap' }}>
                   {resolvedDeclarationText}
                 </div>

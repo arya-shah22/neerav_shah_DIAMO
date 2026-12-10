@@ -135,7 +135,7 @@ export const DEFAULT_LAYOUT_CONFIG: IPrintLayoutConfig = {
     showPaymentQr: false,
     paymentQrImagePath: null,
     showTermsConditions: true,
-    customTermsText: '1. Goods once sold will not be taken back or exchanged.\n2. All disputes are subject to Surat jurisdiction only.\n3. We declare that this invoice shows the actual price of the goods/services described and that all particulars are true and correct.',
+    customTermsText: '1. Goods once sold will not be taken back or exchanged.\n2. All disputes are subject to Surat jurisdiction only.',
     showDeclaration: true,
     declarationText: 'We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.',
     showSignatureBlock: true,

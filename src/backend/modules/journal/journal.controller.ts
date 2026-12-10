@@ -46,9 +46,9 @@ export class JournalController {
     }
   }
 
-  async handlePreviewNumber(payload: { companyId: number; financialYearId: number }) {
+  async handlePreviewNumber(payload: { companyId: number; financialYearId: number; voucherDate?: string }) {
     try {
-      const data = await this.journalService.previewVoucherNumber(payload.companyId, payload.financialYearId);
+      const data = await this.journalService.previewVoucherNumber(payload.companyId, payload.financialYearId, payload.voucherDate);
       return { success: true, data };
     } catch (e: any) {
       return { success: false, error: e.message };

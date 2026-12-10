@@ -14,6 +14,7 @@ export interface AuthUserPayload {
   fullName: string;
   email: string;
   isSuperAdmin: boolean;
+  designation?: string | null;
 }
 
 export interface LoginResult extends AuthUserPayload {
@@ -60,6 +61,14 @@ export class AuthService {
         },
       });
       await this.logLoginHistory(user.id, 'FAILED', mustLock ? 'Account locked after 5 failed attempts' : 'Invalid password');
+      // USR-06: failed logins and lock-outs belong in the activity log too.
+      await this.logActivity(
+        user.id,
+        mustLock ? 'ACCOUNT_LOCKED' : 'LOGIN_FAILED',
+        mustLock
+          ? `User ${user.userIdHandle} was locked after ${nextFailedAttempts} failed login attempts.`
+          : `Failed login for ${user.userIdHandle} (wrong password, attempt ${nextFailedAttempts} of 5).`,
+      );
       
       if (mustLock) {
         throw new UnauthorizedException('Your account has been locked due to 5 consecutive failed login attempts. Please contact your Super Administrator.');
@@ -89,6 +98,7 @@ export class AuthService {
       fullName: user.fullName,
       email: user.email,
       isSuperAdmin: user.isSuperAdmin,
+      designation: user.designation ?? null,
       sessionToken,
     };
   }
@@ -118,6 +128,7 @@ export class AuthService {
       fullName: session.user.fullName,
       email: session.user.email,
       isSuperAdmin: session.user.isSuperAdmin,
+      designation: session.user.designation ?? null,
     };
   }
 
@@ -177,6 +188,9 @@ export class AuthService {
         data: {
           userId,
           action,
+          moduleCode: 'auth',
+          entityType: 'User',
+          entityId: userId,
           description,
           ipAddress: '127.0.0.1',
         },

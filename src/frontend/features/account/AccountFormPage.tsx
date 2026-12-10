@@ -54,11 +54,13 @@ export const AccountFormPage: React.FC<AccountFormProps> = ({
   const [statesList, setStatesList] = useState<StateCodeObj[]>([]);
   const [brokers, setBrokers] = useState<IAccount[]>([]);
   const [companies, setCompanies] = useState<CompanyObj[]>([]);
-  const [addAllFirms, setAddAllFirms] = useState(true);
+  // CMP-01: copying an account into every firm must be an explicit choice
+  const [addAllFirms, setAddAllFirms] = useState(false);
   const [selectedCompanies, setSelectedCompanies] = useState<number[]>([]);
   
   // Buy/Sell both flag
-  const [canBuySellBoth, setCanBuySellBoth] = useState(true);
+  // ACC-07: unticked by default; it never changes the chosen group
+  const [canBuySellBoth, setCanBuySellBoth] = useState(false);
 
   const { invoke: fetchAccount } = useIpc<IAccount>('account:get');
   const { invoke: createAccount, loading: creating } = useIpc<IAccount>('account:create');
@@ -100,7 +102,7 @@ export const AccountFormPage: React.FC<AccountFormProps> = ({
       bankIfsc: '',
       openingBalanceAmount: 0,
       openingBalanceType: null,
-      addAllFirms: true,
+      addAllFirms: false,
       targetCompanyIds: [],
     },
   });
@@ -296,7 +298,7 @@ export const AccountFormPage: React.FC<AccountFormProps> = ({
                 style={{ width: '16px', height: '16px', accentColor: 'var(--color-accent)' }}
               />
               <label htmlFor={`canBuySellBoth-${isModalMode ? 'modal' : 'page'}`} style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text-primary)' }}>
-                Can this party buy & sell both? (Enable unified Customer & Supplier transactions)
+                Can this party buy & sell both? (The account stays in the group selected above)
               </label>
             </div>
           </section>
@@ -322,7 +324,7 @@ export const AccountFormPage: React.FC<AccountFormProps> = ({
                   style={{ width: '16px', height: '16px', accentColor: 'var(--color-accent)' }}
                 />
                 <label htmlFor={`addAllFirms-${isModalMode ? 'modal' : 'page'}`} style={{ fontSize: '14px', fontWeight: 600, color: 'var(--color-text-primary)' }}>
-                  Add this account in all firms / companies (Auto-Tick)
+                  Add this account in all firms / companies (opening balance is kept only in this firm)
                 </label>
               </div>
 

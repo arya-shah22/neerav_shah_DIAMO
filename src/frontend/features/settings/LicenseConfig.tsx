@@ -7,7 +7,7 @@ import { useIpc } from '../../hooks/useIpc';
 import { Button, useToast } from '../../components/ui';
 import { SoftwareUpdateModal } from '../../components/feedback/SoftwareUpdateModal';
 import { 
-  KeyRound, Mail, Phone, Clock, Layers, Users, Info, DownloadCloud, ChevronDown, ChevronUp 
+  KeyRound, Mail, Phone, Clock, Info, DownloadCloud, ChevronDown, ChevronUp 
 } from 'lucide-react';
 
 interface LicenseConfigProps {
@@ -106,6 +106,7 @@ export const LicenseConfig: React.FC<LicenseConfigProps> = ({ companyId }) => {
   }, [loadData]);
 
   const handleResetUptime = async () => {
+    if (!window.confirm('Reset the recorded uptime to zero? This cannot be undone.')) return;
     try {
       const res = await resetUptime({ companyId });
       if (res.success) {
@@ -146,85 +147,30 @@ export const LicenseConfig: React.FC<LicenseConfigProps> = ({ companyId }) => {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div style={{ display: 'flex', gap: '12px', alignItems: 'center', color: 'var(--color-primary)' }}>
               <KeyRound size={22} />
-              <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text-primary)' }}>License Registration</h3>
+              <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text-primary)' }}>About DIAMO ERP</h3>
             </div>
-            {data && (
-              <span style={{
-                fontSize: '12px',
-                fontWeight: 700,
-                padding: '4px 10px',
-                borderRadius: '6px',
-                background: data.license.status === 'ACTIVE' ? '#ecfdf5' : '#fef2f2',
-                color: data.license.status === 'ACTIVE' ? '#059669' : '#dc2626',
-              }}>
-                {data.license.status}
-              </span>
-            )}
           </div>
           <hr style={{ border: 0, borderTop: '1px solid var(--color-border)', margin: 0 }} />
 
           {data && (
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
               <div>
-                <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>EDITION / TYPE</span>
-                <span style={{ fontSize: '14px', fontWeight: 700 }}>{data.license.licenseType}</span>
+                <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>PRODUCT</span>
+                <span style={{ fontSize: '14px', fontWeight: 700 }}>{data.app?.name || 'DIAMO ERP'}</span>
               </div>
               <div>
-                <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>REGISTERED COMPANY</span>
-                <span style={{ fontSize: '14px', fontWeight: 600 }}>{data.license.registeredCompany}</span>
+                <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>VERSION</span>
+                <span style={{ fontSize: '14px', fontWeight: 600 }}>{data.app?.version || '—'}</span>
               </div>
-              <div>
-                <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>ACTIVATION DATE</span>
-                <span style={{ fontSize: '13px', fontWeight: 600 }}>{new Date(data.license.activationDate).toLocaleDateString()}</span>
-              </div>
+              {data.app?.edition && (
+                <div>
+                  <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>EDITION</span>
+                  <span style={{ fontSize: '13px', fontWeight: 600 }}>{data.app.edition}</span>
+                </div>
+              )}
             </div>
           )}
         </div>
-
-        {/* Card 2: Activation limits utilization */}
-        {data && (
-          <div style={{
-            background: 'var(--color-surface)',
-            border: '1px solid var(--color-border)',
-            borderRadius: '12px',
-            padding: '24px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '20px',
-            boxShadow: 'var(--shadow-sm)',
-          }}>
-            <h4 style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-text-primary)' }}>Account & Profile Allocations</h4>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '24px' }}>
-              
-              {/* User Account count */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', fontWeight: 600 }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--color-text-secondary)' }}>
-                    <Users size={14} /> Active User Accounts
-                  </span>
-                  <span>{data.license.activeUserCount} / {data.license.maxUsers} limit</span>
-                </div>
-                <div style={{ background: '#f1f5f9', height: '6px', borderRadius: '3px', overflow: 'hidden' }}>
-                  <div style={{ background: 'var(--color-primary)', height: '100%', width: `${(data.license.activeUserCount / data.license.maxUsers) * 100}%` }}></div>
-                </div>
-              </div>
-
-              {/* Company Profile count */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', fontWeight: 600 }}>
-                  <span style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--color-text-secondary)' }}>
-                    <Layers size={14} /> Registered Companies
-                  </span>
-                  <span>{data.license.activeCompanyCount} / {data.license.maxCompanies} limit</span>
-                </div>
-                <div style={{ background: '#f1f5f9', height: '6px', borderRadius: '3px', overflow: 'hidden' }}>
-                  <div style={{ background: '#059669', height: '100%', width: `${(data.license.activeCompanyCount / data.license.maxCompanies) * 100}%` }}></div>
-                </div>
-              </div>
-
-            </div>
-          </div>
-        )}
 
         {/* Card 3: Change logs timeline */}
         {data && (
@@ -294,7 +240,7 @@ export const LicenseConfig: React.FC<LicenseConfigProps> = ({ companyId }) => {
                     }}
                   >
                     <ChevronDown size={14} />
-                    <span>View More Previous Updates (+5)</span>
+                    <span>View More Previous Updates (+{Math.min(5, data.changeLogs.length - visibleLogsCount)})</span>
                   </button>
                 )}
 

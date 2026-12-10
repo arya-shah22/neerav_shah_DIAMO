@@ -274,7 +274,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
             <h3 style={{ fontSize: '15px', fontWeight: 700, margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
               <BarChart3 size={18} color="#8b5cf6" /> Gross Profit & Margin Analytics
             </h3>
-            <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>Revenue vs Purchase Cost</span>
+            <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)' }}>Sales (ex-GST) vs cost of packets sold</span>
           </div>
 
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
@@ -282,7 +282,7 @@ export const AnalyticsDashboardPage: React.FC = () => {
               <tr style={{ borderBottom: '1px solid var(--color-border)', textAlign: 'left', color: 'var(--color-text-secondary)' }}>
                 <th style={{ padding: '8px' }}>MONTH</th>
                 <th style={{ padding: '8px', textAlign: 'right' }}>REVENUE</th>
-                <th style={{ padding: '8px', textAlign: 'right' }}>PURCHASES</th>
+                <th style={{ padding: '8px', textAlign: 'right' }}>COST OF SALES</th>
                 <th style={{ padding: '8px', textAlign: 'right' }}>GROSS PROFIT</th>
                 <th style={{ padding: '8px', textAlign: 'right' }}>MARGIN %</th>
               </tr>
@@ -301,8 +301,8 @@ export const AnalyticsDashboardPage: React.FC = () => {
                     {pr.month} <ArrowUpRight size={11} style={{ display: 'inline' }} />
                   </td>
                   <td style={{ padding: '10px 8px', textAlign: 'right' }}>{formatCurrency(pr.grossRevenue)}</td>
-                  <td style={{ padding: '10px 8px', textAlign: 'right', color: 'var(--color-text-secondary)' }}>{formatCurrency(pr.purchaseCost)}</td>
-                  <td style={{ padding: '10px 8px', textAlign: 'right', fontWeight: 700, color: pr.grossProfit > 0 ? '#16a34a' : 'var(--color-text-primary)' }}>
+                  <td style={{ padding: '10px 8px', textAlign: 'right', color: 'var(--color-text-secondary)' }}>{formatCurrency(pr.costOfSales ?? 0)}</td>
+                  <td style={{ padding: '10px 8px', textAlign: 'right', fontWeight: 700, color: pr.grossProfit > 0 ? '#16a34a' : pr.grossProfit < 0 ? '#dc2626' : 'var(--color-text-primary)' }}>
                     {formatCurrency(pr.grossProfit)}
                   </td>
                   <td style={{ padding: '10px 8px', textAlign: 'right', fontWeight: 700, color: '#8b5cf6' }}>

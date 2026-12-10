@@ -8,6 +8,18 @@ import { Button, Badge, useToast, Input } from '../../components/ui';
 import { IInvoice, InvoiceType } from './invoice.types';
 import { PrintTemplate } from '../../components/ui/PrintTemplate';
 import { useCompanyStore } from '../../state/company-store';
+import { altAmount, formatMoney, round2 } from '../../../shared/utils/invoice-calc';
+
+/** YYYY-MM-DD of a stored date (dates are saved as UTC midnight). */
+const dayKey = (d: string | Date): string => new Date(d).toISOString().slice(0, 10);
+/** Today's local calendar date as YYYY-MM-DD. */
+const todayKey = (): string => {
+  const t = new Date();
+  return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+};
+/** Whole days from a YYYY-MM-DD key to another. */
+const daysBetween = (fromKey: string, toKey: string): number =>
+  Math.round((Date.parse(`${toKey}T00:00:00Z`) - Date.parse(`${fromKey}T00:00:00Z`)) / 86400000);
 
 interface ListPageProps {
   type: InvoiceType;
@@ -107,7 +119,7 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
   }, [refresh]);
 
   const handleDelete = async (id: number, voucherNumber: string) => {
-    if (!companyId || !confirm(`Permanently delete transaction "${voucherNumber}"? All ledger and stock movements will be reversed.`)) return;
+    if (!companyId || !confirm(`Delete transaction "${voucherNumber}"? Its ledger and stock entries will be reversed. The number stays used and is kept as a cancelled document.`)) return;
     const res = await deleteInvoice({ id, companyId, type });
     if (res.success) {
       showToast('Transaction deleted', 'success');
@@ -130,6 +142,8 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
   };
 
   const formRoute = `${baseRoute}/new`;
+  // A return / note knocked off its bill is adjusted, not paid.
+  const settledLabel = type === 'SALE_RETURN' || type === 'PURCHASE_RETURN' || type === 'PURCHASE_DEBIT_NOTE' ? 'ADJUSTED' : 'PAID';
 
   // Extract all unique Quality names across fetched invoices
   const availableQualities = useMemo(() => {
@@ -144,13 +158,15 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
     return Array.from(set).sort();
   }, [rawInvoices]);
 
-  // Helper to check if an invoice is overdue
-  const now = new Date().getTime();
+  // Overdue only once the due DATE has passed: comparing the stored UTC
+  // midnight with the current time flagged a bill as "overdue by 1 day" on
+  // the day it was created (INV-11).
+  const today = todayKey();
   const isOverdue = (row: IInvoice) => {
     const outstanding = Number(row.outstandingAmount ?? (Number(row.netAmount || 0) - Number(row.jamaAmount || 0)));
     if (outstanding <= 0) return false;
     if (!row.dueDate) return false;
-    return new Date(row.dueDate).getTime() < now;
+    return dayKey(row.dueDate) < today;
   };
 
   const activeFinancialYear = useCompanyStore((s) => s.activeFinancialYear);
@@ -232,39 +248,54 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
     });
   }, [rawInvoices, search, filterParam, partyParam, monthYearParam, selectedQuality, showMonthFilter, selectedMonth]);
 
-  // Compute Quality-specific summary breakdown with multi-currency and weighted average rate
+  // Quality summary, ex-GST (INV-12): values are taxable values, not
+  // GST-inclusive line totals. The total includes extra charges when all
+  // qualities are shown; the per-carat rate uses the goods value only.
   const qualitySummary = useMemo(() => {
     let totalCarats = 0;
+    let goodsValueInr = 0;
+    let goodsValueUsd = 0;
     let totalValueInr = 0;
     let totalValueUsd = 0;
+    let usdRatesKnown = true;
     let itemCount = 0;
 
     filteredInvoices.forEach((inv) => {
-      const isUsd = inv.transactionCurrency === 'USD';
+      const curr = inv.transactionCurrency === 'USD' ? 'USD' : 'INR';
       const exRate = Number(inv.exchangeRate) || 1;
+      const toInr = (v: number) => (curr === 'USD' ? round2(v * exRate) : round2(v));
+      const toUsd = (v: number) => (curr === 'USD' ? round2(v) : altAmount(v, 'INR', exRate));
+      if (curr === 'INR' && exRate <= 1) usdRatesKnown = false;
 
       (inv.items || []).forEach((item) => {
         if (selectedQuality === 'ALL' || item.quality?.qualityName === selectedQuality) {
           const cts = Number(item.carats || 0);
-          const val = Number(item.netAmount || (cts * Number(item.rate || 0)));
+          const lineTaxable =
+            Number(item.netAmount || 0) - Number(item.cgstAmount || 0) - Number(item.sgstAmount || 0) - Number(item.igstAmount || 0);
           totalCarats += cts;
           itemCount++;
-
-          if (isUsd) {
-            totalValueUsd += val;
-            totalValueInr += Math.round(val * exRate * 100) / 100;
-          } else {
-            totalValueInr += val;
-            totalValueUsd += Math.round((val / (exRate > 0 ? exRate : 1)) * 100) / 100;
-          }
+          goodsValueInr += toInr(lineTaxable);
+          goodsValueUsd += toUsd(lineTaxable);
         }
       });
+
+      if (selectedQuality === 'ALL') {
+        const invTaxable =
+          Number(inv.netAmount || 0) - Number(inv.totalCgst || 0) - Number(inv.totalSgst || 0) - Number(inv.totalIgst || 0) - Number(inv.roundOff || 0);
+        totalValueInr += toInr(invTaxable);
+        totalValueUsd += toUsd(invTaxable);
+      }
     });
 
-    const avgRateInr = totalCarats > 0 ? totalValueInr / totalCarats : 0;
-    const avgRateUsd = totalCarats > 0 ? totalValueUsd / totalCarats : 0;
+    if (selectedQuality !== 'ALL') {
+      totalValueInr = goodsValueInr;
+      totalValueUsd = goodsValueUsd;
+    }
 
-    return { totalCarats, totalValueInr, totalValueUsd, avgRateInr, avgRateUsd, itemCount };
+    const avgRateInr = totalCarats > 0 ? goodsValueInr / totalCarats : 0;
+    const avgRateUsd = totalCarats > 0 ? goodsValueUsd / totalCarats : 0;
+
+    return { totalCarats, totalValueInr, totalValueUsd, avgRateInr, avgRateUsd, itemCount, usdRatesKnown };
   }, [filteredInvoices, selectedQuality]);
 
   const columns: Column<IInvoice>[] = [
@@ -360,11 +391,10 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
       header: 'NET AMOUNT',
       render: (row) => {
         const curr = row.transactionCurrency || 'INR';
-        const primarySymbol = curr === 'USD' ? '$' : '₹';
-        const primaryFormatted = `${primarySymbol}${Number(row.netAmount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-        const altFormatted = row.netAmountAlt && Number(row.netAmountAlt) > 0
-          ? ` (${curr === 'USD' ? '₹' : '$'}${Number(row.netAmountAlt).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
-          : '';
+        const primaryFormatted = formatMoney(row.netAmount, curr);
+        // A rupee bill saved at rate 1 has no real dollar figure (PUR-01).
+        const showAlt = Number(row.netAmountAlt) > 0 && (curr === 'USD' || Number(row.exchangeRate) > 1);
+        const altFormatted = showAlt ? ` (${formatMoney(row.netAmountAlt, curr === 'USD' ? 'INR' : 'USD')})` : '';
         return (
           <span style={{ fontWeight: 600 }}>
             {primaryFormatted}{altFormatted}
@@ -379,18 +409,18 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
         const outstanding = Number(row.outstandingAmount ?? (Number(row.netAmount || 0) - Number(row.jamaAmount || 0)));
         const overdue = isOverdue(row);
         const curr = row.transactionCurrency || 'INR';
-        const sym = curr === 'USD' ? '$' : '₹';
         if (outstanding <= 0) {
-          return <span style={{ color: '#16a34a', fontWeight: 600, fontSize: '12px' }}>{sym}0.00 (PAID)</span>;
+          return <span style={{ color: '#16a34a', fontWeight: 600, fontSize: '12px' }}>{formatMoney(0, curr)} ({settledLabel})</span>;
         }
+        const daysOverdue = overdue ? daysBetween(dayKey(row.dueDate!), today) : 0;
         return (
           <div style={{ display: 'flex', flexDirection: 'column' }}>
             <span style={{ fontWeight: 700, color: overdue ? '#dc2626' : '#d97706' }}>
-              {sym}{outstanding.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+              {formatMoney(outstanding, curr)}
             </span>
             {overdue && (
               <span style={{ fontSize: '10px', color: '#dc2626', fontWeight: 600 }}>
-                Overdue by {Math.ceil((now - new Date(row.dueDate!).getTime()) / (1000 * 60 * 60 * 24))} days
+                Overdue by {daysOverdue} {daysOverdue === 1 ? 'day' : 'days'}
               </span>
             )}
           </div>
@@ -405,7 +435,7 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
         const outstanding = Number(row.outstandingAmount ?? (Number(row.netAmount || 0) - Number(row.jamaAmount || 0)));
         const overdue = isOverdue(row);
         if (outstanding <= 0) {
-          return <Badge variant="success">PAID</Badge>;
+          return <Badge variant="success">{settledLabel}</Badge>;
         }
         if (overdue) {
           return (
@@ -426,7 +456,7 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
           <Button
             variant="ghost"
             size="sm"
-            title="Print A4 Layout"
+            title="Print (uses the print template's paper size)"
             onClick={() => handlePrintClick(row)}
             style={{ padding: '4px 6px' }}
           >
@@ -718,14 +748,14 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
           </div>
           <div>
             <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>
-              Total {isCustomer ? 'Sales' : 'Purchase'} Value
+              Total {isCustomer ? 'Sales' : 'Purchase'} Value (ex-GST)
             </div>
             <div style={{ fontSize: '14px', fontWeight: 700, color: '#16a34a' }}>
-              ₹{qualitySummary.totalValueInr.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              {formatMoney(qualitySummary.totalValueInr, 'INR')}
             </div>
-            {qualitySummary.totalValueUsd > 0 && (
+            {qualitySummary.totalValueUsd > 0 && qualitySummary.usdRatesKnown && (
               <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>
-                (${qualitySummary.totalValueUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                ({formatMoney(qualitySummary.totalValueUsd, 'USD')})
               </div>
             )}
           </div>
@@ -737,14 +767,14 @@ export const InvoiceListPage: React.FC<ListPageProps> = ({ type }) => {
           </div>
           <div>
             <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>
-              Weighted Avg Cost / Carat
+              Weighted Avg {isCustomer ? 'Sale Rate' : 'Cost'} / Carat (ex-GST)
             </div>
             <div style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-primary)' }}>
-              ₹{qualitySummary.avgRateInr.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / Ct
+              {formatMoney(qualitySummary.avgRateInr, 'INR')} / Ct
             </div>
-            {qualitySummary.avgRateUsd > 0 && (
+            {qualitySummary.avgRateUsd > 0 && qualitySummary.usdRatesKnown && (
               <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>
-                (${qualitySummary.avgRateUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / Ct)
+                ({formatMoney(qualitySummary.avgRateUsd, 'USD')} / Ct)
               </div>
             )}
           </div>

@@ -23,7 +23,7 @@ export const GstAnalyticsPage: React.FC = () => {
   const fyStart = now.getMonth() >= 3
     ? `${now.getFullYear()}-04-01`
     : `${now.getFullYear() - 1}-04-01`;
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
   const [startDate, setStartDate] = useState(fyStart);
   const [endDate, setEndDate] = useState(todayStr);

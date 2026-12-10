@@ -16,6 +16,7 @@ interface ILedgerStatement {
   id: number;
   voucherDate: string;
   sourceVoucherType: string;
+  voucherTypeLabel?: string;
   sourceVoucherId: number;
   sourceBillNumber: string | null;
   debitCreditType: 'DEBIT' | 'CREDIT';
@@ -23,6 +24,16 @@ interface ILedgerStatement {
   narration: string | null;
   runningBalance: number;
 }
+
+/** Readable voucher type for any enum value, e.g. SALE_DEBIT_NOTE → "Sale Debit Note". */
+const voucherLabel = (t?: string | null) =>
+  t ? t.toLowerCase().split('_').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(' ') : '—';
+
+/** Today's date in local time (not UTC) as YYYY-MM-DD. */
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 interface ILedgerResponse {
   accountId: number;
@@ -161,7 +172,7 @@ export const LedgerBookPage: React.FC = () => {
     {
       key: 'sourceVoucherType',
       header: 'VOUCHER TYPE',
-      render: (row) => row.sourceVoucherType ? row.sourceVoucherType.replace('_', ' ') : '—',
+      render: (row) => row.voucherTypeLabel || voucherLabel(row.sourceVoucherType),
     },
     {
       key: 'sourceBillNumber',
@@ -220,7 +231,7 @@ export const LedgerBookPage: React.FC = () => {
     setTimeout(async () => {
       try {
         const res = await window.api.invoke('system:print-to-pdf', {
-          filename: `Ledger_Statement_${new Date().toISOString().split('T')[0]}.pdf`
+          filename: `Ledger_Statement_${localToday()}.pdf`
         }) as any;
         if (res && !res.success && res.error !== 'Cancelled') {
           alert(res.error || 'Failed to export PDF');
@@ -233,8 +244,28 @@ export const LedgerBookPage: React.FC = () => {
     }, 500);
   };
 
+  // Print / PDF need at least one loaded statement; say so instead of doing nothing.
+  const ensureStatementsLoaded = () => {
+    if (selectedAccountIds.length === 0) {
+      showToast('Select at least one account or party first.', 'warning');
+      return false;
+    }
+    if (!ledgerStatements || ledgerStatements.length === 0) {
+      showToast(loading ? 'Statements are still loading — try again in a moment.' : 'No statements to export for the selected accounts.', 'warning');
+      return false;
+    }
+    return true;
+  };
+
   const handleExportPDF = () => {
+    if (!ensureStatementsLoaded()) return;
     setPrintActionType('PDF');
+    setShowPagePartyModal(true);
+  };
+
+  const handlePrintStatement = () => {
+    if (!ensureStatementsLoaded()) return;
+    setPrintActionType('PRINT');
     setShowPagePartyModal(true);
   };
 
@@ -385,7 +416,7 @@ export const LedgerBookPage: React.FC = () => {
                         {ledger.statements.map((st, sidx) => (
                           <tr key={sidx} style={{ borderBottom: '1px solid #e2e8f0' }}>
                             <td style={{ padding: '8px' }}>{new Date(st.voucherDate).toLocaleDateString('en-IN')}</td>
-                            <td style={{ padding: '8px' }}>{st.sourceVoucherType.replace('_', ' ')}</td>
+                            <td style={{ padding: '8px' }}>{st.voucherTypeLabel || voucherLabel(st.sourceVoucherType)}</td>
                             <td style={{ padding: '8px' }}>{st.sourceBillNumber || '—'}</td>
                             <td style={{ padding: '8px' }}>{st.narration || '—'}</td>
                             <td style={{ padding: '8px', textAlign: 'right' }}>{st.debitCreditType === 'DEBIT' ? `₹${st.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '—'}</td>
@@ -485,7 +516,7 @@ export const LedgerBookPage: React.FC = () => {
                               {ledger.statements.map((st: any, sidx: number) => (
                                 <tr key={sidx} style={{ borderBottom: '1px solid #e2e8f0' }}>
                                   <td style={{ padding: '6px' }}>{new Date(st.voucherDate).toLocaleDateString('en-IN')}</td>
-                                  <td style={{ padding: '6px' }}>{st.sourceVoucherType.replace('_', ' ')}</td>
+                                  <td style={{ padding: '6px' }}>{st.voucherTypeLabel || voucherLabel(st.sourceVoucherType)}</td>
                                   <td style={{ padding: '6px' }}>{st.sourceBillNumber || '—'}</td>
                                   <td style={{ padding: '6px' }}>{st.narration || '—'}</td>
                                   <td style={{ padding: '6px', textAlign: 'right' }}>{st.debitCreditType === 'DEBIT' ? `₹${st.amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '—'}</td>
@@ -548,7 +579,7 @@ export const LedgerBookPage: React.FC = () => {
             <Button variant="secondary" onClick={handleExportPDF} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <FileText size={16} /> Export PDF
             </Button>
-            <Button variant="primary" onClick={() => setShowPagePartyModal(true)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <Button variant="primary" onClick={handlePrintStatement} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <Printer size={16} /> Print Statement
             </Button>
           </div>

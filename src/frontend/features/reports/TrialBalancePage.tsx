@@ -11,11 +11,23 @@ import { Input, Button } from '../../components/ui';
 import { DataGrid, Column } from '../../components/ui/DataGrid';
 import { getTrialBalanceCSV } from '../../utils/reportExports';
 
+/** Today's date in local time (not UTC), as YYYY-MM-DD. */
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+/** YYYY-MM-DD → DD/MM/YYYY without any time-zone shift. */
+const fmtDay = (s?: string | null) => {
+  const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})/.exec(String(s || ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : (s || '—');
+};
+
 type TbTab = 'GROUPED' | 'DETAILED';
 
 export const TrialBalancePage: React.FC = () => {
   const { activeCompany, companyId, isReady } = useActiveCompany();
-  const [filterDate, setFilterDate] = useState(new Date().toISOString().split('T')[0]);
+  const [filterDate, setFilterDate] = useState(localToday());
   const [activeTab, setActiveTab] = useState<TbTab>('GROUPED');
   const [showPrintModal, setShowPrintModal] = useState(false);
   const [showPrintPreview, setShowPrintPreview] = useState(false);
@@ -243,7 +255,7 @@ export const TrialBalancePage: React.FC = () => {
               <span style={{ color: 'var(--color-primary)' }}>
                 TRIAL BALANCE STATEMENT ({activeTab === 'GROUPED' ? 'GROUPED SCHEDULE' : 'DETAILED ACCOUNTS'})
               </span>
-              <span>AS OF: {new Date(filterDate).toLocaleDateString('en-IN')}</span>
+              <span>AS OF: {fmtDay(filterDate)}</span>
             </div>
           </div>
 
@@ -408,6 +420,39 @@ export const TrialBalancePage: React.FC = () => {
           />
         </div>
       </div>
+
+      {/* Opening-balance difference / unposted voucher warnings */}
+      {tbData && (Math.abs(Number(tbData.openingDifference || 0)) >= 0.01 || Number(tbData.unpostedVoucherCount || 0) > 0 || Math.abs(Number(tbData.variance || 0)) >= 0.01) && (
+        <div className="no-print" style={{
+          background: 'rgba(239, 68, 68, 0.08)',
+          border: '1px solid var(--color-danger, #ef4444)',
+          borderRadius: '8px',
+          padding: '12px 16px',
+          fontSize: '13px',
+          color: 'var(--color-text-primary)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '4px',
+        }}>
+          {Math.abs(Number(tbData.openingDifference || 0)) >= 0.01 && (
+            <span>
+              <strong>Opening balances do not agree.</strong> Opening Dr ₹{Number(tbData.openingTotalDebit || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} vs
+              Opening Cr ₹{Number(tbData.openingTotalCredit || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.
+              The difference of ₹{Math.abs(Number(tbData.openingDifference)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} is shown as
+              "Difference in Opening Balances" ({Number(tbData.openingDifference) > 0 ? 'Cr' : 'Dr'}). Correct the ledger opening balances to clear it.
+            </span>
+          )}
+          {Math.abs(Number(tbData.variance || 0)) >= 0.01 && (
+            <span><strong>Posted vouchers do not balance:</strong> difference ₹{Number(tbData.variance).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.</span>
+          )}
+          {Number(tbData.unpostedVoucherCount || 0) > 0 && (
+            <span>
+              <strong>{tbData.unpostedVoucherCount} saved voucher(s) have no ledger postings</strong> and are not in this Trial Balance
+              {(tbData.unpostedVouchers || []).length > 0 && `: ${(tbData.unpostedVouchers || []).slice(0, 5).map((v: any) => `${v.voucherTypeLabel} ${v.voucherNumber}`).join(', ')}${tbData.unpostedVoucherCount > 5 ? ', …' : ''}`}.
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Statements Grid */}
       <div className="no-print" style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '8px', padding: '20px' }}>

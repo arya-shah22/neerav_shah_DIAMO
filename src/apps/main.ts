@@ -14,7 +14,8 @@ function _loadDatabaseUrlSync(): string {
   try {
     const configPath = _path.join(_electron.app.getPath('userData'), 'database_config.json');
     if (_fs.existsSync(configPath)) {
-      const config = JSON.parse(_fs.readFileSync(configPath, 'utf-8'));
+      // Strip a UTF-8 BOM (Notepad adds one) before parsing.
+      const config = JSON.parse(String(_fs.readFileSync(configPath, 'utf-8')).replace(/^﻿/, ''));
       if (config.role === 'CLIENT') {
         const userPass = config.dbPass ? `${config.dbUser}:${config.dbPass}` : config.dbUser;
         return `mysql://${userPass}@${config.hostIp}:${config.hostPort}/${config.dbName}`;
@@ -50,14 +51,65 @@ if (!process.env.DATABASE_URL) {
 import 'reflect-metadata';
 import { app, BrowserWindow, ipcMain, dialog } from 'electron';
 import path from 'path';
-import { registerIpcHandlers, registerSetupIpcHandlers } from './ipc-handlers';
-import { loadDatabaseConfig, saveDatabaseConfig, ensureEmbeddedMySQLRunning, getConnectionString, stopEmbeddedMySQL } from './mysql-manager';
+import { randomUUID } from 'crypto';
+import { registerIpcHandlers, registerSetupIpcHandlers, getAccessGuard } from './ipc-handlers';
+import {
+  loadDatabaseConfig,
+  saveDatabaseConfig,
+  ensureEmbeddedMySQLRunning,
+  getConnectionString,
+  stopEmbeddedMySQL,
+  getDatabaseConfigLoadError,
+} from './mysql-manager';
 import { ensureDatabaseReady } from './db-bootstrap';
 import { startHostDiscoveryBeacon, stopLanDiscovery, discoverHostsOnLan } from './lan-discovery';
 import { startLanUpdateServer, stopLanUpdateServer, autoPublishUpdate, LAN_UPDATE_PORT } from './lan-update-server';
 
 // Keep a global reference to prevent garbage collection
 let mainWindow: BrowserWindow | null = null;
+
+// ─── Single instance (APP-01) ────────────────────────────────────
+// A second launch normally just focuses the running window. But when the
+// previous instance is still shutting down (exit backup, stopping MySQL) the
+// lock is still held, and the new launch used to quit at once — and even run
+// the exit-backup hook — so the app "flashed and closed". The closing instance
+// now leaves a marker file; a new launch that sees it waits for the lock.
+const CLOSING_MARKER_MAX_AGE_MS = 2 * 60 * 1000;
+const LOCK_WAIT_MS = 30 * 1000;
+
+function closingMarkerPath(): string {
+  return path.join(app.getPath('userData'), '.diamo-closing');
+}
+
+function previousInstanceIsClosing(): boolean {
+  try {
+    const stat = _fs.statSync(closingMarkerPath());
+    return Date.now() - stat.mtimeMs < CLOSING_MARKER_MAX_AGE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** True once this process owns the single-instance lock. */
+let hasInstanceLock = false;
+
+const instanceLockReady: Promise<boolean> = (async () => {
+  if (app.requestSingleInstanceLock()) return true;
+  if (!previousInstanceIsClosing()) return false; // another live instance: it gets focused
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (app.requestSingleInstanceLock()) return true;
+  }
+  return false;
+})();
+
+app.on('second-instance', () => {
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  }
+});
 
 const isDev = !app.isPackaged;
 const VITE_DEV_SERVER_URL = 'http://localhost:5173';
@@ -159,6 +211,32 @@ function createWindow(): void {
   } else {
     mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   }
+
+  // CSV/XLSX exports built in the page are saved as downloads. Refuse them for a
+  // user whose Export action is unticked for that page's module (USR-02), and
+  // record allowed exports in the activity log (USR-06).
+  mainWindow.webContents.session.on('will-download', (event, item, contents) => {
+    const guard = getAccessGuard();
+    if (!guard || !contents) return;
+    let route = '';
+    try {
+      const url = contents.getURL();
+      route = url.includes('#') ? url.slice(url.indexOf('#') + 1) : '';
+    } catch {
+      route = '';
+    }
+    if (!guard.canExportFromRouteSync(contents.id, route)) {
+      event.preventDefault();
+      dialog.showMessageBox({
+        type: 'warning',
+        title: 'Export not permitted',
+        message: 'You do not have permission to export from this page.',
+        detail: 'Ask your Super Administrator to tick Export for this module.',
+      }).catch(() => undefined);
+      return;
+    }
+    guard.logExport(contents.id, route, item.getFilename());
+  });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
@@ -278,6 +356,19 @@ async function runActiveScheduledBackupChecks(nestContext: INestApplicationConte
 }
 
 app.whenReady().then(async () => {
+  hasInstanceLock = await instanceLockReady;
+  if (!hasInstanceLock) {
+    // Another DIAMO ERP window is open and has been focused. Exit without the
+    // quit hooks (no exit backup, no stopping the other instance's database).
+    app.exit(0);
+    return;
+  }
+  try {
+    _fs.unlinkSync(closingMarkerPath());
+  } catch {
+    // no marker left by a previous shutdown
+  }
+
   // Create default .env in userData if missing (for future edits by client)
   try {
     const fs = require('fs');
@@ -364,15 +455,34 @@ app.whenReady().then(async () => {
       try {
         const hosts = await discoverHostsOnLan(3000);
         if (hosts.length > 0) {
-          // Prefer a host still advertising the cached IP; else take the first found.
-          const match = hosts.find((h) => h.ip === dbConfig.hostIp) || hosts[0];
-          if (match.ip !== dbConfig.hostIp || match.port !== dbConfig.hostPort) {
-            console.log(
-              `[Main] CLIENT auto-discovery updated host ${dbConfig.hostIp}:${dbConfig.hostPort} -> ${match.ip}:${match.port}`
+          // LAN-06: follow the SAME host installation, never just the first beacon.
+          // 1. A known host id must match exactly (its IP may have changed).
+          // 2. Without an id yet, match the cached IP; only a single host on the
+          //    network may be adopted when the cached IP is gone.
+          let match = dbConfig.hostInstallId
+            ? hosts.find((h) => h.installId === dbConfig.hostInstallId)
+            : hosts.find((h) => h.ip === dbConfig.hostIp) || (hosts.length === 1 ? hosts[0] : undefined);
+          if (!match && !dbConfig.hostInstallId) {
+            console.warn(
+              `[Main] CLIENT auto-discovery found ${hosts.length} hosts and none at ${dbConfig.hostIp}; keeping the cached host.`
             );
-            dbConfig.hostIp = match.ip;
-            dbConfig.hostPort = match.port;
-            saveDatabaseConfig(dbConfig);
+          } else if (!match) {
+            console.warn('[Main] CLIENT auto-discovery did not find the configured host installation; keeping the cached host.');
+          }
+          if (match) {
+            const changed =
+              match.ip !== dbConfig.hostIp ||
+              match.port !== dbConfig.hostPort ||
+              (!!match.installId && match.installId !== dbConfig.hostInstallId);
+            if (changed) {
+              console.log(
+                `[Main] CLIENT auto-discovery updated host ${dbConfig.hostIp}:${dbConfig.hostPort} -> ${match.ip}:${match.port}`
+              );
+              dbConfig.hostIp = match.ip;
+              dbConfig.hostPort = match.port;
+              if (match.installId) dbConfig.hostInstallId = match.installId;
+              saveDatabaseConfig(dbConfig);
+            }
           }
         } else {
           console.warn('[Main] CLIENT auto-discovery found no host beacon; using cached hostIp', dbConfig.hostIp);
@@ -398,7 +508,13 @@ app.whenReady().then(async () => {
         }
       }
 
-      startHostDiscoveryBeacon(dbConfig.hostPort);
+      // Each HOST installation advertises a stable id so CLIENTs can tell two
+      // DIAMO hosts on the same network apart (LAN-06).
+      if (!dbConfig.installId) {
+        dbConfig.installId = randomUUID();
+        saveDatabaseConfig(dbConfig);
+      }
+      startHostDiscoveryBeacon(dbConfig.hostPort, dbConfig.installId);
       // Serve published installers so LAN CLIENTs can auto-update from this HOST.
       startLanUpdateServer();
       // If the installer for this build is still sitting in Downloads/Desktop,
@@ -421,6 +537,18 @@ app.whenReady().then(async () => {
 
   // Tell the user plainly when no database server could be provided — otherwise
   // they are left at a login screen that can never succeed.
+  // LAN-01: the settings file exists but could not be read — say so plainly
+  // instead of silently starting with default settings.
+  const configLoadError = getDatabaseConfigLoadError();
+  if (configLoadError) {
+    dialog.showMessageBox({
+      type: 'warning',
+      title: 'DIAMO ERP – Database Settings',
+      message: 'The database connection settings could not be read.',
+      detail: configLoadError,
+    }).catch(() => undefined);
+  }
+
   if (!databaseReady) {
     dialog.showErrorBox(
       'DIAMO ERP – Database Not Available',
@@ -474,46 +602,85 @@ app.on('window-all-closed', () => {
   }
 });
 
-// Hook app exit to run quick database snapshot and stop embedded DB/LAN services before quitting
-app.on('before-quit', async () => {
+// ─── Shutdown (APP-01 / BAK-02) ──────────────────────────────────
+// Electron does not wait for an async before-quit handler, so the exit backup
+// used to be cut off — and the embedded MySQL was stopped BEFORE the backup
+// ran. Quitting is now held until the backup has finished (or timed out),
+// and only then are the LAN services and MySQL stopped.
+const EXIT_BACKUP_TIMEOUT_MS = 2 * 60 * 1000;
+let quitSequenceStarted = false;
+let quitSequenceDone = false;
+
+async function runExitBackup(): Promise<void> {
+  if (!nestApp) return;
   try {
-    stopLanDiscovery();
-    stopLanUpdateServer();
-    stopEmbeddedMySQL();
-  } catch (_e) {}
+    const backupService = nestApp.get(BackupService);
+    const companyController = nestApp.get(CompanyController);
+    const companiesRes = await companyController.handleList();
 
-  if (nestApp) {
-    try {
-      const backupService = nestApp.get(BackupService);
-      const companyController = nestApp.get(CompanyController);
-      const companiesRes = await companyController.handleList();
-
-      if (companiesRes && companiesRes.success && Array.isArray(companiesRes.data)) {
-        let exitBackupTriggered = false;
-        for (const company of companiesRes.data) {
-          const settings = await backupService.getSettings(company.id);
-          if (settings.backupEnabled && (settings.backupMode === 'START_END' || settings.backupMode === 'BOTH' || settings.backupOnExit) && !exitBackupTriggered) {
-            console.log(`[Backup] Running exit backup...`);
-            await backupService.createBackup(company.id, 'AUTO', 'Automatic exit database snapshot');
-            exitBackupTriggered = true;
-          }
+    if (companiesRes && companiesRes.success && Array.isArray(companiesRes.data)) {
+      for (const company of companiesRes.data) {
+        const settings = await backupService.getSettings(company.id);
+        if (settings.backupEnabled && (settings.backupMode === 'START_END' || settings.backupMode === 'BOTH' || settings.backupOnExit)) {
+          console.log(`[Backup] Running exit backup...`);
+          await backupService.createBackup(company.id, 'AUTO', 'Automatic exit database snapshot');
+          console.log(`[Backup] Exit backup finished.`);
+          break; // one whole-database snapshot is enough
         }
       }
-    } catch (err) {
-      console.error(`[Backup] Exit backup failed: ${(err as Error).message}`);
     }
+  } catch (err) {
+    console.error(`[Backup] Exit backup failed: ${(err as Error).message}`);
   }
-});
-
-// Prevent multiple instances
-const gotTheLock = app.requestSingleInstanceLock();
-if (!gotTheLock) {
-  app.quit();
-} else {
-  app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
-  });
 }
+
+/** USR-07: stamp the last-activity time of sessions signed in on this PC. */
+async function stampSessionsOnExit(): Promise<void> {
+  const guard = getAccessGuard();
+  if (!guard || !nestApp) return;
+  const tokens = guard.getTrackedSessionTokens();
+  if (tokens.length === 0) return;
+  try {
+    const { PrismaService } = require('../backend/database/prisma.service');
+    const prisma = nestApp.get(PrismaService);
+    await prisma.userSession.updateMany({
+      where: { sessionToken: { in: tokens }, isActive: true },
+      data: { lastActivityAt: new Date() },
+    });
+  } catch (err) {
+    console.error('[Main] Could not update sessions on exit:', err);
+  }
+}
+
+app.on('before-quit', (event) => {
+  // A launch that never got the instance lock owns nothing to shut down.
+  if (!hasInstanceLock || quitSequenceDone) return;
+  event.preventDefault();
+  if (quitSequenceStarted) return;
+  quitSequenceStarted = true;
+
+  // Tell a new launch that this instance is still closing (see APP-01).
+  try {
+    _fs.writeFileSync(closingMarkerPath(), String(process.pid), 'utf-8');
+  } catch {
+    // best effort
+  }
+
+  const work = (async () => {
+    await stampSessionsOnExit();
+    await runExitBackup();
+  })();
+  const timeout = new Promise<void>((resolve) => setTimeout(resolve, EXIT_BACKUP_TIMEOUT_MS));
+
+  Promise.race([work, timeout])
+    .catch(() => undefined)
+    .finally(() => {
+      try {
+        stopLanDiscovery();
+        stopLanUpdateServer();
+        stopEmbeddedMySQL();
+      } catch (_e) {}
+      quitSequenceDone = true;
+      app.quit();
+    });
+});

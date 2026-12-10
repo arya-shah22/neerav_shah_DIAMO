@@ -83,6 +83,14 @@ export const DashboardPage: React.FC = () => {
     fetchPermissions();
   }, [fetchWorkspace, fetchPermissions]);
 
+  // A shortcut to ".../new" is allowed when its list page is (the Create action is checked separately).
+  const canOpenPath = (targetPath: string): boolean => {
+    if (user?.isSuperAdmin || user?.role === 'SUPER_ADMIN') return true;
+    if (allowedPages.length === 0) return true; // not loaded yet / unrestricted
+    const base = targetPath.replace(/\/new$/, '');
+    return allowedPages.includes(targetPath) || allowedPages.includes(base);
+  };
+
   const handleQuickActionClick = (targetPath: string, label: string) => {
     // Super Admin check
     if (user?.isSuperAdmin || user?.role === 'SUPER_ADMIN') {
@@ -91,7 +99,7 @@ export const DashboardPage: React.FC = () => {
     }
 
     // Standard User Permission Check
-    if (allowedPages.length > 0 && !allowedPages.includes(targetPath)) {
+    if (!canOpenPath(targetPath)) {
       showToast(
         `⛔ Access Denied: You do not have permission to view "${label}". Please ask Super Admin to grant access in Staff Permissions.`,
         'error'
@@ -182,7 +190,7 @@ export const DashboardPage: React.FC = () => {
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
               <h1 style={{ fontSize: '22px', fontWeight: 700, margin: 0, letterSpacing: '-0.02em' }}>
-                {getGreeting()}, {user?.fullName || 'Arya Shah'}
+                {getGreeting()}{user?.fullName ? `, ${user.fullName}` : ''}
               </h1>
               <span style={{
                 background: 'rgba(56, 189, 248, 0.15)',
@@ -193,13 +201,13 @@ export const DashboardPage: React.FC = () => {
                 borderRadius: '12px',
                 border: '1px solid rgba(56, 189, 248, 0.3)',
               }}>
-                {user?.isSuperAdmin ? 'Super Admin' : (user as any)?.designation || 'Chief Operator'}
+                {user?.isSuperAdmin ? 'Super Admin' : user?.designation || 'Staff'}
               </span>
             </div>
             
             <p style={{ fontSize: '13px', color: '#94a3b8', margin: '4px 0 0 0', display: 'flex', alignItems: 'center', gap: '16px' }}>
-              <span>🏢 <strong>{activeCompany?.companyName || 'DIAMO ERP'}</strong></span>
-              <span>📅 FY {activeFinancialYear ? formatFinancialYearLabel(activeFinancialYear) : '2026-27'}</span>
+              <span>🏢 <strong>{activeCompany?.companyName || 'No company selected'}</strong></span>
+              <span>📅 FY {activeCompany && activeFinancialYear && activeFinancialYear.companyId === activeCompany.id ? formatFinancialYearLabel(activeFinancialYear) : '—'}</span>
               <span>🕒 Last Login: {telemetry?.header.lastLoginAt ? new Date(telemetry.header.lastLoginAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Just now'}</span>
             </p>
           </div>
@@ -305,7 +313,7 @@ export const DashboardPage: React.FC = () => {
           </div>
         ) : (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '12px' }}>
-            {workspace.quickActions.map((act, idx) => {
+            {workspace.quickActions.filter((act) => canOpenPath(act.path)).map((act, idx) => {
               const bgColors = ['#eff6ff', '#f0fdf4', '#f3e8ff', '#ecfeff', '#fffbeb', '#fef2f2'];
               const borderColors = ['#bfdbfe', '#bbf7d0', '#e9d5ff', '#a5f3fc', '#fde68a', '#fecaca'];
               const bg = bgColors[idx % bgColors.length];
@@ -540,19 +548,19 @@ export const DashboardPage: React.FC = () => {
 
           <div>
             <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>
-              Total Billed: <span style={{ color: 'var(--color-text-primary)', fontWeight: 700 }}>{isSalesPermitted ? formatCurrency(telemetry?.receivablesInr?.total || telemetry?.receivables.total || 0) : '₹***,***'}</span>
+              Total Billed: <span style={{ color: 'var(--color-text-primary)', fontWeight: 700 }}>{isSalesPermitted ? formatCurrency((telemetry?.receivablesInr?.total ?? telemetry?.receivables.total) || 0) : '₹***,***'}</span>
             </div>
             <div style={{ fontSize: '22px', fontWeight: 800, color: '#0284c7', marginTop: '2px' }}>
-              {isSalesPermitted ? formatCurrency(telemetry?.receivablesInr?.pending || telemetry?.receivables.pending || 0) : '₹***,***'} <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>(Pending)</span>
+              {isSalesPermitted ? formatCurrency((telemetry?.receivablesInr?.pending ?? telemetry?.receivables.pending) || 0) : '₹***,***'} <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>(Pending)</span>
             </div>
             <div style={{ fontSize: '11px', color: '#16a34a', fontWeight: 600, marginTop: '2px' }}>
-              Done Received: {isSalesPermitted ? formatCurrency(telemetry?.receivablesInr?.doneReceived || telemetry?.receivables.doneReceived || 0) : '₹***,***'}
+              Done Received: {isSalesPermitted ? formatCurrency((telemetry?.receivablesInr?.doneReceived ?? telemetry?.receivables.doneReceived) || 0) : '₹***,***'}
             </div>
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', borderTop: '1px solid var(--color-border)', paddingTop: '8px', color: 'var(--color-text-secondary)' }}>
-            <span>{isSalesPermitted ? `${telemetry?.receivablesInr?.pendingCount || telemetry?.receivables.pendingCount || 0} Open Invoices` : '*** Invoices'}</span>
-            <span style={{ color: (telemetry?.receivablesInr?.overdueAmount || telemetry?.receivables.overdueAmount) ? '#dc2626' : 'inherit' }}>
+            <span>{isSalesPermitted ? `${(telemetry?.receivablesInr?.pendingCount ?? telemetry?.receivables.pendingCount) || 0} Open Invoices` : '*** Invoices'}</span>
+            <span style={{ color: (telemetry?.receivablesInr?.overdueAmount ?? telemetry?.receivables.overdueAmount) ? '#dc2626' : 'inherit' }}>
               Overdue: <strong>{isSalesPermitted ? formatCurrency(telemetry?.receivablesInr?.overdueAmount || 0) : '₹***,***'}</strong>
             </span>
           </div>
@@ -646,19 +654,19 @@ export const DashboardPage: React.FC = () => {
 
           <div>
             <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>
-              Total Payable: <span style={{ color: 'var(--color-text-primary)', fontWeight: 700 }}>{isPurchasesPermitted ? formatCurrency(telemetry?.payablesInr?.total || telemetry?.payables.total || 0) : '₹***,***'}</span>
+              Total Payable: <span style={{ color: 'var(--color-text-primary)', fontWeight: 700 }}>{isPurchasesPermitted ? formatCurrency((telemetry?.payablesInr?.total ?? telemetry?.payables.total) || 0) : '₹***,***'}</span>
             </div>
             <div style={{ fontSize: '22px', fontWeight: 800, color: '#d97706', marginTop: '2px' }}>
-              {isPurchasesPermitted ? formatCurrency(telemetry?.payablesInr?.pending || telemetry?.payables.pending || 0) : '₹***,***'} <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>(Pending)</span>
+              {isPurchasesPermitted ? formatCurrency((telemetry?.payablesInr?.pending ?? telemetry?.payables.pending) || 0) : '₹***,***'} <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>(Pending)</span>
             </div>
             <div style={{ fontSize: '11px', color: '#16a34a', fontWeight: 600, marginTop: '2px' }}>
-              Done Paid: {isPurchasesPermitted ? formatCurrency(telemetry?.payablesInr?.donePaid || telemetry?.payables.donePaid || 0) : '₹***,***'}
+              Done Paid: {isPurchasesPermitted ? formatCurrency((telemetry?.payablesInr?.donePaid ?? telemetry?.payables.donePaid) || 0) : '₹***,***'}
             </div>
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', borderTop: '1px solid var(--color-border)', paddingTop: '8px', color: 'var(--color-text-secondary)' }}>
-            <span>{isPurchasesPermitted ? `${telemetry?.payablesInr?.pendingCount || telemetry?.payables.pendingCount || 0} Bills Due` : '*** Bills Due'}</span>
-            <span style={{ color: (telemetry?.payablesInr?.overdueAmount || telemetry?.payables.overdueAmount) ? '#dc2626' : 'inherit' }}>
+            <span>{isPurchasesPermitted ? `${(telemetry?.payablesInr?.pendingCount ?? telemetry?.payables.pendingCount) || 0} Bills Due` : '*** Bills Due'}</span>
+            <span style={{ color: (telemetry?.payablesInr?.overdueAmount ?? telemetry?.payables.overdueAmount) ? '#dc2626' : 'inherit' }}>
               Overdue: <strong>{isPurchasesPermitted ? formatCurrency(telemetry?.payablesInr?.overdueAmount || 0) : '₹***,***'}</strong>
             </span>
           </div>
@@ -981,7 +989,7 @@ export const DashboardPage: React.FC = () => {
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-              Today's Sales Revenue
+              Today's Sales (ex-GST)
             </span>
             <div style={{ background: '#f3e8ff', padding: '6px', borderRadius: '8px', color: '#8b5cf6' }}>
               <DollarSign size={16} />
@@ -993,7 +1001,7 @@ export const DashboardPage: React.FC = () => {
               {isSalesPermitted ? formatCurrency(telemetry?.todaySales.totalValue || 0) : '₹***,***'}
             </div>
             <div style={{ fontSize: '11px', color: '#8b5cf6', fontWeight: 600, marginTop: '2px' }}>
-              {isSalesPermitted ? `${telemetry?.todaySales.invoiceCount || 0} Sales Invoices Generated Today` : '*** Invoices Generated Today'}
+              {isSalesPermitted ? `${telemetry?.todaySales.invoiceCount || 0} Sales Invoices Today${telemetry?.todaySales.noteCount ? ` · ${telemetry.todaySales.noteCount} returns/notes netted` : ''}` : '*** Invoices Generated Today'}
             </div>
           </div>
 
@@ -1049,8 +1057,8 @@ export const DashboardPage: React.FC = () => {
 
             <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '8px', border: '1px solid var(--color-border)' }}>
               <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>NET CASH FLOW</div>
-              <div style={{ fontSize: '16px', fontWeight: 700, color: (telemetry?.todayCash.netBalance || 0) >= 0 ? '#16a34a' : '#dc2626', marginTop: '4px' }}>
-                {isCashBankPermitted ? formatCurrency(telemetry?.todayCash.netBalance || 0) : '₹***,***'}
+              <div style={{ fontSize: '16px', fontWeight: 700, color: (telemetry?.todayCash.netFlow || 0) >= 0 ? '#16a34a' : '#dc2626', marginTop: '4px' }}>
+                {isCashBankPermitted ? formatCurrency(telemetry?.todayCash.netFlow || 0) : '₹***,***'}
               </div>
             </div>
           </div>
@@ -1095,8 +1103,8 @@ export const DashboardPage: React.FC = () => {
 
             <div style={{ background: '#f8fafc', padding: '10px', borderRadius: '8px', border: '1px solid var(--color-border)' }}>
               <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>NET BANK FLOW</div>
-              <div style={{ fontSize: '16px', fontWeight: 700, color: (telemetry?.todayBank.netBalance || 0) >= 0 ? '#0d9488' : '#dc2626', marginTop: '4px' }}>
-                {isCashBankPermitted ? formatCurrency(telemetry?.todayBank.netBalance || 0) : '₹***,***'}
+              <div style={{ fontSize: '16px', fontWeight: 700, color: (telemetry?.todayBank.netFlow || 0) >= 0 ? '#0d9488' : '#dc2626', marginTop: '4px' }}>
+                {isCashBankPermitted ? formatCurrency(telemetry?.todayBank.netFlow || 0) : '₹***,***'}
               </div>
             </div>
           </div>

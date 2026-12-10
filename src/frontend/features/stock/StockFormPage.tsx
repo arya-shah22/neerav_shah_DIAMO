@@ -14,12 +14,18 @@ import { Button, Input, Combobox, FormSelect, Select, useToast } from '../../com
 import { IQuality } from '../quality/quality.types';
 import { IStockPacket, CERTIFICATE_TYPES, STOCK_STATUS_LABELS, EDITABLE_STOCK_STATUSES } from './stock.types';
 import { useCompanyStore } from '../../state/company-store';
+import { syncStockMeasurements } from '../../../shared/utils/diamond-measurement';
 
 const LIST_ROUTE = '/inventory/stock';
 
+/** Today's date in the local time zone (toISOString() gave yesterday after midnight IST). */
 function todayIsoDate(): string {
-  return new Date().toISOString().slice(0, 10);
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
 
 export const StockFormPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
@@ -34,7 +40,10 @@ export const StockFormPage: React.FC = () => {
   const [useManualId, setUseManualId] = useState(false);
   const [editBlocked, setEditBlocked] = useState(false);
   const [piecesNotCounted, setPiecesNotCounted] = useState(false);
-  const [formExchangeRate, setFormExchangeRate] = useState<number>(83.25);
+  // USD->INR rate for a USD cost. Pre-filled from the latest stored rate; it is
+  // never silently 1 (that made the INR cost equal the dollar figure, STK-02).
+  const [formExchangeRate, setFormExchangeRate] = useState<string>('');
+  const exchangeRateNum = Number(formExchangeRate) || 0;
   // The cost fields were hardcoded to dollars in their labels and the packet
   // was saved with no currency at all, so an INR-priced packet was later read
   // back as dollars. The choice is now explicit and is saved with the packet.
@@ -59,6 +68,7 @@ export const StockFormPage: React.FC = () => {
     reset,
     watch,
     setValue,
+    getValues,
     control,
     formState: { errors },
   } = useForm<StockFormData>({
@@ -81,11 +91,27 @@ export const StockFormPage: React.FC = () => {
   const costPerCarat = watch('costPerCarat');
   const currentStatus = watch('currentStatus');
 
+  // Cost/ct x carats = total cost, both ways: typing cost/ct (or carats) fills
+  // the total; typing only the total fills cost/ct (STK-03).
   useEffect(() => {
-    if (!isNaN(caratWeight) && !isNaN(costPerCarat)) {
-      setValue('totalCost', Number((caratWeight * costPerCarat).toFixed(2)));
+    if (!isNaN(caratWeight) && caratWeight > 0 && !isNaN(costPerCarat) && costPerCarat > 0) {
+      const computed = round2(caratWeight * costPerCarat);
+      const current = Number(getValues('totalCost'));
+      // Leave a total the user typed alone when it only differs by the rounding
+      // of the derived 2-decimal cost/ct.
+      if (!(Math.abs(current - computed) <= caratWeight * 0.005 + 0.01)) {
+        setValue('totalCost', computed);
+      }
     }
-  }, [caratWeight, costPerCarat, setValue]);
+  }, [caratWeight, costPerCarat, setValue, getValues]);
+
+  const onTotalCostChange = (raw: string) => {
+    const total = Number(raw);
+    const carats = Number(caratWeight);
+    if (raw !== '' && Number.isFinite(total) && total >= 0 && carats > 0) {
+      setValue('costPerCarat', round2(total / carats));
+    }
+  };
 
   const loadShapes = React.useCallback(async () => {
     if (!companyId) return;
@@ -101,8 +127,10 @@ export const StockFormPage: React.FC = () => {
       }
     });
     fetchLatestRate({ companyId }).then((res) => {
-      if (res?.success && res.data?.exchangeRate) {
-        setFormExchangeRate(res.data.exchangeRate);
+      // The backend answers 1 when no rate was ever stored; that is not a rate.
+      const rate = Number(res?.data?.exchangeRate);
+      if (res?.success && rate > 1) {
+        setFormExchangeRate((prev) => (prev ? prev : String(rate)));
       }
     });
     loadShapes();
@@ -228,8 +256,8 @@ export const StockFormPage: React.FC = () => {
           videoLink: s.videoLink ?? '',
         });
         setCostCurrency(((s as any).costCurrency as 'USD' | 'INR') || 'USD');
-        if (Number((s as any).costExchangeRate) > 0) {
-          setFormExchangeRate(Number((s as any).costExchangeRate));
+        if (Number((s as any).costExchangeRate) > 1) {
+          setFormExchangeRate(String(Number((s as any).costExchangeRate)));
         }
       }
     };
@@ -238,6 +266,10 @@ export const StockFormPage: React.FC = () => {
 
   const onSubmit = async (data: StockFormData) => {
     if (!companyId) return;
+    if (costCurrency === 'USD' && !(exchangeRateNum > 1)) {
+      showToast('Enter the exchange rate ($1 = ₹) for a USD cost', 'error');
+      return;
+    }
     const payload = {
       ...data,
       stockIdNumber: !isEdit && useManualId ? data.stockIdNumber : isEdit ? data.stockIdNumber : undefined,
@@ -245,7 +277,7 @@ export const StockFormPage: React.FC = () => {
       // The exchange rate on this screen used to be a preview only; it is now
       // stored so the packet can be valued in rupees without guesswork.
       costCurrency,
-      costExchangeRate: costCurrency === 'USD' ? formExchangeRate : 1,
+      costExchangeRate: costCurrency === 'USD' ? exchangeRateNum : 1,
     };
     const res = isEdit
       ? await updateStock({ id: Number(id), companyId, data: payload })
@@ -491,7 +523,19 @@ export const StockFormPage: React.FC = () => {
             <Input label="Length (mm)" type="number" step="0.01" {...register('lengthMm', { valueAsNumber: true })} />
             <Input label="Width (mm)" type="number" step="0.01" {...register('widthMm', { valueAsNumber: true })} />
             <Input label="Depth (mm)" type="number" step="0.01" {...register('depthMm', { valueAsNumber: true })} />
-            <Input label="Measurements (e.g. 6.50-6.52x4.00)" placeholder="6.50-6.52x4.00" {...register('measurements')} />
+            <Input
+              label="Measurements (e.g. 6.50-6.52x4.00)"
+              placeholder="6.50-6.52x4.00"
+              {...register('measurements', {
+                // Split into L / W / D as soon as the field is left, not only after save.
+                onBlur: (e) => {
+                  const synced = syncStockMeasurements({ measurements: e.target.value, shape: watch('shape') });
+                  if (synced.lengthMm != null && !(Number(watch('lengthMm')) > 0)) setValue('lengthMm', synced.lengthMm);
+                  if (synced.widthMm != null && !(Number(watch('widthMm')) > 0)) setValue('widthMm', synced.widthMm);
+                  if (synced.depthMm != null && !(Number(watch('depthMm')) > 0)) setValue('depthMm', synced.depthMm);
+                },
+              })}
+            />
             <Input label="Total Depth %" type="number" step="0.01" {...register('totalDepthPct', { valueAsNumber: true })} />
             <Input label="Table %" type="number" step="0.01" {...register('tablePct', { valueAsNumber: true })} />
           </div>
@@ -638,7 +682,12 @@ export const StockFormPage: React.FC = () => {
               options={[{ value: 'USD', label: 'USD ($)' }, { value: 'INR', label: 'INR (₹)' }]}
             />
             <Input label={`Cost per Carat (${costSymbol})`} type="number" step="0.01" {...register('costPerCarat', { valueAsNumber: true })} />
-            <Input label={`Total Cost (${costSymbol})`} type="number" step="0.01" {...register('totalCost', { valueAsNumber: true })} />
+            <Input
+              label={`Total Cost (${costSymbol})`}
+              type="number"
+              step="0.01"
+              {...register('totalCost', { valueAsNumber: true, onChange: (e) => onTotalCostChange(e.target.value) })}
+            />
           </div>
           <div style={grid3}>
             <Input label={`Target Sale Rate (${costSymbol}/ct) [Optional]`} type="number" step="0.01" placeholder={`Target asking price in ${costSymbol}`} {...register('targetSaleRate', { valueAsNumber: true })} />
@@ -648,31 +697,32 @@ export const StockFormPage: React.FC = () => {
           <div style={{ marginTop: '16px', background: 'var(--color-row-alt)', padding: '16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--color-border)', display: 'flex', gap: '24px', alignItems: 'center', flexWrap: 'wrap' }}>
             <div style={{ flex: '0 0 240px' }}>
               <Input
-                label="Exchange Rate ($1 = ₹)"
+                label="Exchange Rate ($1 = ₹) *"
                 type="number"
                 step="0.01"
                 value={formExchangeRate}
-                onChange={(e) => setFormExchangeRate(Number(e.target.value) || 0)}
+                placeholder="e.g. 84.00"
+                onChange={(e) => setFormExchangeRate(e.target.value)}
               />
             </div>
             <div style={{ display: 'flex', gap: '24px', flex: 1, flexWrap: 'wrap', paddingTop: '16px' }}>
               <div>
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>Cost in INR</span>
                 <span style={{ fontSize: '15px', fontWeight: 700, color: '#b45309' }}>
-                  ₹{((costPerCarat || 0) * formExchangeRate).toLocaleString('en-IN', { minimumFractionDigits: 2 })} / ct
+                  ₹{round2((costPerCarat || 0) * exchangeRateNum).toLocaleString('en-IN', { minimumFractionDigits: 2 })} / ct
                 </span>
               </div>
               <div>
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>Total Cost in INR</span>
                 <span style={{ fontSize: '15px', fontWeight: 700, color: '#b45309' }}>
-                  ₹{((watch('totalCost') || 0) * formExchangeRate).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                  ₹{round2((watch('totalCost') || 0) * exchangeRateNum).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                 </span>
               </div>
               {watch('targetSaleRate') ? (
                 <div>
                   <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>Target Rate in INR</span>
                   <span style={{ fontSize: '15px', fontWeight: 700, color: '#047857' }}>
-                    ₹{((watch('targetSaleRate') || 0) * formExchangeRate).toLocaleString('en-IN', { minimumFractionDigits: 2 })} / ct
+                    ₹{round2((watch('targetSaleRate') || 0) * exchangeRateNum).toLocaleString('en-IN', { minimumFractionDigits: 2 })} / ct
                   </span>
                 </div>
               ) : null}

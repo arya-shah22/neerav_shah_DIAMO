@@ -145,15 +145,15 @@ export const HealthDashboard: React.FC<HealthDashboardProps> = ({ companyId }) =
               </div>
               <div>
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>DATABASE NAME</span>
-                <span style={{ fontSize: '15px', fontWeight: 700, fontFamily: 'monospace' }}>{healthData.database.databaseName}</span>
+                <span style={{ fontSize: '15px', fontWeight: 700, fontFamily: 'monospace' }}>{healthData.database.databaseName ?? '—'}</span>
               </div>
               <div>
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>DATABASE SIZE</span>
-                <span style={{ fontSize: '18px', fontWeight: 700 }}>{healthData.database.dbSizeMb} MB</span>
+                <span style={{ fontSize: '18px', fontWeight: 700 }}>{healthData.database.dbSizeMb !== null && healthData.database.dbSizeMb !== undefined ? `${healthData.database.dbSizeMb} MB` : '—'}</span>
               </div>
               <div>
                 <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', display: 'block' }}>MYSQL VERSION</span>
-                <span style={{ fontSize: '14px', fontWeight: 600 }}>{healthData.database.mysqlVersion}</span>
+                <span style={{ fontSize: '14px', fontWeight: 600 }}>{healthData.database.mysqlVersion ?? '—'}</span>
               </div>
             </div>
           )}
@@ -178,7 +178,7 @@ export const HealthDashboard: React.FC<HealthDashboardProps> = ({ companyId }) =
             <Database size={16} /> Optimize Tables
           </Button>
           <Button variant="ghost" onClick={handleClearCache} loading={clearingCache} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', color: '#dc2626' }}>
-            <Trash2 size={16} /> Clear Cache
+            <Trash2 size={16} /> Clear App Cache
           </Button>
         </div>
 
@@ -202,10 +202,12 @@ export const HealthDashboard: React.FC<HealthDashboardProps> = ({ companyId }) =
               <span style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 700 }}>
                 <Cpu size={16} /> CPU Usage
               </span>
-              <span style={{ fontSize: '14px', fontWeight: 700, marginLeft: 'auto' }}>{healthData.system.cpuUsagePct}%</span>
+              <span style={{ fontSize: '14px', fontWeight: 700, marginLeft: 'auto' }}>
+                {healthData.system.cpuUsagePct !== null && healthData.system.cpuUsagePct !== undefined ? `${healthData.system.cpuUsagePct}%` : 'unknown'}
+              </span>
             </div>
             <div style={{ background: '#f1f5f9', height: '8px', borderRadius: '4px', overflow: 'hidden' }}>
-              <div style={{ background: '#0284c7', height: '100%', width: `${Math.min(100, healthData.system.cpuUsagePct)}%`, borderRadius: '4px' }}></div>
+              <div style={{ background: '#0284c7', height: '100%', width: `${Math.min(100, Number(healthData.system.cpuUsagePct) || 0)}%`, borderRadius: '4px' }}></div>
             </div>
           </div>
 
@@ -228,10 +230,21 @@ export const HealthDashboard: React.FC<HealthDashboardProps> = ({ companyId }) =
               <span style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 700 }}>
                 <Database size={16} /> Disk Storage
               </span>
-              <span style={{ fontSize: '14px', fontWeight: 700, marginLeft: 'auto' }}>{healthData.system.diskFreeGb} GB Free / {healthData.system.diskTotalGb} GB</span>
+              <span style={{ fontSize: '14px', fontWeight: 700, marginLeft: 'auto' }}>
+                {healthData.system.diskFreeGb !== null && healthData.system.diskTotalGb
+                  ? `${healthData.system.diskFreeGb} GB Free / ${healthData.system.diskTotalGb} GB${healthData.system.diskPath ? ` (${healthData.system.diskPath})` : ''}`
+                  : 'unknown'}
+              </span>
             </div>
             <div style={{ background: '#f1f5f9', height: '8px', borderRadius: '4px', overflow: 'hidden' }}>
-              <div style={{ background: '#10b981', height: '100%', width: `${((healthData.system.diskTotalGb - healthData.system.diskFreeGb) / healthData.system.diskTotalGb * 100)}%`, borderRadius: '4px' }}></div>
+              <div style={{
+                background: '#10b981',
+                height: '100%',
+                width: `${healthData.system.diskFreeGb !== null && healthData.system.diskTotalGb
+                  ? Math.min(100, Math.max(0, (healthData.system.diskTotalGb - healthData.system.diskFreeGb) / healthData.system.diskTotalGb * 100))
+                  : 0}%`,
+                borderRadius: '4px',
+              }}></div>
             </div>
           </div>
         </div>
@@ -250,7 +263,10 @@ export const HealthDashboard: React.FC<HealthDashboardProps> = ({ companyId }) =
             <ShieldCheck size={18} /> Diagnostic Wizard Audit Reports
           </h4>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            {diagResults.diagnostics.map((d: any, idx: number) => (
+            {[
+              ...(diagResults.integrity || []).map((c: any) => ({ check: c.test, status: c.status, details: c.message })),
+              ...(diagResults.diagnostics || []),
+            ].map((d: any, idx: number) => (
               <div key={idx} style={{
                 display: 'flex',
                 justifyContent: 'space-between',

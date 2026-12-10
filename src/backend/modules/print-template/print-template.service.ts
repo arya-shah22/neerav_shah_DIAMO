@@ -38,9 +38,7 @@ export class PrintTemplateService {
     layoutConfig: IPrintLayoutConfig,
     targetCompanyIds?: number[],
   ): Promise<{ message: string }> {
-    const companyIdsToUpdate = (targetCompanyIds && targetCompanyIds.length > 0)
-      ? Array.from(new Set(targetCompanyIds))
-      : [companyId];
+    const companyIdsToUpdate = this.resolveScope(companyId, targetCompanyIds);
 
     for (const cId of companyIdsToUpdate) {
       const existing = await this.prisma.printTemplate.findFirst({
@@ -95,11 +93,22 @@ export class PrintTemplateService {
   /**
    * Reset / delete the layout config for a specific voucher type.
    */
-  async resetTemplateConfig(companyId: number, voucherType: string): Promise<{ message: string }> {
+  async resetTemplateConfig(companyId: number, voucherType: string, targetCompanyIds?: number[]): Promise<{ message: string }> {
+    const companyIds = this.resolveScope(companyId, targetCompanyIds);
     await this.prisma.printTemplate.deleteMany({
-      where: { companyId, voucherType: voucherType as any },
+      where: { companyId: { in: companyIds }, voucherType: voucherType as any },
     });
-    return { message: 'Print template reset to factory defaults' };
+    return {
+      message: companyIds.length > 1
+        ? `Print template reset to factory defaults for ${companyIds.length} firms`
+        : 'Print template reset to factory defaults',
+    };
+  }
+
+  /** Firms an action applies to: the given targets (always including the current firm) or just the current firm. */
+  private resolveScope(companyId: number, targetCompanyIds?: number[]): number[] {
+    const ids = (targetCompanyIds && targetCompanyIds.length > 0) ? targetCompanyIds : [];
+    return Array.from(new Set([companyId, ...ids].map(Number).filter((id) => Number.isFinite(id) && id > 0)));
   }
 
   /**
@@ -110,34 +119,39 @@ export class PrintTemplateService {
     _sourceVoucherType: string,
     targetVoucherTypes: string[],
     layoutConfig: IPrintLayoutConfig,
+    targetCompanyIds?: number[],
   ): Promise<{ message: string; copiedCount: number }> {
-    for (const targetType of targetVoucherTypes) {
-      const existing = await this.prisma.printTemplate.findFirst({
-        where: { companyId, voucherType: targetType as any },
-      });
+    const companyIds = this.resolveScope(companyId, targetCompanyIds);
+    for (const cId of companyIds) {
+      for (const targetType of targetVoucherTypes) {
+        const existing = await this.prisma.printTemplate.findFirst({
+          where: { companyId: cId, voucherType: targetType as any },
+        });
 
-      if (existing) {
-        await this.prisma.printTemplate.update({
-          where: { id: existing.id },
-          data: { layoutConfig: layoutConfig as any },
-        });
-      } else {
-        await this.prisma.printTemplate.create({
-          data: {
-            companyId,
-            voucherType: targetType as any,
-            templateName: `${targetType} Template`,
-            isDefault: true,
-            layoutConfig: layoutConfig as any,
-            paperSize: 'A4',
-            orientation: 'portrait',
-          },
-        });
+        if (existing) {
+          await this.prisma.printTemplate.update({
+            where: { id: existing.id },
+            data: { layoutConfig: layoutConfig as any },
+          });
+        } else {
+          await this.prisma.printTemplate.create({
+            data: {
+              companyId: cId,
+              voucherType: targetType as any,
+              templateName: `${targetType} Template`,
+              isDefault: true,
+              layoutConfig: layoutConfig as any,
+              paperSize: 'A4',
+              orientation: 'portrait',
+            },
+          });
+        }
       }
     }
 
     return {
-      message: `Template layout copied to ${targetVoucherTypes.length} document type(s)`,
+      message: `Template layout copied to ${targetVoucherTypes.length} document type(s)` +
+        (companyIds.length > 1 ? ` in ${companyIds.length} firms` : ''),
       copiedCount: targetVoucherTypes.length,
     };
   }

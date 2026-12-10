@@ -147,6 +147,20 @@ export class StockConversionService {
       throw new BadRequestException('Consumed carats must be greater than 0');
     }
 
+    // Service qualities (job-work SAC lines) are not stock and cannot be produced (QLT-03).
+    const outputQualityIds = [...new Set(outputItems.map((item: any) => Number(item.qualityId)).filter((qid: number) => qid > 0))];
+    const outputQualities = await tx.quality.findMany({
+      where: { id: { in: outputQualityIds }, companyId, isDeleted: false },
+      select: { id: true, qualityName: true, isService: true },
+    });
+    for (const qid of outputQualityIds) {
+      const q = outputQualities.find((oq: any) => oq.id === qid);
+      if (!q) throw new BadRequestException('Invalid output quality selection');
+      if (q.isService) {
+        throw new BadRequestException(`"${q.qualityName}" is a service, not a stock quality, and cannot be an output`);
+      }
+    }
+
     const sourceCarats = Number(sourcePacket.caratWeight);
     const consumedCarats = isFullConsumption ? sourceCarats : Number(data.consumedCarats);
 
@@ -162,6 +176,26 @@ export class StockConversionService {
     const lossPercentage = consumedCarats > 0 ? (weightLoss / consumedCarats) * 100 : 0;
     const remainingCarats = sourceCarats - consumedCarats;
 
+    // Pieces leave the source together with the carats (CONV-05). Use the
+    // count the user gave; otherwise apportion by carats, keeping at least one
+    // piece on a packet that still has weight.
+    const sourcePieces = Number(sourcePacket.pieceCount) || 0;
+    let consumedPieces = sourcePieces;
+    if (!isFullConsumption) {
+      if (data.consumedPieces != null && data.consumedPieces !== '') {
+        consumedPieces = Number(data.consumedPieces);
+        if (!Number.isInteger(consumedPieces) || consumedPieces < 0 || consumedPieces > sourcePieces) {
+          throw new BadRequestException(`Consumed pieces must be a whole number between 0 and ${sourcePieces}`);
+        }
+      } else {
+        consumedPieces = sourceCarats > 0 ? Math.round(sourcePieces * (consumedCarats / sourceCarats)) : 0;
+      }
+      if (remainingCarats > 0.0001 && sourcePieces > 0 && sourcePieces - consumedPieces < 1) {
+        consumedPieces = sourcePieces - 1;
+      }
+    }
+    const remainingPieces = sourcePieces - consumedPieces;
+
     // --- Currency normalisation ---------------------------------------
     // Cost is kept in the base currency (INR) end to end. The form collects a
     // processing-cost currency and an output-rate currency but used to send
@@ -170,6 +204,10 @@ export class StockConversionService {
     const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
 
     const processingCurrency = data.processingCurrency === 'USD' ? 'USD' : 'INR';
+    // A USD amount converted at 1 books dollars as rupees (STK-02).
+    if (processingCurrency === 'USD' && processingCost > 0 && !(Number(data.processingExchangeRate) > 1)) {
+      throw new BadRequestException('Enter the USD to INR exchange rate for the processing cost');
+    }
     const processingExchangeRate =
       Number(data.processingExchangeRate) > 0 ? Number(data.processingExchangeRate) : 1;
     const processingCostInr = round2(
@@ -487,6 +525,7 @@ export class StockConversionService {
         where: { id: sourcePacketId },
         data: {
           caratWeight: remainingCarats,
+          pieceCount: remainingPieces,
           totalCost: newTotalCost,
           // Without this the base-currency mirror still reflects the whole
           // packet and valuation keeps counting the consumed carats.
@@ -503,10 +542,12 @@ export class StockConversionService {
           previousStatus: prevStatus,
           newStatus: StockStatus.AVAILABLE,
           carats: consumedCarats,
-          pieces: sourcePacket.pieceCount,
+          pieces: consumedPieces,
           sourceVoucherType: 'STOCK_CONVERSION',
           sourceVoucherId: conversion.id,
-          remarks: `Partially consumed in conversion ${conversionNumber}. Used: ${consumedCarats.toFixed(3)} ct, Remaining: ${remainingCarats.toFixed(3)} ct`,
+          // "Pieces used:" marks movements whose pieces were really deducted, so
+          // reversing restores them (older conversions never deducted pieces).
+          remarks: `Partially consumed in conversion ${conversionNumber}. Used: ${consumedCarats.toFixed(3)} ct, Remaining: ${remainingCarats.toFixed(3)} ct. Pieces used: ${consumedPieces}`,
         },
       });
     }
@@ -598,8 +639,18 @@ export class StockConversionService {
           data: { currentStatus: StockStatus.AVAILABLE },
         });
       } else {
-        // Restore consumed carats
+        // Restore consumed carats (and pieces, when this conversion deducted them)
         const restoredCarats = Number(sourcePacket.caratWeight) + Number(conversion.consumedCarats);
+        const partialMovement = await tx.stockMovement.findFirst({
+          where: {
+            stockPacketId: conversion.sourcePacketId,
+            sourceVoucherType: 'STOCK_CONVERSION',
+            sourceVoucherId: id,
+            remarks: { contains: 'Pieces used:' },
+          },
+          select: { pieces: true },
+        });
+        const restoredPieces = Number(sourcePacket.pieceCount) + (partialMovement ? Number(partialMovement.pieces) || 0 : 0);
         const costPerCarat = Number(sourcePacket.costPerCarat);
         const costPerCaratInr =
           sourcePacket.costPerCaratInr != null
@@ -610,6 +661,7 @@ export class StockConversionService {
           where: { id: conversion.sourcePacketId },
           data: {
             caratWeight: restoredCarats,
+            pieceCount: restoredPieces,
             totalCost: restoredCarats * costPerCarat,
             totalCostInr: Math.round(restoredCarats * costPerCaratInr * 100) / 100,
             currentStatus: StockStatus.AVAILABLE,

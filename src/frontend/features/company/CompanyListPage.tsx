@@ -2,12 +2,12 @@
 // DIAMO ERP — CompanyListPage UI Component
 // ═══════════════════════════════════════════════════════════════
 
-import React, { useEffect, useCallback } from 'react';
+import React, { useEffect, useCallback, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Plus, Edit2, Trash2, Building, CheckCircle } from 'lucide-react';
 import { useIpc } from '../../hooks/useIpc';
 import { DataGrid, Column } from '../../components/ui/DataGrid';
-import { Button, Badge, useToast } from '../../components/ui';
+import { Button, Badge, Input, Modal, useToast } from '../../components/ui';
 import { useCompanyStore } from '../../state/company-store';
 import { loadCompanyContext } from '../../services/company-context';
 import { ICompany } from './company.types';
@@ -37,16 +37,31 @@ export const CompanyListPage: React.FC = () => {
     refresh();
   }, [refresh]);
 
-  const handleDelete = async (id: number, name: string) => {
-    if (!confirm(`Permanently delete company "${name}"? All connected transactions, invoices, stock, accounts, and financial data for this company will be permanently erased. This cannot be undone.`)) return;
+  // CMP-03: deleting a company erases everything in it, so the company name must be typed.
+  const [deleteTarget, setDeleteTarget] = useState<{ id: number; name: string } | null>(null);
+  const [typedName, setTypedName] = useState('');
+  const [deleting, setDeleting] = useState(false);
 
-    const res = await deleteCompany(id);
-    if (res.success) {
-      showToast('Company and all connected records deleted successfully', 'success');
-      await refresh();
-      await loadCompanyContext();
-    } else {
-      showToast(res.error || 'Failed to delete company', 'error');
+  const handleDelete = (id: number, name: string) => {
+    setTypedName('');
+    setDeleteTarget({ id, name });
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget || typedName.trim() !== deleteTarget.name) return;
+    setDeleting(true);
+    try {
+      const res = await deleteCompany(deleteTarget.id);
+      if (res.success) {
+        showToast('Company and all connected records deleted successfully (a safety backup was taken first)', 'success');
+        setDeleteTarget(null);
+        await refresh();
+        await loadCompanyContext();
+      } else {
+        showToast(res.error || 'Failed to delete company', 'error');
+      }
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -197,6 +212,36 @@ export const CompanyListPage: React.FC = () => {
           }}
         />
       </div>
+      <Modal
+        isOpen={!!deleteTarget}
+        onClose={() => !deleting && setDeleteTarget(null)}
+        title="Delete company permanently"
+        size="sm"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setDeleteTarget(null)} disabled={deleting}>Cancel</Button>
+            <Button
+              variant="danger"
+              onClick={confirmDelete}
+              disabled={deleting || typedName.trim() !== (deleteTarget?.name ?? '')}
+            >
+              {deleting ? 'Deleting…' : 'Delete company'}
+            </Button>
+          </>
+        }
+      >
+        <p style={{ fontSize: 'var(--text-body)', marginBottom: 12 }}>
+          All transactions, invoices, stock, accounts and financial data of <strong>{deleteTarget?.name}</strong> will be permanently erased.
+          A full database backup is taken first. This cannot be undone.
+        </p>
+        <Input
+          label={`Type the company name to confirm`}
+          value={typedName}
+          onChange={(e) => setTypedName(e.target.value)}
+          placeholder={deleteTarget?.name}
+          autoFocus
+        />
+      </Modal>
     </div>
   );
 };

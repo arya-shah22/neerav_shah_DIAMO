@@ -65,23 +65,30 @@ export interface IDashboardKpiSummary {
     nonCertifiedCount: number;
     totalValuation: number;
   };
+  /** Taxable value (ex-GST) in INR, net of returns / notes dated today. */
   todaySales: {
     totalValue: number;
     invoiceCount: number;
+    noteCount?: number;
   };
   todayPurchases: {
     totalValue: number;
     billCount: number;
+    noteCount?: number;
   };
   todayCash: {
     receipts: number;
     payments: number;
+    /** Today's receipts minus today's payments. */
+    netFlow?: number;
+    /** Closing balance of the cash ledgers (not a flow). */
     netBalance: number;
     usdBalance?: number;
   };
   todayBank: {
     receipts: number;
     payments: number;
+    netFlow?: number;
     netBalance: number;
     usdBalance?: number;
   };
@@ -97,7 +104,8 @@ export interface IDashboardKpiSummary {
 export interface IBusinessAnalyticsData {
   monthlySalesTrend: { month: string; sales: number; invoices: number }[];
   monthlyPurchaseTrend: { month: string; purchases: number; bills: number }[];
-  monthlyProfitTrend: { month: string; grossRevenue: number; purchaseCost: number; grossProfit: number; marginPct: number }[];
+  /** grossProfit = grossRevenue (ex-GST sales) - costOfSales (cost of packets sold). */
+  monthlyProfitTrend: { month: string; grossRevenue: number; purchaseCost: number; costOfSales?: number; grossProfit: number; marginPct: number }[];
   stockAgingProfile: { range: string; carats: number; count: number; value: number }[];
   qualityWiseShare: { qualityName: string; carats: number; salesValue: number }[];
   topCustomers: { customerName: string; totalSpent: number; invoiceCount: number }[];

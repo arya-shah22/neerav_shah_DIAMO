@@ -81,9 +81,9 @@ export class LoanController {
     }
   }
 
-  async handlePreviewNumber(payload: { companyId: number; financialYearId: number }): Promise<IApiResponse> {
+  async handlePreviewNumber(payload: { companyId: number; financialYearId: number; loanDate?: string }): Promise<IApiResponse> {
     try {
-      const data = await this.loanService.previewVoucherNumber(payload.companyId, payload.financialYearId);
+      const data = await this.loanService.previewVoucherNumber(payload.companyId, payload.financialYearId, payload.loanDate);
       return { success: true, data };
     } catch (e: any) {
       return { success: false, error: e.message || 'Failed to preview loan number' };

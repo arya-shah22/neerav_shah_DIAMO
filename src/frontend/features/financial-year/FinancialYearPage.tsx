@@ -120,7 +120,8 @@ export const FinancialYearPage: React.FC = () => {
 
     if (res.success && res.data) {
       showToast('Financial year created successfully', 'success');
-      if (data.isActive) {
+      // FY-03: the backend activates the first FY automatically
+      if (data.isActive || (res.data as any).isActive) {
         setActiveFinancialYear(res.data);
       }
       const next = suggestFinancialYearDates(

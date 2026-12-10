@@ -59,9 +59,10 @@ export class PrintTemplateController {
   async handleResetTemplateConfig(payload: {
     companyId: number;
     voucherType: string;
+    targetCompanyIds?: number[];
   }): Promise<IApiResponse> {
     try {
-      const data = await this.service.resetTemplateConfig(payload.companyId, payload.voucherType);
+      const data = await this.service.resetTemplateConfig(payload.companyId, payload.voucherType, payload.targetCompanyIds);
       return { success: true, data };
     } catch (error) {
       return { success: false, error: formatApiError(error, 'Failed to reset print template config') };
@@ -73,6 +74,7 @@ export class PrintTemplateController {
     sourceVoucherType: string;
     targetVoucherTypes: string[];
     layoutConfig: IPrintLayoutConfig;
+    targetCompanyIds?: number[];
   }): Promise<IApiResponse> {
     try {
       const data = await this.service.copyTemplateConfig(
@@ -80,6 +82,7 @@ export class PrintTemplateController {
         payload.sourceVoucherType,
         payload.targetVoucherTypes,
         payload.layoutConfig,
+        payload.targetCompanyIds,
       );
       return { success: true, data };
     } catch (error) {

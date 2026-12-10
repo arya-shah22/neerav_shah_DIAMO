@@ -162,6 +162,7 @@ export class StockController {
     qualityId: number;
     rows: any[];
     userId?: number;
+    exchangeRate?: number;
   }): Promise<IApiResponse> {
     try {
       const result = await this.service.importCsv(
@@ -169,6 +170,7 @@ export class StockController {
         payload.qualityId,
         payload.rows,
         payload.userId,
+        payload.exchangeRate != null && Number(payload.exchangeRate) > 0 ? Number(payload.exchangeRate) : undefined,
       );
       return { success: true, data: result };
     } catch (error) {

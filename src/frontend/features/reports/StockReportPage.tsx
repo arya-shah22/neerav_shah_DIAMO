@@ -10,6 +10,7 @@ import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Input, Button } from '../../components/ui';
 import { DataGrid, Column } from '../../components/ui/DataGrid';
 import { getStockReportCSV } from '../../utils/reportExports';
+import { localDateInput } from '../../../shared/utils/formatters';
 
 interface IQuality {
   id: number;
@@ -68,7 +69,7 @@ export const StockReportPage: React.FC = () => {
   }, [activeDetailId, companyId, getStockDetail, getStockTimeline]);
 
   // Currency View Toggle
-  const [viewCurrency, setViewCurrency] = useState<'USD' | 'INR'>('USD');
+  const [viewCurrency, setViewCurrency] = useState<'USD' | 'INR'>('INR');
   const [exchangeRateInput, setExchangeRateInput] = useState<string>('83.25');
   const exchangeRate = Number(exchangeRateInput) || 1;
 
@@ -138,7 +139,7 @@ export const StockReportPage: React.FC = () => {
     setTimeout(async () => {
       try {
         const res = await window.api.invoke('system:print-to-pdf', {
-          filename: `Stock_Report_${new Date().toISOString().split('T')[0]}.pdf`
+          filename: `Stock_Report_${localDateInput()}.pdf`
         }) as any;
         if (res && !res.success && res.error !== 'Cancelled') {
           alert(res.error || 'Failed to export PDF');
@@ -159,7 +160,7 @@ export const StockReportPage: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute('download', `Stock_Report_${activeTab}_${new Date().toISOString().split('T')[0]}.csv`);
+    link.setAttribute('download', `Stock_Report_${activeTab}_${localDateInput()}.csv`);
     link.style.visibility = 'hidden';
     document.body.appendChild(link);
     link.click();
@@ -183,7 +184,7 @@ export const StockReportPage: React.FC = () => {
       header: `COST RATE (${viewCurrency === 'USD' ? '$/CT' : '₹/CT'})`, 
       align: 'right',
       render: (row) => {
-        const val = viewCurrency === 'USD' ? Number(row.costRate) : Number(row.costRate) * exchangeRate;
+        const val = viewCurrency === 'USD' ? Number(row.costRate) / exchangeRate : Number(row.costRate);
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
         return `${sym}${val.toLocaleString(loc, { minimumFractionDigits: 2 })}`;
@@ -194,7 +195,7 @@ export const StockReportPage: React.FC = () => {
       header: `VALUATION (${viewCurrency === 'USD' ? '$' : '₹'})`, 
       align: 'right',
       render: (row) => {
-        const val = viewCurrency === 'USD' ? Number(row.totalValue) : Number(row.totalValue) * exchangeRate;
+        const val = viewCurrency === 'USD' ? Number(row.totalValue) / exchangeRate : Number(row.totalValue);
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
         return (
@@ -237,7 +238,7 @@ export const StockReportPage: React.FC = () => {
       header: `AVERAGE RATE (${viewCurrency === 'USD' ? '$/CT' : '₹/CT'})`, 
       align: 'right',
       render: (row) => {
-        const val = viewCurrency === 'USD' ? Number(row.averageRate) : Number(row.averageRate) * exchangeRate;
+        const val = viewCurrency === 'USD' ? Number(row.averageRate) / exchangeRate : Number(row.averageRate);
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
         return `${sym}${val.toLocaleString(loc, { minimumFractionDigits: 2 })}`;
@@ -248,7 +249,7 @@ export const StockReportPage: React.FC = () => {
       header: `TOTAL VALUATION (${viewCurrency === 'USD' ? '$' : '₹'})`, 
       align: 'right',
       render: (row) => {
-        const val = viewCurrency === 'USD' ? Number(row.totalValue) : Number(row.totalValue) * exchangeRate;
+        const val = viewCurrency === 'USD' ? Number(row.totalValue) / exchangeRate : Number(row.totalValue);
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
         return (
@@ -285,7 +286,7 @@ export const StockReportPage: React.FC = () => {
       header: `COST RATE (${viewCurrency === 'USD' ? '$/CT' : '₹/CT'})`, 
       align: 'right',
       render: (row) => {
-        const val = viewCurrency === 'USD' ? Number(row.costRate) : Number(row.costRate) * exchangeRate;
+        const val = viewCurrency === 'USD' ? Number(row.costRate) / exchangeRate : Number(row.costRate);
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
         return `${sym}${val.toLocaleString(loc, { minimumFractionDigits: 2 })}`;
@@ -296,7 +297,7 @@ export const StockReportPage: React.FC = () => {
       header: `TOTAL COST (${viewCurrency === 'USD' ? '$' : '₹'})`, 
       align: 'right',
       render: (row) => {
-        const val = viewCurrency === 'USD' ? Number(row.totalValue) : Number(row.totalValue) * exchangeRate;
+        const val = viewCurrency === 'USD' ? Number(row.totalValue) / exchangeRate : Number(row.totalValue);
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
         return `${sym}${val.toLocaleString(loc, { minimumFractionDigits: 2 })}`;
@@ -309,7 +310,7 @@ export const StockReportPage: React.FC = () => {
       render: (row) => {
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
-        const mult = viewCurrency === 'USD' ? 1 : exchangeRate;
+        const mult = viewCurrency === 'USD' ? 1 / exchangeRate : 1;
 
         if (row.actualSaleRate != null) {
           return (
@@ -347,7 +348,7 @@ export const StockReportPage: React.FC = () => {
       render: (row) => {
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
-        const mult = viewCurrency === 'USD' ? 1 : exchangeRate;
+        const mult = viewCurrency === 'USD' ? 1 / exchangeRate : 1;
 
         const rate = row.actualSaleRate != null ? Number(row.actualSaleRate) : (row.targetSaleRate != null ? Number(row.targetSaleRate) : null);
         if (rate == null) return <span style={{ opacity: 0.5 }}>—</span>;
@@ -362,7 +363,7 @@ export const StockReportPage: React.FC = () => {
       render: (row) => {
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
-        const mult = viewCurrency === 'USD' ? 1 : exchangeRate;
+        const mult = viewCurrency === 'USD' ? 1 / exchangeRate : 1;
 
         const rate = row.actualSaleRate != null ? Number(row.actualSaleRate) : (row.targetSaleRate != null ? Number(row.targetSaleRate) : null);
         if (rate == null) return <span style={{ opacity: 0.5 }}>—</span>;
@@ -523,7 +524,7 @@ export const StockReportPage: React.FC = () => {
             {(() => {
               const sym = viewCurrency === 'USD' ? '$' : '₹';
               const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
-              const mult = viewCurrency === 'USD' ? 1 : exchangeRate;
+              const mult = viewCurrency === 'USD' ? 1 / exchangeRate : 1;
               const defaultItem = { count: 0, carats: 0, value: 0 };
               const sb = {
                 available: reportData.summary?.statusBreakdown?.available ?? defaultItem,
@@ -542,7 +543,7 @@ export const StockReportPage: React.FC = () => {
                     <strong>Total Packets:</strong> {reportData.summary.totalPackets} ({reportData.summary.totalCarats.toFixed(3)} Cts)
                   </div>
                   <div>
-                    <strong>Total Valuation:</strong> {sym}{((reportData.summary.totalValuation || reportData.summary.totalValue || 0) * mult).toLocaleString(loc, { minimumFractionDigits: 2 })}
+                    <strong>Stock On Hand Valuation (Available + Hold + Job Work):</strong> {sym}{((reportData.summary.activeValuation ?? 0) * mult).toLocaleString(loc, { minimumFractionDigits: 2 })}
                   </div>
                   <div>
                     <strong>Available Stock:</strong> {sb.available.count} Pkts ({sb.available.carats.toFixed(3)} Cts | {sym}{(sb.available.value * mult).toLocaleString(loc)})
@@ -587,7 +588,7 @@ export const StockReportPage: React.FC = () => {
                 {reportData.packets.map((p: any, idx: number) => {
                   const sym = viewCurrency === 'USD' ? '$' : '₹';
                   const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
-                  const mult = viewCurrency === 'USD' ? 1 : exchangeRate;
+                  const mult = viewCurrency === 'USD' ? 1 / exchangeRate : 1;
                   const rateVal = p.costRate * mult;
                   const totalVal = p.totalValue * mult;
                   return (
@@ -619,7 +620,7 @@ export const StockReportPage: React.FC = () => {
                 {reportData.qualityAggregates.map((q: any, idx: number) => {
                   const sym = viewCurrency === 'USD' ? '$' : '₹';
                   const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
-                  const mult = viewCurrency === 'USD' ? 1 : exchangeRate;
+                  const mult = viewCurrency === 'USD' ? 1 / exchangeRate : 1;
                   const avgVal = q.averageRate * mult;
                   const totalVal = q.totalValue * mult;
                   return (
@@ -698,7 +699,7 @@ export const StockReportPage: React.FC = () => {
       {reportData && (() => {
         const sym = viewCurrency === 'USD' ? '$' : '₹';
         const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
-        const mult = viewCurrency === 'USD' ? 1 : exchangeRate;
+        const mult = viewCurrency === 'USD' ? 1 / exchangeRate : 1;
         const defaultItem = { count: 0, carats: 0, value: 0 };
         const sb = {
           available: reportData.summary?.statusBreakdown?.available ?? defaultItem,
@@ -758,7 +759,7 @@ export const StockReportPage: React.FC = () => {
 
             {/* Card 3: Total Cumulative Valuation (All Stock) */}
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '8px', padding: '16px' }}>
-              <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 700, textTransform: 'uppercase' }}>Cumulative Valuation</span>
+              <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 700, textTransform: 'uppercase' }}>Cumulative Valuation (incl. Sold / Returned)</span>
               <div style={{ fontSize: '20px', fontWeight: 700, color: 'var(--color-text-primary)', marginTop: '4px' }}>
                 {sym}{cumVal.toLocaleString(loc, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </div>
@@ -1027,7 +1028,7 @@ export const StockReportPage: React.FC = () => {
               <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '8px', padding: '20px' }}>
                 <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)', fontWeight: 600, textTransform: 'uppercase' }}>Active Stock in Vault</span>
                 <div style={{ fontSize: '28px', fontWeight: 700, color: '#06b6d4', marginTop: '8px' }}>
-                  {((reportData.summary.statusBreakdown.available.value / (reportData.summary.totalValuation || 1)) * 100).toFixed(1)}%
+                  {((reportData.summary.statusBreakdown.available.value / (reportData.summary.activeValuation || 1)) * 100).toFixed(1)}%
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '8px', lineHeight: '1.4' }}>
                   Percentage of total diamond asset value that is currently available in-vault for immediate sales.
@@ -1096,11 +1097,11 @@ export const StockReportPage: React.FC = () => {
                       justifyContent: 'center',
                       alignItems: 'center',
                     }}>
-                      <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>TOTAL VALUE</span>
+                      <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 600 }}>ALL STATUSES</span>
                       <span style={{ fontSize: '13px', fontWeight: 800, color: 'var(--color-text-primary)', marginTop: '2px' }}>
                         {viewCurrency === 'USD'
-                          ? `$${(reportData.summary.totalValuation / 1000).toFixed(1)}K`
-                          : `₹${(reportData.summary.totalValuation * exchangeRate / 100000).toFixed(1)}L`}
+                          ? `$${(reportData.summary.totalValuation / exchangeRate / 1000).toFixed(1)}K`
+                          : `₹${(reportData.summary.totalValuation / 100000).toFixed(1)}L`}
                       </span>
                     </div>
                   </div>
@@ -1112,7 +1113,7 @@ export const StockReportPage: React.FC = () => {
                       { name: 'Job Work', color: 'var(--color-warning)', value: reportData.summary.statusBreakdown.jobWork.value, count: reportData.summary.statusBreakdown.jobWork.count },
                       { name: 'Sold', color: 'var(--color-success)', value: reportData.summary.statusBreakdown.sold.value, count: reportData.summary.statusBreakdown.sold.count },
                     ].map((item, idx) => {
-                      const val = viewCurrency === 'USD' ? item.value : item.value * exchangeRate;
+                      const val = viewCurrency === 'USD' ? item.value / exchangeRate : item.value;
                       const sym = viewCurrency === 'USD' ? '$' : '₹';
                       const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
                       return (
@@ -1146,7 +1147,7 @@ export const StockReportPage: React.FC = () => {
                     const ageingObj = reportData.summary?.ageing || {};
                     const data = ageingObj[bracket.key as keyof typeof ageingObj] || defaultAgeing;
                     const rawVal = data?.value || 0;
-                    const val = viewCurrency === 'USD' ? rawVal : rawVal * exchangeRate;
+                    const val = viewCurrency === 'USD' ? rawVal / exchangeRate : rawVal;
                     const sym = viewCurrency === 'USD' ? '$' : '₹';
                     
                     const maxVal = Math.max(
@@ -1197,7 +1198,7 @@ export const StockReportPage: React.FC = () => {
                 <h3 style={{ fontSize: '15px', fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: '20px' }}>Valuation by Diamond Shape</h3>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
                   {(reportData.summary.shapeConcentration || []).slice(0, 5).map((shape: any, idx: number) => {
-                    const val = viewCurrency === 'USD' ? shape.value : shape.value * exchangeRate;
+                    const val = viewCurrency === 'USD' ? shape.value / exchangeRate : shape.value;
                     const sym = viewCurrency === 'USD' ? '$' : '₹';
                     const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
                     return (
@@ -1227,7 +1228,7 @@ export const StockReportPage: React.FC = () => {
                 <h3 style={{ fontSize: '15px', fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: '20px' }}>Valuation by Clarity Grade</h3>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
                   {(reportData.summary.clarityConcentration || []).slice(0, 5).map((clarity: any, idx: number) => {
-                    const val = viewCurrency === 'USD' ? clarity.value : clarity.value * exchangeRate;
+                    const val = viewCurrency === 'USD' ? clarity.value / exchangeRate : clarity.value;
                     const sym = viewCurrency === 'USD' ? '$' : '₹';
                     const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
                     return (
@@ -1541,7 +1542,7 @@ export const StockReportPage: React.FC = () => {
                             {(() => {
                               const sym = viewCurrency === 'USD' ? '$' : '₹';
                               const loc = viewCurrency === 'USD' ? 'en-US' : 'en-IN';
-                              const mult = viewCurrency === 'USD' ? 1 : exchangeRate;
+                              const mult = viewCurrency === 'USD' ? 1 / exchangeRate : 1;
 
                               const roughDisp = roughCost != null ? roughCost * mult : null;
                               const jobDisp = jobWorkCost != null ? jobWorkCost * mult : null;

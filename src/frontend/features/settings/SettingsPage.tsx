@@ -4,10 +4,12 @@
 
 import React, { useState, useEffect } from 'react';
 import { Save, RefreshCw, Barcode, FileText, ShieldAlert, ArrowLeft, ChevronRight, Database, Sliders, ShieldCheck, History, Heart, KeyRound } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { useIpc } from '../../hooks/useIpc';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Button, Input, useToast } from '../../components/ui';
 import { useCompanyStore } from '../../state/company-store';
+import { useAuthStore } from '../../state/auth-store';
 import { PrintTemplateConfig } from './PrintTemplateConfig';
 import { BackupConfig } from './BackupConfig';
 import { PreferencesConfig } from './PreferencesConfig';
@@ -46,6 +48,8 @@ const VOUCHER_TYPES: VoucherTypeDefinition[] = [
 export const SettingsPage: React.FC = () => {
   const { companyId, isReady } = useActiveCompany();
   const { showToast } = useToast();
+  const navigate = useNavigate();
+  const isSuperAdmin = useAuthStore((s) => s.user?.isSuperAdmin);
   const activeFinancialYear = useCompanyStore((s) => s.activeFinancialYear);
 
   // settings sub-pages active tab
@@ -517,16 +521,50 @@ export const SettingsPage: React.FC = () => {
                 <KeyRound size={24} />
               </div>
               <div>
-                <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: '6px' }}>License & Activation</h3>
+                <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: '6px' }}>About & Version</h3>
                 <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
-                  Configure offline software license activation parameters, allocate profile limits, and view version release history.
+                  View the installed version, check for updates and read the release history.
                 </p>
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', fontWeight: 600, color: '#dc2626', alignSelf: 'flex-end' }}>
-              Licensing & Version <ChevronRight size={14} />
+              Version & Updates <ChevronRight size={14} />
             </div>
           </div>
+
+          {/* Card 9: Database & LAN connection (LAN-05) */}
+          {isSuperAdmin && (
+            <div
+              onClick={() => navigate('/settings/database')}
+              style={{
+                background: 'var(--color-surface)',
+                border: '1px solid var(--color-border)',
+                borderRadius: '12px',
+                padding: '24px',
+                cursor: 'pointer',
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                gap: '16px',
+                boxShadow: 'var(--shadow-sm)',
+              }}
+            >
+              <div style={{ display: 'flex', gap: '16px', alignItems: 'flex-start' }}>
+                <div style={{ background: '#eff6ff', padding: '12px', borderRadius: '8px', color: '#2563eb' }}>
+                  <Database size={24} />
+                </div>
+                <div>
+                  <h3 style={{ fontSize: '16px', fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: '6px' }}>Database & LAN Connection</h3>
+                  <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', lineHeight: 1.5 }}>
+                    See this PC's role, the Host IP and port, test the connection and change LAN settings.
+                  </p>
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', fontWeight: 600, color: '#2563eb', alignSelf: 'flex-end' }}>
+                Connection Settings <ChevronRight size={14} />
+              </div>
+            </div>
+          )}
 
         </div>
       </div>
@@ -674,7 +712,7 @@ export const SettingsPage: React.FC = () => {
           </Button>
           <div>
             <h1 style={{ fontSize: 'var(--text-title)', fontWeight: 700, color: 'var(--color-primary)' }}>
-              License Registration & Version Info
+              About & Version Info
             </h1>
             <p style={{ fontSize: 'var(--text-body)', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
               View application activation keys, resource constraints, systems load, and release notes history.
@@ -804,7 +842,8 @@ export const SettingsPage: React.FC = () => {
               </label>
               <Input
                 value={vSeparator}
-                onChange={(e) => setVSeparator(e.target.value)}
+                onChange={(e) => setVSeparator(e.target.value.slice(0, 3))}
+                maxLength={3}
                 placeholder="e.g. - or /"
               />
             </div>

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { useCompanyStore } from '../../state/company-store';
+import { useAuthStore } from '../../state/auth-store';
 import { Button, Input, Select, useToast } from '../../components/ui';
 import { ArrowLeft, CheckCircle2 } from 'lucide-react';
 import { invokeIpc } from '../../../shared/utils/ipc';
@@ -19,17 +20,25 @@ export const JobWorkFormPage: React.FC = () => {
   // Form State
   const [customerId, setCustomerId] = useState<string>('');
   const [subcontractorId, setSubcontractorId] = useState<string>('');
-  const [autoPacketId, setAutoPacketId] = useState<string>('JW-2627-000001');
+  // No dummy defaults (JW-03): numeric fields start empty; the ticket number comes from the
+  // numbering rule preview and the exchange rate from the latest saved rate.
+  const [autoPacketId, setAutoPacketId] = useState<string>('');
   const [isManualId, setIsManualId] = useState<boolean>(false);
   const [manualPacketId, setManualPacketId] = useState<string>('');
   const [serviceType, setServiceType] = useState<string>('DIAMOND_CONVERSION');
-  const [inwardRoughCarats, setInwardRoughCarats] = useState<number>(10);
+  const [inwardRoughCaratsText, setInwardRoughCaratsText] = useState<string>('');
   const [inwardPieceCount, setInwardPieceCount] = useState<number>(1);
-  const [clientBilledRate, setClientBilledRate] = useState<number>(100);
-  const [contractorExpenseRate, setContractorExpenseRate] = useState<number>(50);
+  const [clientBilledRateText, setClientBilledRateText] = useState<string>('');
+  const [contractorExpenseRateText, setContractorExpenseRateText] = useState<string>('');
   const [gstRate, setGstRate] = useState<number>(0);
   const [currency, setCurrency] = useState<'INR' | 'USD'>('INR');
-  const [exchangeRate, setExchangeRate] = useState<number>(83.50);
+  const [exchangeRateText, setExchangeRateText] = useState<string>('');
+  const userId = useAuthStore((s) => s.user?.id);
+
+  const inwardRoughCarats = parseFloat(inwardRoughCaratsText) || 0;
+  const clientBilledRate = parseFloat(clientBilledRateText) || 0;
+  const contractorExpenseRate = parseFloat(contractorExpenseRateText) || 0;
+  const exchangeRate = parseFloat(exchangeRateText) || 0;
 
   // Fetch party dropdowns and auto continuous preview ID
   useEffect(() => {
@@ -48,14 +57,22 @@ export const JobWorkFormPage: React.FC = () => {
           }
         }
 
-        // Preview next continuous packet/voucher ID using configured System Settings rule
-        const previewRes = await invokeIpc<string>('job:preview-number', {
-          companyId: companyId || 1,
-          financialYearId: activeFinancialYear?.id,
-          type: 'JOB_INCOME',
-        });
-        if (isMounted && previewRes?.success && previewRes.data) {
-          setAutoPacketId(previewRes.data);
+        // Preview next ticket number using the configured numbering rule
+        if (companyId) {
+          const previewRes = await invokeIpc<string>('job:preview-number', {
+            companyId,
+            financialYearId: activeFinancialYear?.id,
+            type: 'JOB_INCOME',
+          });
+          if (isMounted && previewRes?.success && previewRes.data) {
+            setAutoPacketId(previewRes.data);
+          }
+
+          const rateRes = await invokeIpc<any>('exchange-rate:latest', { companyId });
+          const latest = Number(rateRes?.data?.exchangeRate);
+          if (isMounted && rateRes?.success && latest > 0) {
+            setExchangeRateText(String(latest));
+          }
         }
       } catch (err) {
         console.error('Failed to fetch initial data for jobwork:', err);
@@ -86,12 +103,9 @@ export const JobWorkFormPage: React.FC = () => {
     };
   }, [companyId, activeFinancialYear?.id]);
 
-  // Derived effective Packet ID
-  const effectivePacketId = isManualId ? manualPacketId : autoPacketId;
-
   // Derived financial previews
-  const clientTotal = (inwardRoughCarats || 0) * (clientBilledRate || 0);
-  const contractorTotal = (inwardRoughCarats || 0) * (contractorExpenseRate || 0);
+  const clientTotal = Math.round(inwardRoughCarats * clientBilledRate * 100) / 100;
+  const contractorTotal = Math.round(inwardRoughCarats * contractorExpenseRate * 100) / 100;
   const netCommission = clientTotal - contractorTotal;
   const marginPct = clientTotal > 0 ? (netCommission / clientTotal) * 100 : 0;
 
@@ -105,6 +119,30 @@ export const JobWorkFormPage: React.FC = () => {
       showToast('Active company context required', 'error');
       return;
     }
+    if (!activeFinancialYear?.id) {
+      showToast('Select a financial year first', 'error');
+      return;
+    }
+    if (!subcontractorId) {
+      showToast('Please select the Factory / Subcontractor', 'error');
+      return;
+    }
+    if (!(inwardRoughCarats > 0)) {
+      showToast('Please enter the inward carats', 'error');
+      return;
+    }
+    if (!(clientBilledRate > 0)) {
+      showToast('Please enter the client billed rate', 'error');
+      return;
+    }
+    if (currency === 'USD' && !(exchangeRate > 0)) {
+      showToast('Please enter the exchange rate for a USD ticket', 'error');
+      return;
+    }
+    if (isManualId && !manualPacketId.trim()) {
+      showToast('Please enter the ticket number or untick Manual Edit', 'error');
+      return;
+    }
     setLoading(true);
     try {
       showToast('Issuing Job Work Ticket (Stage 1)...', 'info');
@@ -112,18 +150,21 @@ export const JobWorkFormPage: React.FC = () => {
       // Call backend via Electron IPC to save to MySQL
       const res = await invokeIpc<any>('job:create-unified', {
         companyId,
+        userId,
         data: {
+          financialYearId: activeFinancialYear.id,
           partyId: Number(customerId),
           subcontractorPartyId: Number(subcontractorId),
-          stockPacketId: effectivePacketId || undefined,
+          isManualBillNumber: isManualId,
+          billNumber: isManualId ? manualPacketId.trim() : undefined,
           serviceType,
-          inwardRoughCarats: Number(inwardRoughCarats),
+          inwardRoughCarats,
           inwardPieceCount: Number(inwardPieceCount),
-          clientBilledRate: Number(clientBilledRate),
-          contractorExpenseRate: Number(contractorExpenseRate),
+          clientBilledRate,
+          contractorExpenseRate,
           gstRate: Number(gstRate),
           transactionCurrency: currency,
-          exchangeRate: Number(exchangeRate),
+          exchangeRate: currency === 'USD' ? exchangeRate : null,
           voucherDate: new Date().toISOString(),
         },
       });
@@ -208,7 +249,7 @@ export const JobWorkFormPage: React.FC = () => {
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                 <label style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-primary)' }}>
-                  Stock / Packet ID *
+                  Ticket No. *
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', fontWeight: 600, color: isManualId ? '#2563eb' : 'var(--color-text-secondary)', cursor: 'pointer' }}>
                   <input
@@ -224,7 +265,7 @@ export const JobWorkFormPage: React.FC = () => {
               {isManualId ? (
                 <Input
                   type="text"
-                  placeholder="Enter Custom Lot / Packet ID..."
+                  placeholder="Enter ticket number..."
                   value={manualPacketId}
                   onChange={(e) => setManualPacketId(e.target.value)}
                   required
@@ -244,7 +285,7 @@ export const JobWorkFormPage: React.FC = () => {
                   fontWeight: 700,
                   color: '#0284c7',
                 }}>
-                  <span>{autoPacketId}</span>
+                  <span>{autoPacketId || '—'}</span>
                   <span style={{ fontSize: '10px', fontWeight: 700, background: '#e0f2fe', color: '#0369a1', padding: '2px 6px', borderRadius: '4px', textTransform: 'uppercase' }}>
                     AUTO
                   </span>
@@ -272,8 +313,9 @@ export const JobWorkFormPage: React.FC = () => {
               label="Inward Carats *"
               type="number"
               step="0.001"
-              value={inwardRoughCarats}
-              onChange={(e) => setInwardRoughCarats(Number(e.target.value) || 0)}
+              value={inwardRoughCaratsText}
+              placeholder="0.000"
+              onChange={(e) => setInwardRoughCaratsText(e.target.value)}
             />
 
             <Input
@@ -311,8 +353,9 @@ export const JobWorkFormPage: React.FC = () => {
                 label="Exchange Rate (₹/$1) *"
                 type="number"
                 step="0.01"
-                value={exchangeRate}
-                onChange={(e) => setExchangeRate(Number(e.target.value) || 83.50)}
+                value={exchangeRateText}
+                placeholder="Enter rate"
+                onChange={(e) => setExchangeRateText(e.target.value)}
               />
             )}
 
@@ -320,16 +363,18 @@ export const JobWorkFormPage: React.FC = () => {
               label={`Client Billed Rate (${currency === 'USD' ? '$/ct' : '₹/ct'}) *`}
               type="number"
               step="0.01"
-              value={clientBilledRate}
-              onChange={(e) => setClientBilledRate(Number(e.target.value) || 0)}
+              value={clientBilledRateText}
+              placeholder="0.00"
+              onChange={(e) => setClientBilledRateText(e.target.value)}
             />
 
             <Input
               label={`Contractor Expense Rate (${currency === 'USD' ? '$/ct' : '₹/ct'}) *`}
               type="number"
               step="0.01"
-              value={contractorExpenseRate}
-              onChange={(e) => setContractorExpenseRate(Number(e.target.value) || 0)}
+              value={contractorExpenseRateText}
+              placeholder="0.00"
+              onChange={(e) => setContractorExpenseRateText(e.target.value)}
             />
 
             <div>
@@ -359,10 +404,10 @@ export const JobWorkFormPage: React.FC = () => {
           <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', padding: '14px 18px', borderRadius: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <div style={{ fontSize: '12px', color: '#166534', fontWeight: 600 }}>
-                Gross Billed to Client: <strong>{currency === 'USD' ? '$' : '₹'}{clientTotal.toLocaleString('en-IN')}</strong> {currency === 'USD' && `(₹${(clientTotal * exchangeRate).toLocaleString('en-IN')})`} {gstRate > 0 && `(+ GST @ ${gstRate}%)`}
+                Gross Billed to Client: <strong>{currency === 'USD' ? '$' : '₹'}{clientTotal.toLocaleString('en-IN')}</strong> {currency === 'USD' && exchangeRate > 0 && `(₹${(Math.round(clientTotal * exchangeRate * 100) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`} {gstRate > 0 && `(+ GST @ ${gstRate}%)`}
               </div>
               <div style={{ fontSize: '12px', color: '#166534', fontWeight: 600 }}>
-                Gross Contractor Expense: <strong>{currency === 'USD' ? '$' : '₹'}{contractorTotal.toLocaleString('en-IN')}</strong> {currency === 'USD' && `(₹${(contractorTotal * exchangeRate).toLocaleString('en-IN')})`}
+                Gross Contractor Expense: <strong>{currency === 'USD' ? '$' : '₹'}{contractorTotal.toLocaleString('en-IN')}</strong> {currency === 'USD' && exchangeRate > 0 && `(₹${(Math.round(contractorTotal * exchangeRate * 100) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`}
               </div>
             </div>
 

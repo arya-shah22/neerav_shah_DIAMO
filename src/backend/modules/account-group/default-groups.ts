@@ -24,12 +24,19 @@ export const DEFAULT_ACCOUNT_GROUPS: DefaultGroupDef[] = [
   { groupName: 'Cash Accounts', nature: 'Assets', parentName: 'Current Assets', sortOrder: 21 },
   { groupName: 'Bank Accounts', nature: 'Assets', parentName: 'Current Assets', sortOrder: 22 },
   { groupName: 'Stock-in-Trade', nature: 'Assets', parentName: 'Current Assets', sortOrder: 23 },
+  { groupName: 'Loans & Advances (Asset)', nature: 'Assets', parentName: 'Current Assets', sortOrder: 24 },
 
   // Liabilities children
+  // GRP-01: Capital, Loans and Provisions groups
+  { groupName: 'Capital Account', nature: 'Liabilities', parentName: 'Liabilities', sortOrder: 25 },
+  { groupName: 'Loans (Liability)', nature: 'Liabilities', parentName: 'Liabilities', sortOrder: 26 },
+  { groupName: 'Secured Loans', nature: 'Liabilities', parentName: 'Loans (Liability)', sortOrder: 27 },
+  { groupName: 'Unsecured Loans', nature: 'Liabilities', parentName: 'Loans (Liability)', sortOrder: 28 },
   { groupName: 'Current Liabilities', nature: 'Liabilities', parentName: 'Liabilities', sortOrder: 30 },
   { groupName: 'Sundry Creditors', nature: 'Liabilities', parentName: 'Current Liabilities', sortOrder: 31 },
   { groupName: 'Duties & Taxes', nature: 'Liabilities', parentName: 'Current Liabilities', sortOrder: 32 },
   { groupName: 'Brokers', nature: 'Liabilities', parentName: 'Current Liabilities', sortOrder: 33 },
+  { groupName: 'Provisions', nature: 'Liabilities', parentName: 'Current Liabilities', sortOrder: 34 },
 
   // Income children
   { groupName: 'Direct Income', nature: 'Income', parentName: 'Income', sortOrder: 40 },

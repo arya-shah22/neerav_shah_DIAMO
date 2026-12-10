@@ -87,6 +87,15 @@ export const LoginPage: React.FC = () => {
 
   // Quick Reconnect state
   const [manualHostIp, setManualHostIp] = useState('');
+  // LAN-03: the MySQL port is part of the host address, never assume 3306
+  const [manualHostPort, setManualHostPort] = useState('3306');
+  // SEC-01: Client PCs log in to the Host's database with the Host's LAN login.
+  const [lanUser, setLanUser] = useState('diamo_lan');
+  const [lanPass, setLanPass] = useState('');
+  // UI-02: real build version from the main process
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  // LAN-01: the saved connection settings could not be read
+  const [configWarning, setConfigWarning] = useState<string | null>(null);
   const [discoveredHosts, setDiscoveredHosts] = useState<Array<{ hostname: string; ip: string; port: number }>>([]);
   const [scanningLan, setScanningLan] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
@@ -121,10 +130,12 @@ export const LoginPage: React.FC = () => {
         };
         setDbConfig(activeConfig);
         setManualHostIp(activeConfig.hostIp && activeConfig.hostIp !== '127.0.0.1' ? activeConfig.hostIp : '');
+        setManualHostPort(String(activeConfig.hostPort || 3306));
+        setConfigWarning(configRes?.warning || null);
 
         if (activeConfig.role === 'HOST') {
           // On Host PC, test localhost MySQL
-          const testRes = (await window.api.invoke('db:test-host', { hostIp: '127.0.0.1', hostPort: 3306 })) as any;
+          const testRes = (await window.api.invoke('db:test-host', { hostIp: '127.0.0.1', hostPort: activeConfig.hostPort || 3306 })) as any;
           if (testRes && testRes.success) {
             setConnectionStatus('CONNECTED');
           } else {
@@ -154,6 +165,21 @@ export const LoginPage: React.FC = () => {
     checkConnection();
   }, [checkConnection]);
 
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = (await window.api?.invoke('system:version')) as { app?: string } | undefined;
+        if (!cancelled && res?.app) setAppVersion(String(res.app).replace(/^v/, ''));
+      } catch {
+        // Leave the version out rather than showing one we cannot verify.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Quick LAN Discovery
   const handleScanLan = async () => {
     setScanningLan(true);
@@ -165,6 +191,7 @@ export const LoginPage: React.FC = () => {
         if (res && res.success && Array.isArray(res.data) && res.data.length > 0) {
           setDiscoveredHosts(res.data);
           setManualHostIp(res.data[0].ip);
+          setManualHostPort(String(res.data[0].port || 3306));
           setScanMessage(`Discovered ${res.data.length} Host PC(s) on your office network.`);
         } else {
           setScanMessage('No Host PC detected via broadcast. Enter Host IP manually below.');
@@ -185,19 +212,36 @@ export const LoginPage: React.FC = () => {
       return;
     }
 
+    const port = Number(manualHostPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      showToast('Please enter a valid port (1-65535)', 'error');
+      return;
+    }
+
     setSavingConfig(true);
     try {
       if (window.api && window.api.invoke) {
-        // Test connectivity first
-        const testRes = (await window.api.invoke('db:test-host', { hostIp: cleanIp, hostPort: 3306 })) as any;
+        // LAN-03: test first and keep the working settings if the new host cannot be reached
+        const testRes = (await window.api.invoke('db:test-host', { hostIp: cleanIp, hostPort: port })) as any;
         if (!testRes?.success) {
-          showToast(`Warning: Cannot reach ${cleanIp}. Saving configuration...`, 'error');
+          showToast(
+            `Cannot reach the database at ${cleanIp}:${port}. Settings were not changed. Check that the Host PC is on and the IP/port are correct.`,
+            'error',
+          );
+          return;
         }
 
+        if (!lanUser.trim() || !lanPass) {
+          showToast('Enter the LAN user and password shown on the Host PC (Settings → Database).', 'error');
+          return;
+        }
         const newConfig = {
           ...dbConfig,
           role: 'CLIENT' as const,
           hostIp: cleanIp,
+          hostPort: port,
+          dbUser: lanUser.trim(),
+          dbPass: lanPass,
           isConfigured: true,
         };
 
@@ -232,10 +276,19 @@ export const LoginPage: React.FC = () => {
           fullName: userData.fullName,
           role: userData.isSuperAdmin ? 'SUPER_ADMIN' : 'OPERATOR',
           isSuperAdmin: userData.isSuperAdmin,
+          designation: userData.designation ?? null,
         },
         sessionToken,
       );
-      await loadCompanyContext();
+      // USR-08: reopen the company this user last worked in (if still assigned)
+      let lastCompanyId: number | undefined;
+      try {
+        const saved = Number(localStorage.getItem(`diamo-last-company-${userData.id}`));
+        if (Number.isInteger(saved) && saved > 0) lastCompanyId = saved;
+      } catch {
+        // storage unavailable — fall back to the default company
+      }
+      await loadCompanyContext(lastCompanyId);
       showToast('Logged in successfully', 'success');
       const landingPage = localStorage.getItem('diamo_landing_page') || '/dashboard';
       navigate(landingPage);
@@ -399,7 +452,10 @@ export const LoginPage: React.FC = () => {
                   {discoveredHosts.map((h) => (
                     <div
                       key={`${h.ip}:${h.port}`}
-                      onClick={() => setManualHostIp(h.ip)}
+                      onClick={() => {
+                        setManualHostIp(h.ip);
+                        setManualHostPort(String(h.port || 3306));
+                      }}
                       style={{
                         padding: '10px 12px',
                         borderRadius: '8px',
@@ -437,8 +493,37 @@ export const LoginPage: React.FC = () => {
                   fontSize: 13,
                 }}
               />
+              <label style={{ fontSize: 12, fontWeight: 600, color: G.textMid }}>Database Port</label>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={manualHostPort}
+                onChange={(e) => setManualHostPort(e.target.value)}
+                placeholder="3306"
+                style={{
+                  ...inp,
+                  padding: '10px 12px',
+                  fontSize: 13,
+                }}
+              />
+              <label style={{ fontSize: 12, fontWeight: 600, color: G.textMid }}>LAN Database User</label>
+              <input
+                value={lanUser}
+                onChange={(e) => setLanUser(e.target.value)}
+                placeholder="diamo_lan"
+                style={{ ...inp, padding: '10px 12px', fontSize: 13 }}
+              />
+              <label style={{ fontSize: 12, fontWeight: 600, color: G.textMid }}>LAN Database Password</label>
+              <input
+                type="password"
+                value={lanPass}
+                onChange={(e) => setLanPass(e.target.value)}
+                placeholder="Shown on the Host PC under Settings → Database"
+                style={{ ...inp, padding: '10px 12px', fontSize: 13 }}
+              />
               <span style={{ fontSize: 11, color: G.textSub }}>
-                Current configured Host IP: <code style={{ fontWeight: 600 }}>{dbConfig.hostIp || '127.0.0.1'}</code>
+                Current configured Host: <code style={{ fontWeight: 600 }}>{dbConfig.hostIp || '127.0.0.1'}:{dbConfig.hostPort || 3306}</code>
               </span>
             </div>
 
@@ -674,6 +759,24 @@ export const LoginPage: React.FC = () => {
           </div>
         </div>
 
+        {configWarning && (
+          <div
+            role="alert"
+            style={{
+              marginBottom: 12,
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: '1px solid #F59E0B',
+              background: 'rgba(245, 158, 11, 0.12)',
+              color: '#FDE68A',
+              fontSize: 12,
+              fontFamily: font,
+            }}
+          >
+            {configWarning}
+          </div>
+        )}
+
         {/* Login Card */}
         <div
           className="animate-scale-in"
@@ -859,7 +962,7 @@ export const LoginPage: React.FC = () => {
             fontFamily: font,
           }}
         >
-          DIAMO ERP v1.0 · Offline &amp; Local Network Architecture
+          DIAMO ERP{appVersion ? ` v${appVersion}` : ''} · Offline &amp; Local Network Architecture
         </div>
       </div>
     </div>

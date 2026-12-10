@@ -51,8 +51,16 @@ export const useCompanyStore = create<CompanyState>()(
       activeFinancialYear: null,
       companies: [],
 
+      // A financial year belongs to one company: never keep the previous
+      // company's FY when the active company changes (CMP-04 / UI-01).
       setActiveCompany: (company) =>
-        set({ activeCompany: company }),
+        set((state) => ({
+          activeCompany: company,
+          activeFinancialYear:
+            state.activeFinancialYear && state.activeFinancialYear.companyId === company?.id
+              ? state.activeFinancialYear
+              : null,
+        })),
 
       setActiveFinancialYear: (fy) =>
         set({ activeFinancialYear: fy }),

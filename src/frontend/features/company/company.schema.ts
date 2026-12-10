@@ -3,9 +3,9 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { z } from 'zod';
+import { validateGstin } from '../../../shared/utils/gstin';
 
 const PAN_REGEX = /^[A-Z]{5}[0-9]{4}[A-Z]{1}$/;
-const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
 
 export const companySchema = z.object({
   companyName: z
@@ -30,10 +30,7 @@ export const companySchema = z.object({
     .nullable()
     .optional()
     .or(z.literal(''))
-    .refine((val) => !val || GSTIN_REGEX.test(val.toUpperCase()), {
-      message: 'Invalid Indian GSTIN format (e.g. 24ABCDE1234F1Z5)',
-    })
-    .transform((val) => (val ? val.toUpperCase() : null)),
+    .transform((val) => (val ? val.trim().toUpperCase() : null)),
   tanNumber: z
     .string()
     .max(10, { message: 'TAN number cannot exceed 10 characters' })
@@ -110,10 +107,12 @@ export const companySchema = z.object({
     .transform((val) => val || null),
   mobile: z
     .string()
-    .max(20)
     .nullable()
     .optional()
     .or(z.literal(''))
+    .refine((val) => !val || /^[6-9][0-9]{9}$/.test(val.replace(/[\s-]/g, '').replace(/^(\+91|91|0)(?=[0-9]{10}$)/, '')), {
+      message: 'Mobile number must be 10 digits',
+    })
     .transform((val) => val || null),
   phone: z
     .string()
@@ -175,6 +174,22 @@ export const companySchema = z.object({
     .optional()
     .or(z.literal(''))
     .transform((val) => val || null),
+});
+
+export const companySchemaChecked = companySchema.superRefine((data, ctx) => {
+  if (data.gstinNumber) {
+    const error = validateGstin(data.gstinNumber, data.panNumber);
+    if (error) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['gstinNumber'], message: error });
+    const st = String(data.stateCode ?? '').trim();
+    const g = data.gstinNumber.trim().toUpperCase();
+    if (!error && /^[0-9]{2}$/.test(st) && g.slice(0, 2) !== st) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['gstinNumber'],
+        message: `GSTIN state code ${g.slice(0, 2)} does not match the selected State (${st})`,
+      });
+    }
+  }
 });
 
 export type CompanyFormData = z.infer<typeof companySchema>;

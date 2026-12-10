@@ -179,6 +179,36 @@ export const CSV_HEADER_ALIASES: Record<string, string> = {
   'pricect': 'costPerCarat',
   'ratect': 'costPerCarat',
   'ct': 'costPerCarat',
+  'cost': 'costPerCarat',
+  'cost ct': 'costPerCarat',
+  'costct': 'costPerCarat',
+
+  // ── Cost Currency / Exchange Rate ─────────────────
+  // The currency is part of the cost; without it a $ rate was saved as ₹.
+  'currency': 'costCurrency',
+  'cost currency': 'costCurrency',
+  'costcurrency': 'costCurrency',
+  'ccy': 'costCurrency',
+  'exchange rate': 'costExchangeRate',
+  'exchangerate': 'costExchangeRate',
+  'exchange rate inr': 'costExchangeRate',
+  'fx rate': 'costExchangeRate',
+  'fxrate': 'costExchangeRate',
+  'conversion rate': 'costExchangeRate',
+  'cost exchange rate': 'costExchangeRate',
+  'costexchangerate': 'costExchangeRate',
+
+  // ── Quality (Quality master name) ─────────────────
+  'quality': 'qualityName',
+  'quality name': 'qualityName',
+  'qualityname': 'qualityName',
+
+  // ── Registration Date ─────────────────────────────
+  'registration date': 'registrationDate',
+  'registrationdate': 'registrationDate',
+  'reg date': 'registrationDate',
+  'purchase date': 'registrationDate',
+  'date': 'registrationDate',
 
   // ── Total Cost ────────────────────────────────────
   'total cost': 'totalCost',
@@ -198,6 +228,9 @@ export const CSV_HEADER_ALIASES: Record<string, string> = {
   'targetrate': 'targetSaleRate',
   'asking price': 'targetSaleRate',
   'askingprice': 'targetSaleRate',
+  'target sale rate currency': 'targetSaleRateCurrency',
+  'targetsaleratecurrency': 'targetSaleRateCurrency',
+  'target currency': 'targetSaleRateCurrency',
 
   // ═══════════════ EXTENDED FIELDS ══════════════════
 

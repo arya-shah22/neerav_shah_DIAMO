@@ -23,31 +23,24 @@ export const Gstr2ReconciliationPage: React.FC = () => {
   const fyStart = now.getMonth() >= 3
     ? `${now.getFullYear()}-04-01`
     : `${now.getFullYear() - 1}-04-01`;
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
   const [startDate, setStartDate] = useState(fyStart);
   const [endDate, setEndDate] = useState(todayStr);
   const [activeTab, setActiveTab] = useState<Gstr2Tab>('RECONCILE');
   const [showPrintPreview, setShowPrintPreview] = useState(false);
   
-  // GSTR-2B Data state
-  const [gstr2bList, setGstr2bList] = useState<any[]>(() => {
-    const saved = localStorage.getItem('diamo_gstr2b_list');
-    try {
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
-  const [uploadFileName, setUploadFileName] = useState<string>(() => {
-    return localStorage.getItem('diamo_gstr2b_filename') || '';
-  });
+  // GSTR-2B Data state. The upload is stored per company and return period
+  // (MMYYYY) in the database, never in shared browser storage (G2B-05).
+  const [gstr2bList, setGstr2bList] = useState<any[]>([]);
+  const [uploadFileName, setUploadFileName] = useState<string>('');
+  const [uploadError, setUploadError] = useState<string>('');
 
-  // Sync uploaded file state with localStorage
-  useEffect(() => {
-    localStorage.setItem('diamo_gstr2b_list', JSON.stringify(gstr2bList));
-    localStorage.setItem('diamo_gstr2b_filename', uploadFileName);
-  }, [gstr2bList, uploadFileName]);
+  // The return period being reconciled: the month of the "to" date.
+  const returnPeriod = useMemo(() => {
+    const [y, m] = endDate.split('-');
+    return y && m ? `${m}${y}` : '';
+  }, [endDate]);
 
   // IPC Hooks
   const { data: registersData, loading: regLoading, invoke: getGstRegisters } = useIpc<any>('report:gst-registers');
@@ -85,6 +78,21 @@ export const Gstr2ReconciliationPage: React.FC = () => {
       }
     }, 500);
   };
+
+  // Load the 2B saved for this company and return period.
+  useEffect(() => {
+    let cancelled = false;
+    setGstr2bList([]);
+    setUploadFileName('');
+    setUploadError('');
+    if (!companyId || !returnPeriod) return;
+    window.api.invoke('report:gstr2b-get', { companyId, period: returnPeriod }).then((res: any) => {
+      if (cancelled || !res?.success || !res.data) return;
+      setGstr2bList(Array.isArray(res.data.rows) ? res.data.rows : []);
+      setUploadFileName(res.data.fileName || `GSTR-2B ${returnPeriod}`);
+    }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [companyId, returnPeriod]);
 
   // Run reconciliation whenever date filters, company, or uploaded list changes
   useEffect(() => {
@@ -140,11 +148,13 @@ export const Gstr2ReconciliationPage: React.FC = () => {
     downloadAnchor.remove();
   };
 
-  const handleClearFile = () => {
+  const handleClearFile = async () => {
+    if (companyId && returnPeriod) {
+      await window.api.invoke('report:gstr2b-delete', { companyId, period: returnPeriod });
+    }
     setGstr2bList([]);
     setUploadFileName('');
-    localStorage.removeItem('diamo_gstr2b_list');
-    localStorage.removeItem('diamo_gstr2b_filename');
+    setUploadError('');
   };
 
   // Robust CSV line parser handling quotes and commas
@@ -167,21 +177,104 @@ export const Gstr2ReconciliationPage: React.FC = () => {
     return cells;
   };
 
+  // dd-mm-yyyy (portal) or yyyy-mm-dd -> yyyy-mm-dd
+  const toIsoDate = (v: any): string => {
+    const t = String(v || '').trim();
+    const m = t.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+    if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+    return /^\d{4}-\d{2}-\d{2}/.test(t) ? t.slice(0, 10) : '';
+  };
+
+  // Keeps the minus sign: "-750" and "(750)" are negative.
+  const parseSigned = (raw: any): number => {
+    const t = String(raw ?? '').trim();
+    if (!t) return 0;
+    const neg = /^\(.*\)$/.test(t) || /^[^0-9]*-/.test(t);
+    const n = Number(t.replace(/[^0-9.]/g, '')) || 0;
+    return neg ? -n : n;
+  };
+
+  const buildRow = (o: {
+    ctin: string; tradeName?: string; inum: string; dt: string; val: number; txval: number;
+    igst: number; cgst: number; sgst: number; cess: number; isNote: boolean;
+  }) => ({
+    partyGstin: o.ctin,
+    gstin: o.ctin,
+    ctin: o.ctin,
+    partyName: o.tradeName || '',
+    billNo: o.inum,
+    invoiceNumber: o.inum,
+    inum: o.inum,
+    invoiceDate: toIsoDate(o.dt),
+    idt: o.dt,
+    val: o.val,
+    portalTaxable: o.txval,
+    taxableValue: o.txval,
+    txval: o.txval,
+    portalTax: o.igst + o.cgst + o.sgst,
+    igst: o.igst,
+    cgst: o.cgst,
+    sgst: o.sgst,
+    iamt: o.igst,
+    camt: o.cgst,
+    samt: o.sgst,
+    csamt: o.cess,
+    docType: o.isNote ? 'CN' : 'INV',
+  });
+
+  // Sum every item line of a portal document (2B uses items[], the offline tool itms[].itm_det).
+  const sumLines = (doc: any) => {
+    const lines: any[] = Array.isArray(doc.items)
+      ? doc.items
+      : Array.isArray(doc.itms)
+        ? doc.itms.map((i: any) => i.itm_det || i)
+        : [doc];
+    const t = { txval: 0, igst: 0, cgst: 0, sgst: 0, cess: 0 };
+    for (const l of lines) {
+      t.txval += Number(l.txval ?? 0);
+      t.igst += Number(l.igst ?? l.iamt ?? 0);
+      t.cgst += Number(l.cgst ?? l.camt ?? 0);
+      t.sgst += Number(l.sgst ?? l.samt ?? 0);
+      t.cess += Number(l.cess ?? l.csamt ?? 0);
+    }
+    return t;
+  };
+
+  const loadRows = async (rows: any[], fileName: string, period: string, recipientGstin: string) => {
+    if (!companyId) return;
+    const res: any = await window.api.invoke('report:gstr2b-save', { companyId, period, fileName, recipientGstin, rows });
+    if (!res?.success) {
+      setUploadError(String(res?.error || 'Could not save the GSTR-2B file.'));
+      return;
+    }
+    setUploadError('');
+    setUploadFileName(fileName);
+    setGstr2bList(rows);
+    // Reconcile the month the file belongs to.
+    const mm = period.slice(0, 2);
+    const yy = period.slice(2);
+    const last = new Date(Number(yy), Number(mm), 0).getDate();
+    setStartDate(`${yy}-${mm}-01`);
+    setEndDate(`${yy}-${mm}-${String(last).padStart(2, '0')}`);
+  };
+
   // Handle portal GSTR-2B JSON or CSV file upload
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
     if (!file) return;
+    setUploadError('');
 
-    setUploadFileName(file.name);
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
         const text = event.target?.result as string;
-        
+        const fallbackPeriod = returnPeriod;
+
         if (file.name.toLowerCase().endsWith('.csv')) {
           const rawLines = text.split(/\r?\n/).filter(line => line.trim().length > 0);
-          if (rawLines.length < 2) throw new Error('Empty CSV file');
-          
+          if (rawLines.length < 2) throw new Error('The CSV file is empty.');
+
           const headers = parseCsvLine(rawLines[0]).map(h => h.toLowerCase());
           const ctinIdx = headers.findIndex(h => h.includes('gstin') || h.includes('supplier') || h.includes('party'));
           const inumIdx = headers.findIndex(h => h.includes('invoice') || h.includes('bill') || h.includes('inum') || h.includes('number') || h.includes('no'));
@@ -192,98 +285,71 @@ export const Gstr2ReconciliationPage: React.FC = () => {
           const camtIdx = headers.findIndex(h => h.includes('cgst') || h.includes('central'));
           const samtIdx = headers.findIndex(h => h.includes('sgst') || h.includes('state'));
 
-          const invoices: any[] = [];
+          const rows: any[] = [];
           for (let i = 1; i < rawLines.length; i++) {
             const row = parseCsvLine(rawLines[i]);
             if (row.length < 2) continue;
-
             const ctin = ctinIdx !== -1 ? row[ctinIdx] : '';
             const inum = inumIdx !== -1 ? row[inumIdx] : (row[1] || '');
             const idt = idtIdx !== -1 ? row[idtIdx] : '';
-            const valStr = valIdx !== -1 ? row[valIdx] : '0';
-            const val = Number(valStr.replace(/[^0-9.]/g, '')) || 0;
-            const txvalStr = txvalIdx !== -1 ? row[txvalIdx] : valStr;
-            const txval = Number(txvalStr.replace(/[^0-9.]/g, '')) || val;
-            const iamt = iamtIdx !== -1 ? (Number(row[iamtIdx].replace(/[^0-9.]/g, '')) || 0) : 0;
-            const camt = camtIdx !== -1 ? (Number(row[camtIdx].replace(/[^0-9.]/g, '')) || 0) : 0;
-            const samt = samtIdx !== -1 ? (Number(row[samtIdx].replace(/[^0-9.]/g, '')) || 0) : 0;
-
+            const val = valIdx !== -1 ? parseSigned(row[valIdx]) : 0;
+            const txval = txvalIdx !== -1 ? parseSigned(row[txvalIdx]) : val;
+            const igst = iamtIdx !== -1 ? parseSigned(row[iamtIdx]) : 0;
+            const cgst = camtIdx !== -1 ? parseSigned(row[camtIdx]) : 0;
+            const sgst = samtIdx !== -1 ? parseSigned(row[samtIdx]) : 0;
             if (!inum && !ctin && txval === 0) continue;
-
-            invoices.push({
-              partyGstin: ctin,
-              gstin: ctin,
-              ctin,
-              billNo: inum,
-              invoiceNumber: inum,
-              inum,
-              idt,
-              val,
-              portalTaxable: txval,
-              taxableValue: txval,
-              txval,
-              portalTax: iamt + camt + samt,
-              igst: iamt,
-              cgst: camt,
-              sgst: samt,
-              iamt,
-              camt,
-              samt,
-              csamt: 0
-            });
+            rows.push(buildRow({ ctin: ctin.trim().toUpperCase(), inum, dt: idt, val, txval, igst, cgst, sgst, cess: 0, isNote: txval < 0 || igst + cgst + sgst < 0 }));
           }
-          setGstr2bList(invoices);
+          if (rows.length === 0) throw new Error('No invoice rows were found in the CSV file.');
+          await loadRows(rows, file.name, fallbackPeriod, '');
           return;
         }
 
         const json = JSON.parse(text);
-        const b2bInvoices = json.b2b || json.data?.b2b || json.docdata?.b2b || json.b2ba || [];
-        
-        const invoices: any[] = [];
-        if (Array.isArray(b2bInvoices) && b2bInvoices.length > 0) {
-          b2bInvoices.forEach((b2bItem: any) => {
-            const ctin = b2bItem.ctin || b2bItem.gstin || '';
-            const invList = b2bItem.inv || b2bItem.invoices || [];
-            invList.forEach((inv: any) => {
-              const txval = inv.itms?.[0]?.itm_det?.txval ?? inv.txval ?? inv.val;
-              const iamt = inv.itms?.[0]?.itm_det?.iamt ?? inv.iamt ?? 0;
-              const camt = inv.itms?.[0]?.itm_det?.camt ?? inv.camt ?? 0;
-              const samt = inv.itms?.[0]?.itm_det?.samt ?? inv.samt ?? 0;
-              const csamt = inv.itms?.[0]?.itm_det?.csamt ?? inv.csamt ?? 0;
+        const root = json?.data?.docdata ? json.data : json?.docdata ? json : json?.data ?? json;
+        const docdata = root?.docdata || root;
+        const recipientGstin = String(root?.gstin || json?.gstin || '').trim().toUpperCase();
+        const rtn = String(root?.rtnprd || json?.rtnprd || '').trim();
+        const period = /^\d{6}$/.test(rtn) ? rtn : fallbackPeriod;
 
-              invoices.push({
-                partyGstin: ctin,
-                gstin: ctin,
-                ctin,
-                billNo: inv.inum,
-                invoiceNumber: inv.inum,
-                inum: inv.inum,
-                idt: inv.idt,
-                val: inv.val,
-                portalTaxable: txval,
-                taxableValue: txval,
-                txval,
-                portalTax: iamt + camt + samt,
-                igst: iamt,
-                cgst: camt,
-                sgst: samt,
-                iamt,
-                camt,
-                samt,
-                csamt
-              });
-            });
-          });
+        const rows: any[] = [];
+        const b2b: any[] = Array.isArray(docdata?.b2b) ? docdata.b2b : Array.isArray(json?.b2b) ? json.b2b : [];
+        for (const sup of b2b) {
+          const ctin = String(sup.ctin || sup.gstin || '').trim().toUpperCase();
+          for (const inv of sup.inv || sup.invoices || []) {
+            const t = sumLines(inv);
+            rows.push(buildRow({
+              ctin, tradeName: sup.trdnm, inum: String(inv.inum || ''), dt: inv.dt || inv.idt,
+              val: Number(inv.val || 0), ...t, isNote: false,
+            }));
+          }
+        }
+        // Credit / debit notes: a credit note reduces ITC, so it keeps its minus sign (G2B-03).
+        const cdnr: any[] = Array.isArray(docdata?.cdnr) ? docdata.cdnr : [];
+        for (const sup of cdnr) {
+          const ctin = String(sup.ctin || sup.gstin || '').trim().toUpperCase();
+          for (const nt of sup.nt || sup.notes || []) {
+            const t = sumLines(nt);
+            const sign = String(nt.typ || nt.ntty || 'C').toUpperCase().startsWith('D') ? 1 : -1;
+            rows.push(buildRow({
+              ctin, tradeName: sup.trdnm, inum: String(nt.ntnum || nt.nt_num || ''), dt: nt.dt || nt.nt_dt,
+              val: sign * Math.abs(Number(nt.val || 0)),
+              txval: sign * Math.abs(t.txval), igst: sign * Math.abs(t.igst), cgst: sign * Math.abs(t.cgst),
+              sgst: sign * Math.abs(t.sgst), cess: sign * Math.abs(t.cess), isNote: sign < 0,
+            }));
+          }
         }
 
-        if (invoices.length === 0 && Array.isArray(json)) {
-          setGstr2bList(json);
-        } else {
-          setGstr2bList(invoices);
+        if (rows.length === 0 && Array.isArray(json)) {
+          await loadRows(json, file.name, fallbackPeriod, '');
+          return;
         }
-      } catch (err) {
-        alert('Invalid GSTR-2B JSON/CSV file structure. Ensure you are uploading a valid GST return payload.');
-        setUploadFileName('');
+        if (rows.length === 0) throw new Error('No B2B invoices or credit notes were found in this file.');
+        await loadRows(rows, file.name, period, recipientGstin);
+      } catch (err: any) {
+        setUploadError(err instanceof SyntaxError ? 'This is not a valid GSTR-2B JSON/CSV file.' : (err?.message || 'This is not a valid GSTR-2B JSON/CSV file.'));
+      } finally {
+        input.value = '';
       }
     };
     reader.readAsText(file);
@@ -391,7 +457,7 @@ export const Gstr2ReconciliationPage: React.FC = () => {
       header: 'ACTION',
       align: 'center',
       render: (row) => {
-        if (row.status === 'NOT_IN_BOOKS') {
+        if (row.status === 'NOT_IN_BOOKS' && !row.isNote) {
           return (
             <Button
               variant="primary"
@@ -401,6 +467,10 @@ export const Gstr2ReconciliationPage: React.FC = () => {
                   prefill: {
                     supplierGstin: row.partyGstin,
                     billNumber: row.billNo,
+                    // Date and currency of the 2B document, not today / USD (G2B-06).
+                    invoiceDate: row.billDate || undefined,
+                    transactionCurrency: 'INR',
+                    exchangeRate: 1,
                     totalGrossAmount: row.portalTaxable,
                     totalTax: row.portalTax
                   }
@@ -772,7 +842,8 @@ export const Gstr2ReconciliationPage: React.FC = () => {
                     Active File: {uploadFileName}
                   </h4>
                   <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
-                    {gstr2bList.length} records successfully loaded and matched.
+                    {gstr2bList.length} records loaded for {returnPeriod.slice(0, 2)}/{returnPeriod.slice(2)}
+                    {recData?.summary ? `: ${recData.summary.matchedCount ?? 0} matched, ${recData.summary.mismatchCount ?? 0} mismatched, ${recData.summary.notInBooksCount ?? 0} not in books.` : '.'}
                   </p>
                 </div>
               </div>
@@ -804,6 +875,17 @@ export const Gstr2ReconciliationPage: React.FC = () => {
           )}
 
 
+
+          {(recData?.summary?.excludedUnregistered ?? 0) > 0 && (
+            <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+              {recData.summary.excludedUnregistered} purchase bill(s) from unregistered or overseas suppliers are not part of GSTR-2B and are left out of this reconciliation.
+            </p>
+          )}
+          {uploadError && (
+            <div style={{ background: 'var(--color-error-light)', color: 'var(--color-error)', border: '1px solid var(--color-error)', borderRadius: '8px', padding: '10px 14px', fontSize: '13px', fontWeight: 600 }}>
+              {uploadError}
+            </div>
+          )}
 
           {/* Reconciliation Summary Cards */}
           {gstr2bList.length > 0 && (

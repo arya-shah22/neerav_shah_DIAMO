@@ -10,6 +10,18 @@ import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Input, Button } from '../../components/ui';
 import { getFundFlowCSV } from '../../utils/reportExports';
 
+/** Today's date in local time (not UTC), as YYYY-MM-DD. */
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+/** YYYY-MM-DD → DD/MM/YYYY without any time-zone shift. */
+const fmtDay = (s?: string | null) => {
+  const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})/.exec(String(s || ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : (s || '—');
+};
+
 export const FundFlowPage: React.FC = () => {
   const { activeCompany, companyId, isReady } = useActiveCompany();
 
@@ -21,7 +33,7 @@ export const FundFlowPage: React.FC = () => {
   };
 
   const [startDate, setStartDate] = useState(getDefaultStartDate());
-  const [endDate, setEndDate] = useState(new Date().toISOString().split('T')[0]);
+  const [endDate, setEndDate] = useState(localToday());
   const [showPrintPreview, setShowPrintPreview] = useState(false);
 
   // IPC Hook
@@ -158,7 +170,7 @@ export const FundFlowPage: React.FC = () => {
             </p>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '16px', fontSize: '13px', fontWeight: 600 }}>
               <span style={{ color: 'var(--color-primary)' }}>FUND FLOW STATEMENT</span>
-              <span>PERIOD: {startDate || 'Inception'} TO {endDate || 'TODAY'}</span>
+              <span>PERIOD: {startDate ? fmtDay(startDate) : 'Start of FY'} TO {endDate ? fmtDay(endDate) : 'TODAY'}</span>
             </div>
           </div>
 
@@ -268,7 +280,7 @@ export const FundFlowPage: React.FC = () => {
           <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)' }}>To:</span>
           <Input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} style={{ width: '160px' }} />
         </div>
-        <Button variant="ghost" onClick={() => { setStartDate(''); setEndDate(new Date().toISOString().split('T')[0]); }} style={{ fontSize: '13px' }}>
+        <Button variant="ghost" onClick={() => { setStartDate(''); setEndDate(localToday()); }} style={{ fontSize: '13px' }}>
           Clear
         </Button>
       </div>
@@ -285,6 +297,19 @@ export const FundFlowPage: React.FC = () => {
             </h3>
             
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {ffData.isBalanced === false && (
+                <div style={{ fontSize: '12px', padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--color-error)', color: 'var(--color-error)' }}>
+                  Sources and applications differ by {fmt(ffData.difference || 0)} — some posted vouchers do not balance. Check the Trial Balance.
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                <span>Current Assets (Opening → Closing, incl. stock)</span>
+                <span>{fmt(ffData?.workingCapital?.openingCurrentAssets ?? 0)} → {fmt(ffData?.workingCapital?.closingCurrentAssets ?? 0)}</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                <span>Current Liabilities (Opening → Closing)</span>
+                <span>{fmt(ffData?.workingCapital?.openingCurrentLiabilities ?? 0)} → {fmt(ffData?.workingCapital?.closingCurrentLiabilities ?? 0)}</span>
+              </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', fontWeight: 600 }}>
                 <span>Opening Working Capital</span>
                 <span>{fmt(ffData?.workingCapital?.openingWorkingCapital ?? ffData?.workingCapital?.start)}</span>
@@ -310,8 +335,8 @@ export const FundFlowPage: React.FC = () => {
                     <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginLeft: '6px' }}>({d.groupName})</span>
                   </div>
                   <div style={{ display: 'flex', gap: '16px' }}>
-                    <span style={{ color: 'var(--color-text-secondary)' }}>O: {fmt(d.opening)}</span>
-                    <span style={{ fontWeight: 600 }}>C: {fmt(d.closing)}</span>
+                    <span style={{ color: 'var(--color-text-secondary)' }}>O: {fmt(Math.abs(d.opening))} {d.openingDrCr || ''}</span>
+                    <span style={{ fontWeight: 600 }}>C: {fmt(Math.abs(d.closing))} {d.closingDrCr || ''}</span>
                   </div>
                 </div>
               ))}

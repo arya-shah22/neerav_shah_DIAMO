@@ -123,6 +123,33 @@ export class ReportController {
     }
   }
 
+  async handleGetGstr2bUpload(payload: { companyId: number; period: string }) {
+    try {
+      const data = await this.service.getGstr2bUpload(payload.companyId, payload.period);
+      return { success: true, data };
+    } catch (error: any) {
+      return { success: false, error: error.message || 'Failed to load stored GSTR-2B' };
+    }
+  }
+
+  async handleSaveGstr2bUpload(payload: { companyId: number; period: string; fileName?: string; recipientGstin?: string; rows: any[]; userId?: number }) {
+    try {
+      const data = await this.service.saveGstr2bUpload(payload.companyId, payload, payload.userId);
+      return { success: true, data };
+    } catch (error: any) {
+      return { success: false, error: error.message || 'Failed to save GSTR-2B' };
+    }
+  }
+
+  async handleDeleteGstr2bUpload(payload: { companyId: number; period: string }) {
+    try {
+      const data = await this.service.deleteGstr2bUpload(payload.companyId, payload.period);
+      return { success: true, data };
+    } catch (error: any) {
+      return { success: false, error: error.message || 'Failed to remove stored GSTR-2B' };
+    }
+  }
+
   async handleGetDayBookSummary(payload: { companyId: number; dateStr: string }) {
     try {
       const data = await this.service.getDayBookSummary(payload.companyId, payload.dateStr);

@@ -9,6 +9,17 @@ import { useIpc } from '../../hooks/useIpc';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { Button, Badge } from '../../components/ui';
 import type { IInvoice, InvoiceType } from './invoice.types';
+import {
+  computeInvoiceTotals,
+  deriveHeaderAdjustments,
+  extraChargesTotal,
+  formatMoney,
+  FOREIGN_STATE_CODE,
+  parseExtraCharges,
+  round2,
+  stripExtraCharges,
+  type CalcCurrency,
+} from '../../../shared/utils/invoice-calc';
 
 interface ViewPageProps {
   type: InvoiceType;
@@ -71,6 +82,43 @@ export const InvoiceViewPage: React.FC<ViewPageProps> = ({ type }) => {
 
   const statusVariant = invoice.status === 'APPROVED' ? 'success' : invoice.status === 'DRAFT' ? 'warning' : 'info';
 
+  // ── Breakdown that adds up (INV-07) ──────────────────────────────────────
+  // Rebuilt from the saved lines with the same calculation the form and the
+  // service use: gross − discount + extras + add − less = taxable value.
+  const curr: CalcCurrency = invoice.transactionCurrency === 'USD' ? 'USD' : 'INR';
+  const money = (v: unknown) => formatMoney(v, curr);
+  const exRate = Number(invoice.exchangeRate) || 1;
+  const charges = parseExtraCharges(invoice.narration);
+  const extras = extraChargesTotal(charges, curr, exRate);
+  const adj = deriveHeaderAdjustments(invoice.items as any);
+  const storedCgst = Number(invoice.totalCgst) || 0;
+  const storedSgst = Number(invoice.totalSgst) || 0;
+  const storedIgst = Number(invoice.totalIgst) || 0;
+  const storedRoundOff = Number(invoice.roundOff) || 0;
+  const storedNet = Number(invoice.netAmount) || 0;
+  const storedTaxable = round2(storedNet - storedCgst - storedSgst - storedIgst - storedRoundOff);
+  const breakdown = computeInvoiceTotals(
+    (invoice.items || []).map((it) => ({
+      carats: it.carats,
+      pieces: it.pieces,
+      rate: it.rate,
+      discountPct: it.discountPct,
+      gstPct: it.gstPct,
+    })),
+    {
+      addPct: adj.addPct,
+      lessPct: adj.lessPct,
+      isSameState: !(storedIgst > 0),
+      currency: curr,
+      exchangeRate: exRate,
+      extraChargesTotal: extras,
+    },
+  );
+  // Older invoices may not rebuild exactly; their stored gross/discount are shown instead.
+  const rebuilt = Math.abs(breakdown.taxableTotal - storedTaxable) <= 0.01;
+  const narrationText = stripExtraCharges(invoice.narration);
+  const placeOfSupply = (invoice as any).placeOfSupply as string | null | undefined;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--spacing-lg)' }}>
       {/* Header */}
@@ -106,9 +154,10 @@ export const InvoiceViewPage: React.FC<ViewPageProps> = ({ type }) => {
           <DetailRow label="GSTIN" value={invoice.customerGstin || '—'} />
           <DetailRow label="State Code" value={invoice.customerStateCode || '—'} />
           <DetailRow label="Brokerage %" value={`${Number(invoice.brokeragePct || 0).toFixed(2)}%`} />
-          <DetailRow label="Brokerage Amount" value={`${(invoice.transactionCurrency === 'USD' ? '$' : '₹')}${Number(invoice.brokerageAmount || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}`} />
+          <DetailRow label="Brokerage Amount" value={money(invoice.brokerageAmount)} />
           <DetailRow label="Currency" value={`${invoice.transactionCurrency || 'INR'}`} />
-          <DetailRow label="Exchange Rate" value={invoice.transactionCurrency === 'USD' ? `$1 = ₹${Number(invoice.exchangeRate || 1).toFixed(4)}` : '1.0000'} />
+          <DetailRow label="Exchange Rate" value={curr === 'USD' || exRate > 1 ? `$1 = ₹${exRate.toFixed(4)}` : '—'} />
+          <DetailRow label="Place of Supply" value={placeOfSupply === FOREIGN_STATE_CODE ? 'Outside India (export / import)' : placeOfSupply || '—'} />
         </div>
       </div>
 
@@ -131,7 +180,6 @@ export const InvoiceViewPage: React.FC<ViewPageProps> = ({ type }) => {
           </thead>
           <tbody>
             {(invoice.items || []).map((item, idx) => {
-              const currSymbol = invoice.transactionCurrency === 'USD' ? '$' : '₹';
               return (
                 <tr key={item.id || idx} style={{ borderBottom: '1px solid var(--color-border)' }}>
                   <td style={{ padding: '10px 8px', fontSize: '13px' }}>{idx + 1}</td>
@@ -155,10 +203,10 @@ export const InvoiceViewPage: React.FC<ViewPageProps> = ({ type }) => {
                       item.pieces
                     )}
                   </td>
-                  <td style={{ padding: '10px 8px', fontSize: '13px', textAlign: 'right' }}>{currSymbol}{Number(item.rate).toLocaleString('en-US', { minimumFractionDigits: 2 })}</td>
+                  <td style={{ padding: '10px 8px', fontSize: '13px', textAlign: 'right' }}>{money(item.rate)}</td>
                   <td style={{ padding: '10px 8px', fontSize: '13px', textAlign: 'right' }}>{Number(item.gstPct || 0).toFixed(2)}%</td>
-                  <td style={{ padding: '10px 8px', fontSize: '13px', textAlign: 'right' }}>{currSymbol}{Number(item.grossAmount || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}</td>
-                  <td style={{ padding: '10px 8px', fontSize: '13px', textAlign: 'right', fontWeight: 600 }}>{currSymbol}{Number(item.netAmount || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}</td>
+                  <td style={{ padding: '10px 8px', fontSize: '13px', textAlign: 'right' }}>{money(item.grossAmount)}</td>
+                  <td style={{ padding: '10px 8px', fontSize: '13px', textAlign: 'right', fontWeight: 600 }}>{money(item.netAmount)}</td>
                 </tr>
               );
             })}
@@ -171,8 +219,24 @@ export const InvoiceViewPage: React.FC<ViewPageProps> = ({ type }) => {
         <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-lg)', padding: '24px' }}>
           <h3 style={{ fontSize: 'var(--text-heading)', fontWeight: 600, marginBottom: '8px', color: 'var(--color-primary)' }}>Narration</h3>
           <p style={{ fontSize: 'var(--text-body)', color: 'var(--color-text-secondary)', whiteSpace: 'pre-wrap' }}>
-            {invoice.narration || 'No remarks entered.'}
+            {narrationText || 'No remarks entered.'}
           </p>
+          {charges.length > 0 && (
+            <>
+              <h3 style={{ fontSize: 'var(--text-heading)', fontWeight: 600, margin: '16px 0 8px', color: 'var(--color-primary)' }}>Extra Charges</h3>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
+                <tbody>
+                  {charges.map((c, i) => (
+                    <tr key={c.id || i} style={{ borderBottom: '1px solid var(--color-border)' }}>
+                      <td style={{ padding: '6px 4px' }}>{c.name}</td>
+                      <td style={{ padding: '6px 4px', color: 'var(--color-text-secondary)' }}>{c.hsn ? `SAC/HSN ${c.hsn}` : ''}</td>
+                      <td style={{ padding: '6px 4px', textAlign: 'right' }}>{formatMoney(c.amount, c.currency || curr)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </>
+          )}
         </div>
 
         <div style={{ background: 'var(--color-row-alt)', borderRadius: 'var(--radius-lg)', padding: '20px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -184,37 +248,76 @@ export const InvoiceViewPage: React.FC<ViewPageProps> = ({ type }) => {
             <span>Total Pieces:</span>
             <span style={{ fontWeight: 600 }}>{invoice.totalPieces}</span>
           </div>
+          {rebuilt ? (
+            <>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
             <span>Gross Amount:</span>
-            <span style={{ fontWeight: 600 }}>{invoice.transactionCurrency === 'USD' ? '$' : '₹'}{Number(invoice.totalGrossAmount).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+            <span style={{ fontWeight: 600 }}>{money(breakdown.goodsGross)}</span>
+          </div>
+              {breakdown.lineDiscount > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
+            <span>Line Discount:</span>
+            <span style={{ color: 'var(--color-danger)' }}>-{money(breakdown.lineDiscount)}</span>
+          </div>
+              )}
+              {breakdown.extraCharges > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
+            <span>Extra Charges:</span>
+            <span>+{money(breakdown.extraCharges)}</span>
+          </div>
+              )}
+              {breakdown.addAmount > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
+            <span>Add ({adj.addPct}%):</span>
+            <span>+{money(breakdown.addAmount)}</span>
+          </div>
+              )}
+              {breakdown.lessAmount > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
+            <span>Less ({adj.lessPct}%):</span>
+            <span style={{ color: 'var(--color-danger)' }}>-{money(breakdown.lessAmount)}</span>
+          </div>
+              )}
+            </>
+          ) : (
+            <>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
+            <span>Gross Amount:</span>
+            <span style={{ fontWeight: 600 }}>{money(invoice.totalGrossAmount)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
             <span>Discount:</span>
-            <span style={{ color: 'var(--color-danger)' }}>-{invoice.transactionCurrency === 'USD' ? '$' : '₹'}{Number(invoice.totalDiscount).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+            <span style={{ color: 'var(--color-danger)' }}>-{money(invoice.totalDiscount)}</span>
+          </div>
+            </>
+          )}
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
+            <span>Taxable Value:</span>
+            <span style={{ fontWeight: 600 }}>{money(storedTaxable)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
             <span>CGST:</span>
-            <span>₹{Number(invoice.totalCgst).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+            <span>{money(storedCgst)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
             <span>SGST:</span>
-            <span>₹{Number(invoice.totalSgst).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+            <span>{money(storedSgst)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
             <span>IGST:</span>
-            <span>₹{Number(invoice.totalIgst).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+            <span>{money(storedIgst)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-text-secondary)' }}>
             <span>Round Off:</span>
-            <span>{Number(invoice.roundOff) >= 0 ? '+' : ''}{invoice.transactionCurrency === 'USD' ? '$' : '₹'}{Number(invoice.roundOff).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+            <span>{storedRoundOff >= 0 ? '+' : ''}{money(storedRoundOff)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '18px', fontWeight: 700, color: 'var(--color-accent)', borderTop: '2px solid var(--color-accent)', paddingTop: '10px' }}>
             <span>Net Total:</span>
             <span>
-              {invoice.transactionCurrency === 'USD' ? '$' : '₹'}{Number(invoice.netAmount).toLocaleString('en-US', { minimumFractionDigits: 2 })}
-              {invoice.netAmountAlt && Number(invoice.netAmountAlt) > 0 && (
+              {money(storedNet)}
+              {Number(invoice.netAmountAlt) > 0 && (curr === 'USD' || exRate > 1) && (
                 <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-text-secondary)', marginLeft: '6px' }}>
-                  ({invoice.transactionCurrency === 'USD' ? '₹' : '$'}{Number(invoice.netAmountAlt).toLocaleString('en-US', { minimumFractionDigits: 2 })})
+                  ({formatMoney(invoice.netAmountAlt, curr === 'USD' ? 'INR' : 'USD')})
                 </span>
               )}
             </span>

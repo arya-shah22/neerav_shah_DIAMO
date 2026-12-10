@@ -27,6 +27,15 @@ export interface IBackupHistoryEntry {
   createdBy: string;
 }
 
+export interface IRestoreResult {
+  message: string;
+  /** FULL = every company and user was replaced; COMPANY = one company's data. */
+  scope: 'FULL' | 'COMPANY';
+  companyId: number | null;
+  tables: number;
+  rows: number;
+}
+
 export const DEFAULT_BACKUP_SETTINGS = (defaultPath: string): IBackupSettings => ({
   backupEnabled: true,
   backupMode: 'BOTH',

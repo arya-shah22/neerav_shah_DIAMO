@@ -30,15 +30,68 @@ import { HealthController } from '../backend/modules/system-health/health.contro
 import { LicenseController } from '../backend/modules/system-license/license.controller';
 import { SuperAdminController } from '../backend/modules/super-admin/super-admin.controller';
 import { DashboardController } from '../backend/modules/dashboard/dashboard.controller';
+import { BackupService } from '../backend/modules/backup/backup.service';
 import { NotificationController } from '../backend/modules/notification/notification.controller';
 import { UserWorkspaceController } from '../backend/modules/user-workspace/workspace.controller';
 import { ExchangeRateController } from '../backend/modules/exchange-rate/exchange-rate.controller';
-import { loadDatabaseConfig, saveDatabaseConfig, IDatabaseConfig } from './mysql-manager';
-import { discoverHostsOnLan } from './lan-discovery';
+import { loadDatabaseConfig, saveDatabaseConfig, IDatabaseConfig, getDatabaseConfigLoadError } from './mysql-manager';
+import { discoverHostsOnLan, getLastDiscoveredHosts } from './lan-discovery';
+import { IpcAccessGuard } from './ipc-access-guard';
+import { getLanCredentials } from './db-bootstrap';
+import {
+  approveExportFolder,
+  canOpenExportedFile,
+  ensureFolderAllowed,
+  resolveExportDir,
+  validateExportFileName,
+} from './export-folders';
 import { publishUpdateToLan, getLanUpdateStatus, findLocalInstaller } from './lan-update-server';
 import { serializeForIpc } from '../backend/utils/serialize-for-ipc';
 import { PrismaService } from '../backend/database/prisma.service';
 import type { IApiResponse } from '../shared/types/common.types';
+
+/**
+ * Central access guard (USR-01 / USR-02): who is signed in on each window,
+ * which companies they may use and which actions were unticked for them.
+ * Created once the NestJS context (and Prisma) exists.
+ */
+let accessGuard: IpcAccessGuard | null = null;
+let guardPrisma: PrismaService | null = null;
+
+export function getAccessGuard(): IpcAccessGuard | null {
+  return accessGuard;
+}
+
+/** Admin channels that change who may do what — cached permissions must be reloaded. */
+const PERMISSION_CHANGING_CHANNELS = new Set([
+  'admin:create-user',
+  'admin:update-user',
+  'admin:toggle-user-lock',
+  'admin:toggle-user-status',
+  'admin:delete-user',
+  'admin:save-user-permissions',
+  'admin:copy-user-permissions',
+  'admin:save-user-module-permissions',
+  'company:create',
+  'company:delete',
+]);
+
+/** Run the access guard for a channel registered with ipcMain.handle directly. */
+async function guardDirectCall(
+  channel: string,
+  event: Electron.IpcMainInvokeEvent,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  payload: any,
+): Promise<{ success: false; error: string } | null> {
+  if (!accessGuard) return null;
+  try {
+    const denied = await accessGuard.check(channel, event.sender.id, [payload]);
+    return denied ? { success: false, error: denied } : null;
+  } catch (err) {
+    console.error(`[IPC] Access check failed for ${channel}:`, err);
+    return { success: false, error: 'Could not verify your permissions. Please try again.' };
+  }
+}
 
 /** Wrap IPC handlers so Prisma Decimal/Date values are JSON-safe for Electron. */
 function ipcHandle(
@@ -46,14 +99,43 @@ function ipcHandle(
   channel: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   handler: (...args: any[]) => Promise<IApiResponse | Record<string, unknown>>,
-  prismaService?: PrismaService,
+  _prismaService?: PrismaService,
 ): void {
-  ipcMain.handle(channel, async (_event, ...args) => {
-    // Propagate userId to PrismaService for audit logging
-    if (prismaService && args[0] && typeof args[0] === 'object' && args[0].userId) {
-      prismaService.setCurrentUserId(args[0].userId);
+  ipcMain.handle(channel, async (event, ...args) => {
+    const senderId = event.sender.id;
+    const guard = accessGuard;
+
+    if (guard) {
+      try {
+        const denied = await guard.check(channel, senderId, args);
+        if (denied) return { success: false, error: denied };
+      } catch (err) {
+        console.error(`[IPC] Access check failed for ${channel}:`, err);
+        return { success: false, error: 'Could not verify your permissions. Please try again.' };
+      }
     }
-    const result = await handler(...args);
+
+    // Propagate the acting user to PrismaService for audit logging. The signed-in
+    // session is authoritative; the payload's userId is only a fallback.
+    const sessionUserId = guard?.getSessionUserId(senderId);
+    if (guardPrisma) {
+      if (sessionUserId) {
+        guardPrisma.setCurrentUserId(sessionUserId);
+      } else if (args[0] && typeof args[0] === 'object' && args[0].userId) {
+        guardPrisma.setCurrentUserId(args[0].userId);
+      }
+    }
+
+    let result = await handler(...args);
+
+    if (guard) {
+      if (channel.startsWith('auth:')) guard.recordAuth(channel, senderId, args, result);
+      if (PERMISSION_CHANGING_CHANNELS.has(channel)) guard.invalidate();
+      guard.logActivity(channel, senderId, args, result);
+      guard.logSettingChange(channel, senderId, args, result);
+      result = await guard.filterResult(channel, senderId, result);
+    }
+
     if (result && typeof result === 'object' && 'success' in result && result.success && 'data' in result && result.data !== undefined) {
       return { ...result, data: serializeForIpc(result.data) };
     }
@@ -68,15 +150,41 @@ function ipcHandle(
  */
 export function registerSetupIpcHandlers(ipcMain: IpcMain): void {
   // ─── Database Configuration & LAN Discovery ────────────
-  ipcMain.handle('db:get-config', async () => ({
-    success: true,
-    data: loadDatabaseConfig(),
-  }));
+  ipcMain.handle('db:get-config', async () => {
+    const data = loadDatabaseConfig();
+    // Unreadable settings file (LAN-01): tell the renderer instead of hiding it.
+    const loadError = getDatabaseConfigLoadError();
+    return { success: true, data, ...(loadError ? { warning: loadError } : {}) };
+  });
 
   ipcMain.handle('db:save-config', async (_event, config: IDatabaseConfig) => {
-    saveDatabaseConfig(config);
+    const previous = loadDatabaseConfig();
+    const next: IDatabaseConfig = { ...previous, ...config };
+    if (next.role === 'CLIENT') {
+      // Remember WHICH host was chosen (LAN-06), so startup auto-discovery keeps
+      // following that installation instead of the first host that answers.
+      const chosen = getLastDiscoveredHosts().find(
+        (h) => h.ip === next.hostIp && (!next.hostPort || h.port === Number(next.hostPort)),
+      );
+      if (chosen?.installId) {
+        next.hostInstallId = chosen.installId;
+      } else if (previous.hostIp !== next.hostIp) {
+        // A different host typed by hand: learn its id at the next start.
+        delete next.hostInstallId;
+      }
+    }
+    saveDatabaseConfig(next);
     return { success: true, message: 'Database configuration saved successfully' };
   });
+
+  // The login screen shows the real build version before sign-in (UI-02).
+  ipcMain.handle('system:version', async () => ({
+    // Real build version, not a hardcoded string — see getAppVersion in license.service.
+    app: app?.getVersion?.() || '0.0.0',
+    node: process.versions.node,
+    electron: process.versions.electron,
+    chrome: process.versions.chrome,
+  }));
 
   ipcMain.handle('db:discover-host', async () => {
     const hostsList = await discoverHostsOnLan(3000);
@@ -129,6 +237,8 @@ export function registerSetupIpcHandlers(ipcMain: IpcMain): void {
 
 export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationContext): void {
   const prismaService = nestApp.get(PrismaService);
+  guardPrisma = prismaService;
+  accessGuard = new IpcAccessGuard(prismaService);
   const authController = nestApp.get(AuthController);
   const companyController = nestApp.get(CompanyController);
   const fyController = nestApp.get(FinancialYearController);
@@ -183,13 +293,20 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
     timestamp: new Date().toISOString(),
   }));
 
-  ipcMain.handle('system:version', async () => ({
-    // Real build version, not a hardcoded string — see getAppVersion in license.service.
-    app: app?.getVersion?.() || '0.0.0',
-    node: process.versions.node,
-    electron: process.versions.electron,
-    chrome: process.versions.chrome,
-  }));
+  // system:version is registered in registerSetupIpcHandlers (needed before login).
+
+  // SEC-01: the LAN login CLIENT PCs must enter. Shown on the HOST's Database
+  // setup page; super admin only, and only on a HOST.
+  ipcMain.handle('db:get-lan-credentials', async (event) => {
+    const cfg = loadDatabaseConfig();
+    if (cfg.role !== 'HOST') return { success: false, error: 'Only the Host PC has a LAN login.' };
+    const userId = accessGuard?.getSessionUserId(event.sender.id) ?? null;
+    const user = userId
+      ? await prismaService.user.findUnique({ where: { id: userId }, select: { isSuperAdmin: true } })
+      : null;
+    if (!user?.isSuperAdmin) return { success: false, error: 'Only the super admin can view the LAN login.' };
+    return { success: true, data: getLanCredentials() };
+  });
 
   // ─── LAN update distribution (HOST publishes, CLIENTs pull) ──
   ipcMain.handle('update:lan-status', async () => {
@@ -278,6 +395,8 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
   });
 
   ipcMain.handle('system:print-to-pdf', async (event, payload: { filename: string }) => {
+    const refused = await guardDirectCall('system:print-to-pdf', event, payload);
+    if (refused) return refused;
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win) return { success: false, error: 'No active window found' };
 
@@ -312,20 +431,46 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
     }
   });
 
-  ipcMain.handle('system:save-file-direct', async (_, payload: { targetPath: string; filename: string; content: string; encoding?: string }) => {
+  // Stock export (DIAMO / RapNet / VDB / Nivoda): proper Save dialog with the real
+  // file name, and the renderer learns whether the user actually saved (EXP-01).
+  ipcMain.handle('stock:save-export-file', async (event, payload: { fileName: string; content: string; encoding?: 'utf8' | 'base64'; fileType?: 'CSV' | 'XLSX' }) => {
+    const refused = await guardDirectCall('stock:save-export-file', event, payload);
+    if (refused) return refused;
+    try {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      const isXlsx = payload.fileType === 'XLSX';
+      const options = {
+        title: 'Save Stock Export',
+        defaultPath: payload.fileName,
+        filters: isXlsx
+          ? [{ name: 'Excel Workbook', extensions: ['xlsx'] }]
+          : [{ name: 'CSV Files', extensions: ['csv'] }],
+      };
+      const { filePath, canceled } = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+      if (canceled || !filePath) return { success: false, error: 'Cancelled' };
+      const fs = require('fs');
+      fs.writeFileSync(filePath, Buffer.from(payload.content, payload.encoding === 'base64' ? 'base64' : 'utf8'));
+      return { success: true, data: { filePath } };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to save export file' };
+    }
+  });
+
+  ipcMain.handle('system:save-file-direct', async (event, payload: { targetPath: string; filename: string; content: string; encoding?: string }) => {
+    const refused = await guardDirectCall('system:save-file-direct', event, payload);
+    if (refused) return refused;
     try {
       const fs = require('fs');
       const path = require('path');
-      const os = require('os');
 
-      let fullDir = payload.targetPath;
-      if (fullDir.startsWith('Documents')) {
-        fullDir = path.join(os.homedir(), 'Documents', fullDir.replace(/^Documents\/?/, ''));
-      } else if (fullDir.startsWith('Desktop')) {
-        fullDir = path.join(os.homedir(), 'Desktop', fullDir.replace(/^Desktop\/?/, ''));
-      } else if (!path.isAbsolute(fullDir)) {
-        fullDir = path.join(os.homedir(), fullDir);
-      }
+      // SEC-02: only a plain report file name, and only into an approved folder
+      // (the app's own export folders, a folder picked in a dialog, or one the
+      // user approves now in a native prompt) — never an arbitrary path.
+      const nameError = validateExportFileName(payload.filename);
+      if (nameError) return { success: false, error: nameError };
+      const fullDir = resolveExportDir(payload.targetPath);
+      const folderError = await ensureFolderAllowed(fullDir, BrowserWindow.fromWebContents(event.sender));
+      if (folderError) return { success: false, error: folderError };
 
       if (!fs.existsSync(fullDir)) {
         fs.mkdirSync(fullDir, { recursive: true });
@@ -347,6 +492,10 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
     try {
       const { shell } = require('electron');
       const fs = require('fs');
+      // Only report files the app saved into an approved folder — never programs.
+      if (!canOpenExportedFile(payload.filePath)) {
+        return { success: false, error: 'This file cannot be opened from DIAMO ERP.' };
+      }
       if (!fs.existsSync(payload.filePath)) {
         return { success: false, error: 'File does not exist on disk' };
       }
@@ -375,10 +524,19 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
   });
 
   ipcMain.handle('system:print-pdf-direct', async (event, payload: { html: string; targetPath: string; filename: string }) => {
+    const refused = await guardDirectCall('system:print-pdf-direct', event, payload);
+    if (refused) return refused;
     const { BrowserWindow } = require('electron');
     const fs = require('fs');
     const path = require('path');
     const os = require('os');
+
+    // SEC-02: same folder / file-name rules as system:save-file-direct.
+    const nameError = validateExportFileName(payload.filename);
+    if (nameError) return { success: false, error: nameError };
+    const fullDir = resolveExportDir(payload.targetPath);
+    const folderError = await ensureFolderAllowed(fullDir, BrowserWindow.fromWebContents(event.sender));
+    if (folderError) return { success: false, error: folderError };
 
     const workerWin = new BrowserWindow({
       show: false,
@@ -460,15 +618,6 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
         landscape: false,
       });
 
-      let fullDir = payload.targetPath;
-      if (fullDir.startsWith('Documents')) {
-        fullDir = path.join(os.homedir(), 'Documents', fullDir.replace(/^Documents\/?/, ''));
-      } else if (fullDir.startsWith('Desktop')) {
-        fullDir = path.join(os.homedir(), 'Desktop', fullDir.replace(/^Desktop\/?/, ''));
-      } else if (!path.isAbsolute(fullDir)) {
-        fullDir = path.join(os.homedir(), fullDir);
-      }
-
       if (!fs.existsSync(fullDir)) {
         fs.mkdirSync(fullDir, { recursive: true });
       }
@@ -502,7 +651,21 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
   ipcHandle(ipcMain, 'company:get', (id: number) => companyController.handleGet(id));
   ipcHandle(ipcMain, 'company:create', (payload) => companyController.handleCreate(payload));
   ipcHandle(ipcMain, 'company:update', (payload) => companyController.handleUpdate(payload));
-  ipcHandle(ipcMain, 'company:delete', (id: number) => companyController.handleDelete(id));
+  ipcHandle(ipcMain, 'company:delete', async (id: number) => {
+    // CMP-03: take a full database backup first; if it cannot be made, do not delete.
+    try {
+      const company = await prismaService.company.findUnique({ where: { id }, select: { companyName: true } });
+      await nestApp
+        .get(BackupService)
+        .createBackup(id, 'AUTO', `Safety backup before deleting company ${company?.companyName ?? '#' + id}`);
+    } catch (err) {
+      return {
+        success: false,
+        error: `The company was NOT deleted because the safety backup could not be created: ${(err as Error).message}`,
+      };
+    }
+    return companyController.handleDelete(id);
+  });
 
   // ─── Stage 1: Financial Year ─────────────────────────────
   ipcHandle(ipcMain, 'fy:list', (companyId: number) => fyController.handleList(companyId));
@@ -577,6 +740,7 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
   ipcHandle(ipcMain, 'invoice:create', (payload) => invoiceController.handleCreate(payload));
   ipcHandle(ipcMain, 'invoice:update', (payload) => invoiceController.handleUpdate(payload));
   ipcHandle(ipcMain, 'invoice:delete', (payload) => invoiceController.handleDelete(payload));
+  ipcHandle(ipcMain, 'invoice:memo-holds', (payload) => invoiceController.handleMemoHolds(payload));
 
   // ─── Stage 6: Challans ───────────────────────────────────
   ipcHandle(ipcMain, 'challan:list', (payload) => challanController.handleList(payload));
@@ -640,6 +804,9 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
   ipcHandle(ipcMain, 'report:reconcile-itc', (payload) => reportController.handleReconcileItc(payload));
   ipcHandle(ipcMain, 'report:gstr3b-summary', (payload) => reportController.handleGetGstr3bSummary(payload));
   ipcHandle(ipcMain, 'report:gst-analytics', (payload) => reportController.handleGetGstAnalytics(payload));
+  ipcHandle(ipcMain, 'report:gstr2b-get', (payload) => reportController.handleGetGstr2bUpload(payload));
+  ipcHandle(ipcMain, 'report:gstr2b-save', (payload) => reportController.handleSaveGstr2bUpload(payload));
+  ipcHandle(ipcMain, 'report:gstr2b-delete', (payload) => reportController.handleDeleteGstr2bUpload(payload));
   ipcHandle(ipcMain, 'report:day-book', (payload) => reportController.handleGetDayBookSummary(payload));
   ipcHandle(ipcMain, 'report:day-book-list', (payload) => reportController.handleGetDayBookDatesList(payload));
 
@@ -679,14 +846,30 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
   ipcHandle(ipcMain, 'backup:restore', (payload) => backupController.handleRestoreBackup(payload));
   ipcHandle(ipcMain, 'backup:delete', (payload) => backupController.handleDeleteBackup(payload));
   ipcHandle(ipcMain, 'backup:delete-all', (payload) => backupController.handleDeleteAllBackups(payload));
-  
-  // Custom dialog folder picker channel
-  ipcMain.handle('backup:select-folder', async () => {
-    const window = BrowserWindow.getFocusedWindow();
-    if (!window) return { success: false, error: 'No active window found' };
-    const result = await dialog.showOpenDialog(window, {
-      properties: ['openDirectory', 'createDirectory'],
-    });
+  ipcHandle(ipcMain, 'backup:restore-file', (payload) => backupController.handleRestoreFromFile(payload));
+
+  // Custom dialog folder picker channel (parented to the calling window, so it
+  // also works when the app window is not focused)
+  ipcMain.handle('backup:select-folder', async (event) => {
+    const window = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+    const options: Electron.OpenDialogOptions = { properties: ['openDirectory', 'createDirectory'] };
+    const result = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
+    if (result.canceled || result.filePaths.length === 0) {
+      return { success: false, error: 'Selection cancelled' };
+    }
+    // A folder the user picked in a dialog may receive exported files (SEC-02).
+    approveExportFolder(result.filePaths[0]);
+    return { success: true, data: { path: result.filePaths[0] } };
+  });
+
+  // Backup file picker for "Restore from file…"
+  ipcMain.handle('backup:select-file', async (event) => {
+    const window = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+    const options: Electron.OpenDialogOptions = {
+      properties: ['openFile'],
+      filters: [{ name: 'DIAMO backup', extensions: ['json', 'sql'] }],
+    };
+    const result = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
     if (result.canceled || result.filePaths.length === 0) {
       return { success: false, error: 'Selection cancelled' };
     }
@@ -720,7 +903,6 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
 
   // ─── Phase 13.10: License & Version Management ──────────────
   ipcHandle(ipcMain, 'license:get-info', (payload) => licenseController.handleGetInfo(payload));
-  ipcHandle(ipcMain, 'license:update-key', (payload) => licenseController.handleUpdateKey(payload));
   ipcHandle(ipcMain, 'license:reset-uptime', (payload) => licenseController.handleResetUptime(payload));
   ipcHandle(ipcMain, 'license:check-update', (payload) => licenseController.handleCheckForUpdates(payload));
   ipcHandle(ipcMain, 'license:apply-update', (payload) => licenseController.handleApplyUpdate(payload));

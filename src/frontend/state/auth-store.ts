@@ -6,8 +6,8 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-// Startup check: clear active session if requireLoginOnStartup is enabled
-if (localStorage.getItem('require-login-on-startup') === 'true') {
+// Startup check: clear the saved session unless requireLoginOnStartup was switched off (default ON, SET-03)
+if (localStorage.getItem('require-login-on-startup') !== 'false') {
   localStorage.removeItem('diamo-auth');
 }
 
@@ -17,6 +17,7 @@ export interface AuthUser {
   fullName: string;
   role: string;
   isSuperAdmin: boolean;
+  designation?: string | null;
 }
 
 interface AuthState {

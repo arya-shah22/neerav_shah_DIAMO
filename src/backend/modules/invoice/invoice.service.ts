@@ -9,33 +9,83 @@ import { InvoiceStatus, PaymentStatus, InvoiceType, DebitCreditType, MovementTyp
 import { generateStockIdNumber } from '../../utils/stock-id-generator';
 import { formatVoucherNumber, nextVoucherSequenceNumber } from '../../utils/voucher-number-formatter';
 import { getOrCreateDefaultAccount } from '../../utils/default-account-helper';
+import { assertDateOpenForPosting, assertExistingVoucherOpen } from '../../utils/fy-guard';
+import { resolveBrokerageLedgerId, resolveTradingLedgerId } from './invoice-ledgers';
 
 import {
   altAmount,
-  computeLineTotals,
-  resolveGstPct,
+  computeInvoiceTotals,
+  convertAmount,
+  effectiveGstPct,
+  extraChargesTotal,
+  FOREIGN_STATE_CODE,
+  parseExtraCharges,
+  resolveTaxRegime,
   round2,
-  roundNet,
   type CalcCurrency,
+  type TaxRegimeResult,
 } from '../../../shared/utils/invoice-calc';
 
 /**
- * Intra-state (CGST+SGST) or inter-state (IGST)?
- *
- * Comparing the two state codes directly treats two nulls as a match, so a
- * party with no state code was always billed CGST+SGST. The place of supply is
- * used when the party code is missing, and an unresolvable case falls back to
- * intra-state -- the previous behaviour, but only once both other options fail.
+ * Export flags from the form's supply-type choice. When the client does not
+ * send one (older screens), an invoice that was saved as an export keeps it.
  */
-function resolveIsSameState(
-  companyStateCode: string | null | undefined,
-  partyStateCode: string | null | undefined,
-  placeOfSupply?: string | null,
-): boolean {
-  if (!companyStateCode) return true;
-  const supplyState = partyStateCode || placeOfSupply;
-  if (!supplyState) return true;
-  return companyStateCode === supplyState;
+function supplyTypeFlags(
+  supplyType: unknown,
+  existing?: { placeOfSupply?: string | null; totalIgst?: unknown } | null,
+): { forceExport: boolean; exportWithIgst: boolean } {
+  if (supplyType === 'EXPORT_LUT') return { forceExport: true, exportWithIgst: false };
+  if (supplyType === 'EXPORT_IGST') return { forceExport: true, exportWithIgst: true };
+  if (supplyType === 'AUTO') return { forceExport: false, exportWithIgst: false };
+  if (existing && existing.placeOfSupply === FOREIGN_STATE_CODE) {
+    return { forceExport: true, exportWithIgst: Number(existing.totalIgst) > 0 };
+  }
+  return { forceExport: false, exportWithIgst: false };
+}
+
+/**
+ * Every figure of a document from the one shared calculation the form uses,
+ * with each line's GST rate read from its quality's GST history on the
+ * invoice date (zero when the tax regime charges no GST).
+ */
+function computeDocumentTotals(
+  itemsData: any[],
+  qualities: any[],
+  invoiceDate: Date,
+  regime: TaxRegimeResult,
+  ctx: { addPct: number; lessPct: number; currency: CalcCurrency; exchangeRate: number; extraChargesTotal: number },
+) {
+  const gstRates = itemsData.map((it) =>
+    regime.chargeGst ? effectiveGstPct(qualities.find((q) => q.id === Number(it.qualityId)), invoiceDate) : 0,
+  );
+  const totals = computeInvoiceTotals(
+    itemsData.map((it, i) => ({
+      carats: it.carats,
+      pieces: it.pieces,
+      isPiecesUncounted: it.isPiecesUncounted,
+      rate: it.rate,
+      discountPct: it.discountPct,
+      gstPct: gstRates[i],
+    })),
+    { ...ctx, isSameState: regime.isSameState },
+  );
+  return { totals, gstRates };
+}
+
+/** Returns and notes that reduce the parent bill's balance (INV-16). */
+function isReducingNote(type: string): boolean {
+  return type === 'SALE_RETURN' || type === 'PURCHASE_RETURN' || type === 'PURCHASE_DEBIT_NOTE';
+}
+
+/** A return / note whose amount has been knocked off against its parent bill. */
+function noteIsApplied(note: { jamaAmount?: unknown; netAmount?: unknown }): boolean {
+  const net = Number(note.netAmount) || 0;
+  return net > 0 && Number(note.jamaAmount) >= net - 0.005;
+}
+
+function paymentStatusFor(net: number, settled: number): PaymentStatus {
+  if (settled <= 0.005) return PaymentStatus.UNPAID;
+  return net - settled <= 0.005 ? PaymentStatus.PAID : PaymentStatus.PARTIAL;
 }
 
 function cleanUpper(val: unknown): string | null {
@@ -195,7 +245,7 @@ export class InvoiceService {
         where: { companyId, invoiceType: type, isDeleted: false },
         orderBy: [{ invoiceDate: 'desc' }, { id: 'desc' }],
         include: {
-          supplier: { select: { id: true, accountName: true } },
+          supplier: { select: { id: true, accountName: true, gstinNumber: true, panNumber: true, addressLine1: true, addressLine2: true, city: true, stateCode: true, mobile: true, country: true } },
           broker: { select: { id: true, accountName: true } },
           items: { include: { quality: true } },
         },
@@ -220,7 +270,7 @@ export class InvoiceService {
         where: { companyId, invoiceType: type, isDeleted: false },
         orderBy: [{ invoiceDate: 'desc' }, { id: 'desc' }],
         include: {
-          customer: { select: { id: true, accountName: true } },
+          customer: { select: { id: true, accountName: true, gstinNumber: true, panNumber: true, addressLine1: true, addressLine2: true, city: true, stateCode: true, mobile: true, country: true } },
           broker: { select: { id: true, accountName: true } },
           items: { include: { quality: true } },
         },
@@ -238,14 +288,15 @@ export class InvoiceService {
    * Get unique invoice details
    */
   async get(id: number, companyId: number, type?: InvoiceType) {
-    // Try sale first, then purchase if not found (or if type hint provided)
+    // With a type, only a document of exactly that type is returned: the sales
+    // page used to open a Sale Return that happened to share the id (INV-17).
     if (type && isPurchaseType(type)) {
-      return this.getPurchaseInvoice(id, companyId);
+      return this.getPurchaseInvoice(id, companyId, type);
     }
 
     // Try sale table
     const saleInvoice = await this.prisma.saleInvoice.findFirst({
-      where: { id, companyId, isDeleted: false },
+      where: { id, companyId, isDeleted: false, ...(type ? { invoiceType: type } : {}) },
       include: {
         customer: true,
         broker: true,
@@ -258,13 +309,16 @@ export class InvoiceService {
       return saleInvoice;
     }
 
+    // A sale-side type that did not match is "not found", not a purchase.
+    if (type) throw new BadRequestException('Invoice not found');
+
     // Fallback: try purchase table
     return this.getPurchaseInvoice(id, companyId);
   }
 
-  private async getPurchaseInvoice(id: number, companyId: number) {
+  private async getPurchaseInvoice(id: number, companyId: number, type?: InvoiceType) {
     const invoice = await this.prisma.purchaseInvoice.findFirst({
-      where: { id, companyId, isDeleted: false },
+      where: { id, companyId, isDeleted: false, ...(type ? { invoiceType: type } : {}) },
       include: {
         supplier: true,
         broker: true,
@@ -290,6 +344,7 @@ export class InvoiceService {
    * Creates an invoice (Sale/Purchase) along with ledger postings and stock changes
    */
   async create(companyId: number, data: Record<string, any>) {
+    data.financialYearId = (await assertDateOpenForPosting(this.prisma, companyId, data.invoiceDate)).id; // FY-01/FY-02: FY from the invoice date, open + unlocked
     const financialYearId = Number(data.financialYearId);
     const invoiceType = data.invoiceType as InvoiceType;
     const partyId = Number(data.customerId || data.supplierId);
@@ -309,6 +364,15 @@ export class InvoiceService {
     const company = await this.prisma.company.findUnique({ where: { id: companyId } });
     const party = await this.prisma.account.findUnique({ where: { id: partyId } });
     if (!company || !party) throw new BadRequestException('Company or Party account not found');
+    // Intra/inter-state from the GSTIN, exports, unregistered suppliers -- the
+    // same decision the form makes (INV-04, PUR-01).
+    const taxRegime = resolveTaxRegime({
+      company,
+      party,
+      isPurchaseSide: isPurchaseType(invoiceType),
+      placeOfSupply: data.placeOfSupply,
+      ...supplyTypeFlags(data.supplyType),
+    });
 
     const voucherNumber = await this.generateVoucherNumber(companyId, financialYearId, invoiceType, invoiceDate);
     const billNumber = data.isManualBillNumber && data.billNumber ? data.billNumber : voucherNumber;
@@ -324,9 +388,8 @@ export class InvoiceService {
       invoiceType === InvoiceType.SALE_INVOICE ||
       invoiceType === InvoiceType.SALE_RETURN ||
       invoiceType === InvoiceType.SALE_DEBIT_NOTE;
-    const salesOrPurchaseLedgerId = isSaleSideDocument
-      ? await getOrCreateDefaultAccount(this.prisma, companyId, 'Sales A/c', 'Sales Accounts')
-      : await getOrCreateDefaultAccount(this.prisma, companyId, 'Purchase A/c', 'Purchase Accounts');
+    // The company's own Sales / Purchase ledger, not a generic auto-created one.
+    const salesOrPurchaseLedgerId = await resolveTradingLedgerId(this.prisma, companyId, isSaleSideDocument ? 'SALES' : 'PURCHASE');
 
     const cgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'CGST Input/Output', 'Duties & Taxes');
     const sgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'SGST Input/Output', 'Duties & Taxes');
@@ -341,28 +404,33 @@ export class InvoiceService {
       });
 
       const itemsData = Array.isArray(data.items) ? data.items : [];
-      let totalCarats = 0;
-      let totalPieces = 0;
-      let totalGrossAmount = 0;
-      let totalDiscount = 0;
-      let totalCgst = 0;
-      let totalSgst = 0;
-      let totalIgst = 0;
-      let totalTaxable = 0;
-
       const calcCurrency = transactionCurrency as CalcCurrency;
-      const lineCtx = {
+      // Extra charges arrive as a list; older clients only embedded them in the narration.
+      const extraChargesList =
+        Array.isArray(data.extraCharges) && data.extraCharges.length > 0 ? data.extraCharges : parseExtraCharges(data.narration);
+      const totalExtraCharges = extraChargesTotal(extraChargesList, calcCurrency, exchangeRate);
+      // Every figure comes from the same function the form uses, so what was
+      // shown while typing is what gets saved (INV-01).
+      const { totals, gstRates } = computeDocumentTotals(itemsData, companyQualities, invoiceDate, taxRegime, {
         addPct,
         lessPct,
-        // A missing state code on either side used to compare null === null and
-        // silently charge CGST+SGST on what may well be an inter-state supply.
-        // Fall back to the place of supply, and only then to the company state.
-        isSameState: resolveIsSameState(company.stateCode, party.stateCode, data.placeOfSupply),
         currency: calcCurrency,
         exchangeRate,
-      };
+        extraChargesTotal: totalExtraCharges,
+      });
 
       const toBaseCurrency = (v: number) => (calcCurrency === 'USD' ? round2(v * exchangeRate) : round2(v));
+      // Landed cost (STK-08): a purchase line's packet cost is its taxable value
+      // (after line discount, Add % and Less %) plus its pro-rata share of the
+      // extra charges, not the bare rate. GST is excluded (input credit).
+      const landedExtras = round2(totals.taxableTotal - totals.lines.reduce((a, l) => a + l.taxable, 0));
+      const landedFor = (index: number) => {
+        const l = totals.lines[index];
+        const share = totals.goodsGross > 0 ? (landedExtras * l.gross) / totals.goodsGross : 0;
+        const total = round2(l.taxable + share);
+        return { total, perCarat: l.carats > 0 ? total / l.carats : l.rate };
+      };
+      const landedByRow = new Map<number, number>(totals.lines.map((_l, i) => [i + 1, landedFor(i).perCarat]));
       // Stock cost is persisted three ways: as entered, the currency it was
       // entered in, and the base-currency equivalent. Previously only the raw
       // number was stored, so a USD purchase and an INR purchase were
@@ -408,41 +476,12 @@ export class InvoiceService {
       const parsedItems = [];
 
       for (const [index, it] of itemsData.entries()) {
-        // GST comes from the Quality master (the rate in force on the invoice
-        // date), never from the client payload: the form never sent gstPct, so
-        // create() saved zero tax while update() applied a client override --
-        // which made merely re-saving an invoice change its total.
-        const qualityForGst = companyQualities.find((q) => q.id === Number(it.qualityId));
-        const gstPct = resolveGstPct((qualityForGst as any)?.gstHistory, invoiceDate);
-        const discountPct = Number(it.discountPct) || 0;
-
-        const line = computeLineTotals(
-          {
-            carats: it.carats,
-            pieces: it.pieces,
-            isPiecesUncounted: it.isPiecesUncounted,
-            rate: it.rate,
-            discountPct,
-            gstPct,
-          },
-          lineCtx,
-        );
-        const { carats, pieces, rate } = line;
-
-        // Multi-currency conversion for line items
-        const rateAlt = altAmount(rate, calcCurrency, exchangeRate);
-
-        const { gross, taxable, cgst, sgst, igst } = line;
+        const line = totals.lines[index];
+        const gstPct = gstRates[index];
+        const discountPct = Math.min(100, Math.max(0, Number(it.discountPct) || 0));
+        const { carats, pieces, rate, gross, cgst, sgst, igst } = line;
         const netVal = line.net;
-
-        totalCarats += carats;
-        totalPieces += pieces;
-        totalGrossAmount += gross;
-        totalTaxable += taxable;
-        totalDiscount += line.discount + line.lessAmount;
-        totalCgst += cgst;
-        totalSgst += sgst;
-        totalIgst += igst;
+        const rateAlt = altAmount(rate, calcCurrency, exchangeRate);
         const netAmountAltItem = altAmount(netVal, calcCurrency, exchangeRate);
 
         let stockPacketId: number | null = null;
@@ -526,12 +565,12 @@ export class InvoiceService {
                   bgm: cleanUpper(it.bgm),
                   certificateType: it.certificateType || null,
                   certificateNumber: it.certificateNumber || null,
-                  ...stockCostFields(Number(it.rate), Number(gross)),
+                  ...stockCostFields(landedFor(index).perCarat, landedFor(index).total),
                   targetSaleRate: it.targetSaleRate != null && !isNaN(Number(it.targetSaleRate)) ? Number(it.targetSaleRate) : null,
                   caratWeight: 0,
                   pieceCount: 0,
                   currentStatus: StockStatus.AVAILABLE,
-                  registrationDate: new Date(),
+                  registrationDate: invoiceDate,
                 }
               });
 
@@ -629,7 +668,7 @@ export class InvoiceService {
                   bgm: it.bgm !== undefined ? cleanUpper(it.bgm) : pkt.bgm,
                   certificateType: it.certificateType !== undefined ? it.certificateType : pkt.certificateType,
                   certificateNumber: it.certificateNumber !== undefined ? it.certificateNumber : pkt.certificateNumber,
-                  ...stockCostFields(Number(it.rate), Number(gross)),
+                  ...stockCostFields(landedFor(index).perCarat, landedFor(index).total),
                   targetSaleRate: it.targetSaleRate !== undefined ? (it.targetSaleRate != null && !isNaN(Number(it.targetSaleRate)) ? Number(it.targetSaleRate) : null) : pkt.targetSaleRate,
                 }
               });
@@ -650,7 +689,7 @@ export class InvoiceService {
                   caratWeight: 0,
                   pieceCount: 0,
                   currentStatus: StockStatus.AVAILABLE,
-                  registrationDate: new Date(),
+                  registrationDate: invoiceDate,
                 }
               });
             }
@@ -661,7 +700,8 @@ export class InvoiceService {
         parsedItems.push({
           rowNumber: index + 1,
           qualityId: Number(it.qualityId),
-          hsnNumber: String(it.hsnNumber || '7113'),
+          // The quality master's HSN, not whatever the row carried (INV-05).
+          hsnNumber: String(quality?.hsnNumber || it.hsnNumber || '7113'),
           carats,
           pieces,
           rate,
@@ -684,42 +724,17 @@ export class InvoiceService {
         });
       }
 
-      let extraChargesList: Array<{ name: string; hsn?: string; amount: number }> = Array.isArray(data.extraCharges) ? data.extraCharges : [];
-      if (extraChargesList.length === 0 && typeof data.narration === 'string' && data.narration.includes('__EXTRA_CHARGES__:')) {
-        try {
-          const m = data.narration.match(/__EXTRA_CHARGES__:(.*?)(?:__END__|$)/);
-          if (m && m[1]) extraChargesList = JSON.parse(m[1]);
-        } catch {}
-      }
-      const totalExtraCharges = extraChargesList.reduce((acc, c) => {
-        const amt = Number(c.amount) || 0;
-        const cCurr = (c as any).currency || transactionCurrency;
-        if (cCurr === transactionCurrency) return acc + amt;
-        if (cCurr === 'USD' && transactionCurrency === 'INR') {
-          return acc + Math.round(amt * exchangeRate * 100) / 100;
-        }
-        if (cCurr === 'INR' && transactionCurrency === 'USD') {
-          return acc + Math.round((amt / (exchangeRate > 0 ? exchangeRate : 1)) * 100) / 100;
-        }
-        return acc + amt;
-      }, 0);
-      totalGrossAmount += totalExtraCharges;
-
-      // Header totals are the SUM OF THE LINES (each already net of its own
-      // discount) plus extra charges. Rebuilding them from gross used to drop
-      // the per-line discount entirely, so the header over-billed and never
-      // matched the sum of its own rows.
-      const extrasAdjusted = round2(
-        totalExtraCharges + (totalExtraCharges * addPct) / 100 - (totalExtraCharges * lessPct) / 100,
-      );
-      const taxableTotal = round2(totalTaxable + extrasAdjusted);
-      const taxTotal = round2(totalCgst + totalSgst + totalIgst);
-      const rawNet = round2(taxableTotal + taxTotal);
-      // Whole rupees for INR (the GST convention); a USD invoice keeps its cents
-      // instead of dumping up to half a dollar into Round-off.
-      const netAmount = roundNet(rawNet, calcCurrency);
-      const roundOff = round2(netAmount - rawNet);
-      const netAmountAlt = transactionCurrency === 'USD' ? Math.round(netAmount * exchangeRate * 100) / 100 : Math.round((netAmount / exchangeRate) * 100) / 100;
+      const totalCarats = totals.totalCarats;
+      const totalPieces = totals.totalPieces;
+      const totalGrossAmount = totals.totalGrossAmount;
+      const totalDiscount = totals.totalDiscount;
+      const totalCgst = totals.totalCgst;
+      const totalSgst = totals.totalSgst;
+      const totalIgst = totals.totalIgst;
+      const taxableTotal = totals.taxableTotal;
+      const netAmount = totals.netAmount;
+      const roundOff = totals.roundOff;
+      const netAmountAlt = altAmount(netAmount, calcCurrency, exchangeRate);
 
       // 1. Create Invoice Record — branch by type
       let createdInvoice: any;
@@ -740,10 +755,11 @@ export class InvoiceService {
             supplierId: partyId,
             supplierGstin: party.gstinNumber,
             supplierStateCode: party.stateCode,
-            placeOfSupply: party.stateCode,
+            placeOfSupply: taxRegime.placeOfSupply,
+            creditDays,
             brokerId,
             brokeragePct,
-            brokerageAmount: (taxableTotal * brokeragePct) / 100,
+            brokerageAmount: brokerId ? round2((taxableTotal * brokeragePct) / 100) : 0,
             totalCarats,
             totalPieces,
             totalGrossAmount,
@@ -786,10 +802,11 @@ export class InvoiceService {
             customerId: partyId,
             customerGstin: party.gstinNumber,
             customerStateCode: party.stateCode,
-            placeOfSupply: party.stateCode,
+            placeOfSupply: taxRegime.placeOfSupply,
+            creditDays,
             brokerId,
             brokeragePct,
-            brokerageAmount: (taxableTotal * brokeragePct) / 100,
+            brokerageAmount: brokerId ? round2((taxableTotal * brokeragePct) / 100) : 0,
             totalCarats,
             totalPieces,
             totalGrossAmount,
@@ -993,6 +1010,42 @@ export class InvoiceService {
         });
       }
 
+      // Brokerage: expense against the broker's account (INV-10).
+      await this.postBrokerage(tx, companyId, {
+        invoiceType,
+        brokerId,
+        amount: Number(createdInvoice.brokerageAmount) || 0,
+        currency: transactionCurrency,
+        exchangeRate,
+        invoiceDate,
+        sourceVoucherId: createdInvoice.id,
+        billNumber,
+      });
+
+      // A supplier's price-reduction note lowers the cost of its packets (STK-09).
+      if (invoiceType === 'PURCHASE_DEBIT_NOTE') {
+        await this.adjustPacketCostForNote(tx, companyId, { ...createdInvoice, invoiceType, items: parsedItems }, 1);
+      }
+
+      // A return / note reduces its parent bill's balance (INV-16).
+      if (isReducingNote(invoiceType) && createdInvoice.referenceInvoiceId) {
+        const applied = await this.applyNoteToParent(tx, companyId, createdInvoice, 1);
+        if (applied) {
+          const settledNote = isPurchase
+            ? await tx.purchaseInvoice.update({
+                where: { id: createdInvoice.id },
+                data: { jamaAmount: netAmount, outstandingAmount: 0, paymentStatus: PaymentStatus.PAID },
+              })
+            : await tx.saleInvoice.update({
+                where: { id: createdInvoice.id },
+                data: { jamaAmount: netAmount, outstandingAmount: 0, paymentStatus: PaymentStatus.PAID },
+              });
+          createdInvoice.jamaAmount = settledNote.jamaAmount;
+          createdInvoice.outstandingAmount = settledNote.outstandingAmount;
+          createdInvoice.paymentStatus = settledNote.paymentStatus;
+        }
+      }
+
       // 3. Stock Movements (Carat Adjustments)
       const hasStockInward = (invoiceType === 'PURCHASE_INVOICE' || invoiceType === 'SALE_RETURN');
       const isFinancialOnly = (invoiceType === 'SALE_DEBIT_NOTE' || invoiceType === 'PURCHASE_DEBIT_NOTE');
@@ -1029,7 +1082,9 @@ export class InvoiceService {
               : (invoiceType === 'SALE_RETURN'
                 ? StockStatus.AVAILABLE
                 : (invoiceType === 'PURCHASE_RETURN'
-                  ? StockStatus.RETURNED
+                  // Only a full return closes the packet; a partial one leaves
+                  // the balance in stock at its reduced carats / cost (STK-07).
+                  ? (remainingCarats <= 0.0001 ? StockStatus.RETURNED : StockStatus.AVAILABLE)
                   : packet.currentStatus));
 
             // Bug #13 fix: Use consistent pieces value (0 when uncounted, not defaulting to 1)
@@ -1070,7 +1125,7 @@ export class InvoiceService {
                   ? { increment: itemPieces }
                   : Math.max(0, (packet.pieceCount || 0) - itemPieces),
                 ...(invoiceType === 'PURCHASE_INVOICE'
-                  ? mergedPurchaseCost(packet, itemCarats, Number(item.rate))
+                  ? mergedPurchaseCost(packet, itemCarats, landedByRow.get(Number(item.rowNumber)) ?? Number(item.rate))
                   : {
                     totalCost: remainingCarats * Number(packet.costPerCarat || 0),
                     // Keep the base-currency mirror in step with the residual.
@@ -1107,30 +1162,204 @@ export class InvoiceService {
   }
 
   /**
+   * Knock a return / note off its parent bill (direction 1) or give it back
+   * (direction −1). The note's full amount, converted into the parent's
+   * currency, is moved through the parent's jama so outstanding stays
+   * net − jama -- the same rule cash/bank settlement uses. Returns false when
+   * the parent bill no longer exists.
+   */
+  /**
+   * STK-09: a supplier credit (purchase debit note) is a price reduction, so the
+   * cost of the packets it refers to falls by the note's taxable value. Lines
+   * naming a packet reduce that packet; a note with no packet lines is spread
+   * over its parent bill's packets pro rata by line value. direction -1 undoes
+   * an earlier application (edit / delete). Cost is kept in INR from then on.
+   */
+  private async adjustPacketCostForNote(tx: any, companyId: number, note: any, direction: 1 | -1): Promise<void> {
+    const rate = note.transactionCurrency === 'USD' ? Number(note.exchangeRate) || 1 : 1;
+    const taxableInr = (it: any) =>
+      round2(
+        (Number(it.netAmount || 0) - Number(it.cgstAmount || 0) - Number(it.sgstAmount || 0) - Number(it.igstAmount || 0)) * rate,
+      );
+    const items: any[] = Array.isArray(note.items) ? note.items : [];
+    const shares = new Map<number, number>();
+    const add = (packetId: number, amount: number) => shares.set(packetId, round2((shares.get(packetId) || 0) + amount));
+
+    for (const it of items) {
+      if (it.stockPacketId) add(Number(it.stockPacketId), taxableInr(it));
+    }
+    if (shares.size === 0 && note.referenceInvoiceId) {
+      const parent = await tx.purchaseInvoice.findFirst({
+        where: { id: Number(note.referenceInvoiceId), companyId },
+        include: { items: true },
+      });
+      const parentLines: any[] = (parent?.items || []).filter((p: any) => p.stockPacketId);
+      const basis = parentLines.reduce((a, p) => a + Number(p.grossAmount || 0), 0);
+      const total = round2(items.reduce((a, it) => a + taxableInr(it), 0));
+      if (basis > 0) {
+        for (const p of parentLines) add(Number(p.stockPacketId), round2((total * Number(p.grossAmount || 0)) / basis));
+      }
+    }
+
+    for (const [packetId, amount] of shares) {
+      const packet = await tx.stockPacket.findFirst({ where: { id: packetId, companyId, isDeleted: false } });
+      if (!packet) continue;
+      const currentInr =
+        packet.totalCostInr != null
+          ? Number(packet.totalCostInr)
+          : Number(packet.totalCost || 0) * (packet.costCurrency === 'USD' ? Number(packet.costExchangeRate) || 1 : 1);
+      const nextInr = Math.max(0, round2(currentInr - direction * amount));
+      const carats = Number(packet.caratWeight || 0);
+      const perCarat = carats > 0 ? round2(nextInr / carats) : Number(packet.costPerCaratInr ?? 0);
+      await tx.stockPacket.update({
+        where: { id: packetId },
+        data: {
+          costCurrency: 'INR' as any,
+          costExchangeRate: 1,
+          costPerCarat: perCarat,
+          totalCost: nextInr,
+          costPerCaratInr: perCarat,
+          totalCostInr: nextInr,
+        },
+      });
+    }
+  }
+
+  private async applyNoteToParent(tx: any, companyId: number, note: any, direction: 1 | -1): Promise<boolean> {
+    const parentId = Number(note.referenceInvoiceId);
+    if (!parentId) return false;
+    const purchaseSide = isPurchaseType(note.invoiceType as InvoiceType);
+    const table = purchaseSide ? tx.purchaseInvoice : tx.saleInvoice;
+    const parent = await table.findFirst({
+      where: {
+        id: parentId,
+        companyId,
+        isDeleted: false,
+        invoiceType: purchaseSide ? InvoiceType.PURCHASE_INVOICE : InvoiceType.SALE_INVOICE,
+      },
+    });
+    if (!parent) return false;
+
+    const noteCurrency: CalcCurrency = note.transactionCurrency === 'USD' ? 'USD' : 'INR';
+    const parentCurrency: CalcCurrency = parent.transactionCurrency === 'USD' ? 'USD' : 'INR';
+    // A dollar note converts at its own rate; a rupee note against a dollar
+    // bill has no meaningful rate of its own, so the bill's rate is used.
+    const rate = noteCurrency === 'USD' ? Number(note.exchangeRate) || 1 : Number(parent.exchangeRate) || 1;
+    const amount = convertAmount(Number(note.netAmount) || 0, noteCurrency, parentCurrency, rate);
+
+    const parentNet = Number(parent.netAmount) || 0;
+    const nextJama = Math.max(0, round2((Number(parent.jamaAmount) || 0) + direction * amount));
+    const nextOutstanding = Math.max(0, round2(parentNet - nextJama));
+    await table.update({
+      where: { id: parent.id },
+      data: { jamaAmount: nextJama, outstandingAmount: nextOutstanding, paymentStatus: paymentStatusFor(parentNet, nextJama) },
+    });
+    return true;
+  }
+
+  /**
+   * Post brokerage (INV-10): Dr Brokerage expense / Cr broker for a bill or
+   * debit note, the reverse for a return or reducing note. Entries carry the
+   * invoice as their source so edit and delete clear them with the rest.
+   */
+  private async postBrokerage(
+    tx: any,
+    companyId: number,
+    args: {
+      invoiceType: InvoiceType;
+      brokerId: number | null;
+      amount: number;
+      currency: 'USD' | 'INR';
+      exchangeRate: number;
+      invoiceDate: Date;
+      sourceVoucherId: number;
+      billNumber: string;
+    },
+  ): Promise<void> {
+    if (!args.brokerId || !(args.amount > 0.005)) return;
+    const expenseLedgerId = await resolveBrokerageLedgerId(tx, companyId);
+    const glAmount = args.currency === 'USD' ? round2(args.amount * args.exchangeRate) : round2(args.amount);
+    const reduces = isReducingNote(args.invoiceType);
+    const legs: Array<{ accountId: number; side: DebitCreditType }> = [
+      { accountId: expenseLedgerId, side: reduces ? DebitCreditType.CREDIT : DebitCreditType.DEBIT },
+      { accountId: args.brokerId, side: reduces ? DebitCreditType.DEBIT : DebitCreditType.CREDIT },
+    ];
+    for (const leg of legs) {
+      await tx.generalLedgerEntry.create({
+        data: {
+          companyId,
+          accountId: leg.accountId,
+          voucherDate: args.invoiceDate,
+          debitCreditType: leg.side,
+          amount: glAmount,
+          originalCurrency: args.currency,
+          originalAmount: round2(args.amount),
+          exchangeRate: args.exchangeRate,
+          sourceVoucherType: args.invoiceType as any,
+          sourceVoucherId: args.sourceVoucherId,
+          sourceBillNumber: args.billNumber,
+          narration: `Brokerage on ${args.billNumber}`,
+        },
+      });
+    }
+  }
+
+  /**
+   * Stones out on an open memo (Jhanghad), with the memo party, so a sale
+   * invoice to that party can pick them (INV-21).
+   */
+  async listMemoHolds(companyId: number) {
+    const memos = await this.prisma.challanVoucher.findMany({
+      where: {
+        companyId,
+        isDeleted: false,
+        purpose: 'TRADING_JHANGHAD',
+        status: { notIn: ['RETURNED', 'CLOSED', 'CANCELLED', 'CONVERTED'] },
+      },
+      select: {
+        partyId: true,
+        voucherNumber: true,
+        items: { select: { stockPacketId: true } },
+      },
+    });
+    const holds: Array<{ stockPacketId: number; partyId: number; memoNumber: string }> = [];
+    for (const memo of memos) {
+      for (const item of memo.items) {
+        if (item.stockPacketId) {
+          holds.push({ stockPacketId: item.stockPacketId, partyId: memo.partyId, memoNumber: memo.voucherNumber });
+        }
+      }
+    }
+    return holds;
+  }
+
+  /**
    * Delete an Invoice (Soft delete with ledger & stock reversal)
    * Bug #1 fix: Uses stockPacketId instead of qualityId for stock reversal
    * Bug #5 fix: Uses invoiceType to determine table, avoiding ID collision
    */
   async delete(id: number, companyId: number, invoiceTypeHint?: string) {
+    await assertExistingVoucherOpen(this.prisma, companyId, 'invoice', id, undefined, invoiceTypeHint); // FY-02
     // Determine which table to search based on type hint, or try both
     let invoice: any = null;
     let isPurchase = false;
 
     if (invoiceTypeHint && isPurchaseType(invoiceTypeHint as InvoiceType)) {
       invoice = await this.prisma.purchaseInvoice.findFirst({
-        where: { id, companyId, isDeleted: false },
+        where: { id, companyId, isDeleted: false, invoiceType: invoiceTypeHint as InvoiceType },
         include: { items: true },
       });
       isPurchase = true;
     } else if (invoiceTypeHint) {
       invoice = await this.prisma.saleInvoice.findFirst({
-        where: { id, companyId, isDeleted: false },
+        where: { id, companyId, isDeleted: false, invoiceType: invoiceTypeHint as InvoiceType },
         include: { items: true },
       });
     }
 
-    // Fallback: try both tables if no hint or hint didn't match
-    if (!invoice) {
+    // Fallback: try both tables only when no type was given (a typed request
+    // must not delete a different document that shares the id).
+    if (!invoice && !invoiceTypeHint) {
       invoice = await this.prisma.saleInvoice.findFirst({
         where: { id, companyId, isDeleted: false },
         include: { items: true },
@@ -1150,18 +1379,43 @@ export class InvoiceService {
     const hasStockOutward = (invoice.invoiceType === 'SALE_INVOICE' || invoice.invoiceType === 'PURCHASE_RETURN');
     const isFinancialOnly = (invoice.invoiceType === 'SALE_DEBIT_NOTE' || invoice.invoiceType === 'PURCHASE_DEBIT_NOTE');
 
+    // A bill with live returns / notes against it cannot go: their knock-off
+    // would be left pointing at a deleted bill.
+    if (invoice.invoiceType === 'SALE_INVOICE' || invoice.invoiceType === 'PURCHASE_INVOICE') {
+      const linkedWhere = { companyId, referenceInvoiceId: id, isDeleted: false };
+      const linked: Array<{ voucherNumber: string }> = isPurchase
+        ? await this.prisma.purchaseInvoice.findMany({ where: linkedWhere, select: { voucherNumber: true } })
+        : await this.prisma.saleInvoice.findMany({ where: linkedWhere, select: { voucherNumber: true } });
+      if (linked.length > 0) {
+        throw new BadRequestException(
+          `Cannot delete ${invoice.voucherNumber}: delete its linked returns/notes first (${linked.map((l) => l.voucherNumber).join(', ')})`,
+        );
+      }
+    }
+
     return this.prisma.$transaction(async (tx) => {
-      // 1. Soft-delete the invoice header
+      // 1. Soft-delete the invoice header. The row and its number are kept and
+      // marked CANCELLED so the series has no unexplained gap and GSTR-1 can
+      // report it as a cancelled document (INV-18).
       if (isPurchase) {
         await tx.purchaseInvoice.update({
           where: { id },
-          data: { isDeleted: true, deletedAt: new Date() },
+          data: { isDeleted: true, deletedAt: new Date(), status: InvoiceStatus.CANCELLED },
         });
       } else {
         await tx.saleInvoice.update({
           where: { id },
-          data: { isDeleted: true, deletedAt: new Date() },
+          data: { isDeleted: true, deletedAt: new Date(), status: InvoiceStatus.CANCELLED },
         });
+      }
+
+      if (invoice.invoiceType === 'PURCHASE_DEBIT_NOTE') {
+        await this.adjustPacketCostForNote(tx, companyId, invoice, -1);
+      }
+
+      // A return / note gives its amount back to the parent bill (INV-16).
+      if (isReducingNote(invoice.invoiceType) && invoice.referenceInvoiceId && noteIsApplied(invoice)) {
+        await this.applyNoteToParent(tx, companyId, invoice, -1);
       }
 
       // 2. Remove all related general ledger entries
@@ -1231,6 +1485,7 @@ export class InvoiceService {
    * Bug #6 fix: Uses invoiceType to determine correct table, avoiding ID collision
    */
   async update(id: number, companyId: number, data: Record<string, any>) {
+    await assertExistingVoucherOpen(this.prisma, companyId, 'invoice', id, data.invoiceDate, data.invoiceType); // FY-02
     // Bug #6 fix: Determine which table using invoiceType from data
     const hintType = data.invoiceType as string | undefined;
     let existing: any = null;
@@ -1290,13 +1545,21 @@ export class InvoiceService {
     const company = await this.prisma.company.findUnique({ where: { id: companyId } });
     const party = await this.prisma.account.findUnique({ where: { id: partyId } });
     if (!company || !party) throw new BadRequestException('Company or Party account not found');
+    const taxRegime = resolveTaxRegime({
+      company,
+      party,
+      isPurchaseSide: isPurchaseType(invoiceType),
+      placeOfSupply: data.placeOfSupply,
+      ...supplyTypeFlags(data.supplyType, existing),
+    });
 
     const billNumber = data.isManualBillNumber && data.billNumber ? data.billNumber : existing.voucherNumber;
 
-    const salesOrPurchaseLedgerId =
-      invoiceType === 'SALE_INVOICE' || invoiceType === 'SALE_DEBIT_NOTE' || invoiceType === 'SALE_RETURN'
-        ? await getOrCreateDefaultAccount(this.prisma, companyId, 'Sales A/c', 'Sales Accounts')
-        : await getOrCreateDefaultAccount(this.prisma, companyId, 'Purchase A/c', 'Purchase Accounts');
+    const salesOrPurchaseLedgerId = await resolveTradingLedgerId(
+      this.prisma,
+      companyId,
+      invoiceType === 'SALE_INVOICE' || invoiceType === 'SALE_DEBIT_NOTE' || invoiceType === 'SALE_RETURN' ? 'SALES' : 'PURCHASE',
+    );
 
     const cgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'CGST Input/Output', 'Duties & Taxes');
     const sgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'SGST Input/Output', 'Duties & Taxes');
@@ -1309,28 +1572,33 @@ export class InvoiceService {
       });
 
       const itemsData = Array.isArray(data.items) ? data.items : [];
-      let totalCarats = 0;
-      let totalPieces = 0;
-      let totalGrossAmount = 0;
-      let totalDiscount = 0;
-      let totalCgst = 0;
-      let totalSgst = 0;
-      let totalIgst = 0;
-      let totalTaxable = 0;
-
       const calcCurrency = transactionCurrency as CalcCurrency;
-      const lineCtx = {
+      // Extra charges arrive as a list; older clients only embedded them in the narration.
+      const extraChargesList =
+        Array.isArray(data.extraCharges) && data.extraCharges.length > 0 ? data.extraCharges : parseExtraCharges(data.narration);
+      const totalExtraCharges = extraChargesTotal(extraChargesList, calcCurrency, exchangeRate);
+      // Every figure comes from the same function the form uses, so what was
+      // shown while typing is what gets saved (INV-01).
+      const { totals, gstRates } = computeDocumentTotals(itemsData, companyQualities, invoiceDate, taxRegime, {
         addPct,
         lessPct,
-        // A missing state code on either side used to compare null === null and
-        // silently charge CGST+SGST on what may well be an inter-state supply.
-        // Fall back to the place of supply, and only then to the company state.
-        isSameState: resolveIsSameState(company.stateCode, party.stateCode, data.placeOfSupply),
         currency: calcCurrency,
         exchangeRate,
-      };
+        extraChargesTotal: totalExtraCharges,
+      });
 
       const toBaseCurrency = (v: number) => (calcCurrency === 'USD' ? round2(v * exchangeRate) : round2(v));
+      // Landed cost (STK-08): a purchase line's packet cost is its taxable value
+      // (after line discount, Add % and Less %) plus its pro-rata share of the
+      // extra charges, not the bare rate. GST is excluded (input credit).
+      const landedExtras = round2(totals.taxableTotal - totals.lines.reduce((a, l) => a + l.taxable, 0));
+      const landedFor = (index: number) => {
+        const l = totals.lines[index];
+        const share = totals.goodsGross > 0 ? (landedExtras * l.gross) / totals.goodsGross : 0;
+        const total = round2(l.taxable + share);
+        return { total, perCarat: l.carats > 0 ? total / l.carats : l.rate };
+      };
+      const landedByRow = new Map<number, number>(totals.lines.map((_l, i) => [i + 1, landedFor(i).perCarat]));
       // Stock cost is persisted three ways: as entered, the currency it was
       // entered in, and the base-currency equivalent. Previously only the raw
       // number was stored, so a USD purchase and an INR purchase were
@@ -1376,38 +1644,11 @@ export class InvoiceService {
       const parsedItems = [];
 
       for (const [index, it] of itemsData.entries()) {
-        // GST comes from the Quality master (the rate in force on the invoice
-        // date), never from the client payload: the form never sent gstPct, so
-        // create() saved zero tax while update() applied a client override --
-        // which made merely re-saving an invoice change its total.
-        const qualityForGst = companyQualities.find((q) => q.id === Number(it.qualityId));
-        const gstPct = resolveGstPct((qualityForGst as any)?.gstHistory, invoiceDate);
-        const discountPct = Number(it.discountPct) || 0;
-
-        const line = computeLineTotals(
-          {
-            carats: it.carats,
-            pieces: it.pieces,
-            isPiecesUncounted: it.isPiecesUncounted,
-            rate: it.rate,
-            discountPct,
-            gstPct,
-          },
-          lineCtx,
-        );
-        const { carats, pieces, rate } = line;
-
-        const { gross, taxable, cgst, sgst, igst } = line;
+        const line = totals.lines[index];
+        const gstPct = gstRates[index];
+        const discountPct = Math.min(100, Math.max(0, Number(it.discountPct) || 0));
+        const { carats, pieces, rate, gross, cgst, sgst, igst } = line;
         const netVal = line.net;
-
-        totalCarats += carats;
-        totalPieces += pieces;
-        totalGrossAmount += gross;
-        totalTaxable += taxable;
-        totalDiscount += line.discount + line.lessAmount;
-        totalCgst += cgst;
-        totalSgst += sgst;
-        totalIgst += igst;
         const rateAlt = altAmount(rate, calcCurrency, exchangeRate);
         const netAmountAltItem = altAmount(netVal, calcCurrency, exchangeRate);
 
@@ -1492,11 +1733,11 @@ export class InvoiceService {
                   bgm: cleanUpper(it.bgm),
                   certificateType: it.certificateType || null,
                   certificateNumber: it.certificateNumber || null,
-                  ...stockCostFields(Number(it.rate), Number(gross)),
+                  ...stockCostFields(landedFor(index).perCarat, landedFor(index).total),
                   caratWeight: 0,
                   pieceCount: 0,
                   currentStatus: StockStatus.AVAILABLE,
-                  registrationDate: new Date(),
+                  registrationDate: invoiceDate,
                 }
               });
 
@@ -1594,7 +1835,7 @@ export class InvoiceService {
                   bgm: it.bgm !== undefined ? cleanUpper(it.bgm) : pkt.bgm,
                   certificateType: it.certificateType !== undefined ? it.certificateType : pkt.certificateType,
                   certificateNumber: it.certificateNumber !== undefined ? it.certificateNumber : pkt.certificateNumber,
-                  ...stockCostFields(Number(it.rate), Number(gross)),
+                  ...stockCostFields(landedFor(index).perCarat, landedFor(index).total),
                 }
               });
             }
@@ -1614,7 +1855,7 @@ export class InvoiceService {
                   caratWeight: 0,
                   pieceCount: 0,
                   currentStatus: StockStatus.AVAILABLE,
-                  registrationDate: new Date(),
+                  registrationDate: invoiceDate,
                 }
               });
             }
@@ -1625,7 +1866,8 @@ export class InvoiceService {
         parsedItems.push({
           rowNumber: index + 1,
           qualityId: Number(it.qualityId),
-          hsnNumber: String(it.hsnNumber || '7113'),
+          // The quality master's HSN, not whatever the row carried (INV-05).
+          hsnNumber: String(quality?.hsnNumber || it.hsnNumber || '7113'),
           carats,
           pieces,
           rate,
@@ -1651,45 +1893,20 @@ export class InvoiceService {
       // No client-supplied tax override: GST is derived from the Quality master
       // above, so create() and update() can never disagree about one invoice.
 
-      let extraChargesList: Array<{ name: string; hsn?: string; amount: number }> = Array.isArray(data.extraCharges) ? data.extraCharges : [];
-      if (extraChargesList.length === 0 && typeof data.narration === 'string' && data.narration.includes('__EXTRA_CHARGES__:')) {
-        try {
-          const m = data.narration.match(/__EXTRA_CHARGES__:(.*?)(?:__END__|$)/);
-          if (m && m[1]) extraChargesList = JSON.parse(m[1]);
-        } catch {}
-      }
-      const totalExtraCharges = extraChargesList.reduce((acc, c) => {
-        const amt = Number(c.amount) || 0;
-        const cCurr = (c as any).currency || transactionCurrency;
-        if (cCurr === transactionCurrency) return acc + amt;
-        if (cCurr === 'USD' && transactionCurrency === 'INR') {
-          return acc + Math.round(amt * exchangeRate * 100) / 100;
-        }
-        if (cCurr === 'INR' && transactionCurrency === 'USD') {
-          return acc + Math.round((amt / (exchangeRate > 0 ? exchangeRate : 1)) * 100) / 100;
-        }
-        return acc + amt;
-      }, 0);
-      totalGrossAmount += totalExtraCharges;
-
-      // Header totals are the SUM OF THE LINES (each already net of its own
-      // discount) plus extra charges. Rebuilding them from gross used to drop
-      // the per-line discount entirely, so the header over-billed and never
-      // matched the sum of its own rows.
-      const extrasAdjusted = round2(
-        totalExtraCharges + (totalExtraCharges * addPct) / 100 - (totalExtraCharges * lessPct) / 100,
-      );
-      const taxableTotal = round2(totalTaxable + extrasAdjusted);
-      const taxTotal = round2(totalCgst + totalSgst + totalIgst);
-      const rawNet = round2(taxableTotal + taxTotal);
-      // Whole rupees for INR (the GST convention); a USD invoice keeps its cents
-      // instead of dumping up to half a dollar into Round-off.
-      const netAmount = roundNet(rawNet, calcCurrency);
-      const roundOff = round2(netAmount - rawNet);
-      const netAmountAlt = transactionCurrency === 'USD' ? Math.round(netAmount * exchangeRate * 100) / 100 : Math.round((netAmount / exchangeRate) * 100) / 100;
+      const totalCarats = totals.totalCarats;
+      const totalPieces = totals.totalPieces;
+      const totalGrossAmount = totals.totalGrossAmount;
+      const totalDiscount = totals.totalDiscount;
+      const totalCgst = totals.totalCgst;
+      const totalSgst = totals.totalSgst;
+      const totalIgst = totals.totalIgst;
+      const taxableTotal = totals.taxableTotal;
+      const netAmount = totals.netAmount;
+      const roundOff = totals.roundOff;
+      const netAmountAlt = altAmount(netAmount, calcCurrency, exchangeRate);
 
       const brokeragePct = Number(data.brokeragePct) || 0;
-      const brokerageAmount = (taxableTotal * brokeragePct) / 100;
+      const brokerageAmount = brokerId ? round2((taxableTotal * brokeragePct) / 100) : 0;
 
       // 1. Reverse old stock movements (Bug #2, #4 fix)
       const oldHasStockOutward = (existing.invoiceType === 'SALE_INVOICE' || existing.invoiceType === 'PURCHASE_RETURN');
@@ -1745,11 +1962,26 @@ export class InvoiceService {
       // 3. Update invoice header in the correct table
       let updatedInvoice: any;
 
-      const oldJama = Number(existing.jamaAmount) || 0;
-      const newOutstanding = Math.max(0, netAmount - oldJama);
-      const newPaymentStatus = (oldJama === 0 || newOutstanding === netAmount)
-        ? PaymentStatus.UNPAID
-        : (newOutstanding <= 0 ? PaymentStatus.PAID : PaymentStatus.PARTIAL);
+      // What is already settled against this document: payments and, for a
+      // bill, the returns/notes knocked off against it. Read from both jama
+      // and net − outstanding so a settlement recorded in only one of them
+      // still counts; the edited amount is then re-balanced against it
+      // (INV-19: a paid bill whose amount rises becomes PARTIAL again).
+      let settled = Math.max(
+        Number(existing.jamaAmount) || 0,
+        round2((Number(existing.netAmount) || 0) - (Number(existing.outstandingAmount) || 0)),
+      );
+      if (existing.invoiceType === 'PURCHASE_DEBIT_NOTE') {
+        await this.adjustPacketCostForNote(tx, companyId, existing, -1);
+      }
+      // A return / note is first taken back off its parent bill and re-applied
+      // with its new amount after the header is saved.
+      if (isReducingNote(existing.invoiceType) && existing.referenceInvoiceId && noteIsApplied(existing)) {
+        await this.applyNoteToParent(tx, companyId, existing, -1);
+        settled = Math.max(0, round2(settled - Number(existing.netAmount)));
+      }
+      const newOutstanding = Math.max(0, round2(netAmount - settled));
+      const newPaymentStatus = paymentStatusFor(netAmount, settled);
 
       if (existingIsPurchase) {
         updatedInvoice = await tx.purchaseInvoice.update({
@@ -1761,6 +1993,8 @@ export class InvoiceService {
             supplierId: partyId,
             supplierGstin: party.gstinNumber,
             supplierStateCode: party.stateCode,
+            placeOfSupply: taxRegime.placeOfSupply,
+            creditDays,
             brokerId,
             brokeragePct,
             brokerageAmount,
@@ -1776,6 +2010,7 @@ export class InvoiceService {
             netAmountAlt,
             transactionCurrency,
             exchangeRate,
+            jamaAmount: settled,
             outstandingAmount: newOutstanding,
             paymentStatus: newPaymentStatus as any,
             narration: data.narration || '',
@@ -1801,6 +2036,8 @@ export class InvoiceService {
             customerId: partyId,
             customerGstin: party.gstinNumber,
             customerStateCode: party.stateCode,
+            placeOfSupply: taxRegime.placeOfSupply,
+            creditDays,
             brokerId,
             brokeragePct,
             brokerageAmount,
@@ -1816,6 +2053,7 @@ export class InvoiceService {
             netAmountAlt,
             transactionCurrency,
             exchangeRate,
+            jamaAmount: settled,
             outstandingAmount: newOutstanding,
             paymentStatus: newPaymentStatus as any,
             narration: data.narration || '',
@@ -1977,6 +2215,41 @@ export class InvoiceService {
         });
       }
 
+      await this.postBrokerage(tx, companyId, {
+        invoiceType,
+        brokerId,
+        amount: brokerageAmount,
+        currency: transactionCurrency,
+        exchangeRate,
+        invoiceDate,
+        sourceVoucherId: id,
+        billNumber,
+      });
+
+      if (invoiceType === 'PURCHASE_DEBIT_NOTE') {
+        await this.adjustPacketCostForNote(
+          tx,
+          companyId,
+          { ...updatedInvoice, invoiceType, referenceInvoiceId: existing.referenceInvoiceId, items: parsedItems },
+          1,
+        );
+      }
+
+      if (isReducingNote(invoiceType) && existing.referenceInvoiceId) {
+        const applied = await this.applyNoteToParent(
+          tx,
+          companyId,
+          { ...updatedInvoice, invoiceType, referenceInvoiceId: existing.referenceInvoiceId },
+          1,
+        );
+        if (applied) {
+          const noteData = { jamaAmount: netAmount, outstandingAmount: 0, paymentStatus: PaymentStatus.PAID };
+          if (existingIsPurchase) await tx.purchaseInvoice.update({ where: { id }, data: noteData });
+          else await tx.saleInvoice.update({ where: { id }, data: noteData });
+          Object.assign(updatedInvoice, noteData);
+        }
+      }
+
       // 5. Re-create stock movements & update stock packets
       const hasStockInward = (invoiceType === 'PURCHASE_INVOICE' || invoiceType === 'SALE_RETURN');
       const hasStockOutward = (invoiceType === 'SALE_INVOICE' || invoiceType === 'PURCHASE_RETURN');
@@ -2015,7 +2288,9 @@ export class InvoiceService {
               : (invoiceType === 'SALE_RETURN'
                 ? StockStatus.AVAILABLE
                 : (invoiceType === 'PURCHASE_RETURN'
-                  ? StockStatus.RETURNED
+                  // Only a full return closes the packet; a partial one leaves
+                  // the balance in stock at its reduced carats / cost (STK-07).
+                  ? (remainingCarats <= 0.0001 ? StockStatus.RETURNED : StockStatus.AVAILABLE)
                   : packet.currentStatus));
 
             await tx.stockMovement.create({
@@ -2051,7 +2326,7 @@ export class InvoiceService {
                   ? Math.max(0, (packet.pieceCount || 0) - (item.pieces || 0))
                   : (packet.pieceCount || 0) + (item.pieces || 0),
                 ...(invoiceType === 'PURCHASE_INVOICE'
-                  ? mergedPurchaseCost(packet, itemCarats, Number(item.rate))
+                  ? mergedPurchaseCost(packet, itemCarats, landedByRow.get(Number(item.rowNumber)) ?? Number(item.rate))
                   : {
                     totalCost: remainingCarats * Number(packet.costPerCarat || 0),
                     // Keep the base-currency mirror in step with the residual.

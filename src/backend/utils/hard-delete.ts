@@ -172,4 +172,20 @@ export async function hardDeleteCompanyMasters(prisma: PrismaClient, companyId: 
   await prisma.voucherNumberSequence.deleteMany({ where: { companyId } });
   await prisma.notificationRecord.deleteMany({ where: { companyId } });
   await prisma.loan.deleteMany({ where: { companyId } });
+
+  // CMP-02: remaining company-owned rows. ExchangeRateLog has a foreign key to the
+  // company (no cascade) and made the delete fail with a bare "Request failed".
+  await prisma.exchangeRateLog.deleteMany({ where: { companyId } });
+  await prisma.stockAuditBatch.deleteMany({ where: { companyId } });
+  await prisma.reportValidationLog.deleteMany({ where: { companyId } });
+  await prisma.appNotification.deleteMany({ where: { companyId } });
+
+  const templates = await prisma.permissionTemplate.findMany({ where: { companyId }, select: { id: true } });
+  if (templates.length > 0) {
+    const templateIds = templates.map((t) => t.id);
+    await prisma.pagePermission.deleteMany({ where: { permissionTemplateId: { in: templateIds } } });
+    await prisma.modulePermission.deleteMany({ where: { permissionTemplateId: { in: templateIds } } });
+    await prisma.user.updateMany({ where: { permissionTemplateId: { in: templateIds } }, data: { permissionTemplateId: null } });
+    await prisma.permissionTemplate.deleteMany({ where: { companyId } });
+  }
 }

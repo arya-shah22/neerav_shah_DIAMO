@@ -49,7 +49,8 @@ export class JobController {
 
   async handlePreviewNumber(payload: { companyId: number; financialYearId?: number; type?: JobType }) {
     try {
-      const companyId = Number(payload.companyId || 1);
+      const companyId = Number(payload.companyId);
+      if (!companyId) return { success: false, error: 'Company is required' };
       const financialYearId = payload.financialYearId ? Number(payload.financialYearId) : undefined;
       const type = payload.type || JobType.JOB_INCOME;
       const data = await this.jobService.previewVoucherNumber(companyId, financialYearId, type);

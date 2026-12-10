@@ -12,6 +12,7 @@
 // ═══════════════════════════════════════════════════════════════
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { app } from 'electron';
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
@@ -181,19 +182,20 @@ export async function ensureDatabaseReady(databaseUrl: string): Promise<void> {
     await seedReferenceData(prisma);
 
     // ─── 4. Open LAN access for CLIENT PCs ───────────────────
-    // The bundled MySQL is initialized with only `<user>@localhost`, so a CLIENT
-    // PC connecting over the LAN is rejected at authentication with error 1130
-    // ("Host '<name>' is not allowed to connect to this MySQL server") — even
-    // though mysqld binds 0.0.0.0 and the port is reachable. Create a matching
-    // `<user>@'%'` account so clients using the same credentials can connect.
+    // CLIENT PCs connect over the LAN with a dedicated account (`diamo_lan`)
+    // that has its own generated password and rights on the DIAMO database
+    // only. The HOST's own login (usually root with no password) is never
+    // exposed to the network. The password is shown on the HOST's Database
+    // setup page and entered once on each CLIENT PC.
     // Non-fatal: a failure here only affects multi-PC (HOST/CLIENT) use.
     try {
-      const dbUser = decodeURIComponent(parsed.username) || 'root';
-      const dbPass = decodeURIComponent(parsed.password);
-      await ensureLanAccess(prisma, dbUser, dbPass);
-      console.log(`[DbBootstrap] LAN access ensured for '${dbUser}'@'%'`);
+      const hostUser = decodeURIComponent(parsed.username) || 'root';
+      const lanPassword = getOrCreateLanPassword();
+      await ensureLanUser(prisma, dbName, lanPassword);
+      await removeLegacyNetworkAccount(prisma, hostUser);
+      console.log(`[DbBootstrap] LAN account '${LAN_DB_USER}'@'%' ready (rights on \`${dbName}\` only)`);
     } catch (lanErr) {
-      console.warn('[DbBootstrap] Could not ensure LAN access — CLIENT PCs may fail to connect:', lanErr);
+      console.warn('[DbBootstrap] Could not set up the LAN account — CLIENT PCs may fail to connect:', lanErr);
     }
 
     console.log('[DbBootstrap] Database is ready');
@@ -202,21 +204,71 @@ export async function ensureDatabaseReady(databaseUrl: string): Promise<void> {
   }
 }
 
+/** MySQL account CLIENT PCs use to reach the HOST's database over the LAN. */
+export const LAN_DB_USER = 'diamo_lan';
+
+function getLanSecretPath(): string {
+  return path.join(app.getPath('userData'), 'lan_db_account.json');
+}
+
 /**
- * Create/refresh a `<user>@'%'` account so CLIENT PCs on the LAN can authenticate
- * against this HOST's MySQL. Runs as the local root, which holds the global
- * privileges needed for CREATE USER / GRANT. Idempotent — safe on every launch.
- *
- * SECURITY NOTE: this mirrors the host's own credentials. With the default
- * root/empty-password setup that means any device on the LAN can connect as root
- * with no password. That matches the app's existing single-trusted-LAN model;
- * set a database password in setup to lock it down.
+ * The LAN account's password: generated once per HOST installation and kept in
+ * the HOST's userData folder, so it survives restarts and app updates.
  */
-async function ensureLanAccess(prisma: PrismaClient, dbUser: string, dbPass: string): Promise<void> {
-  const u = dbUser.replace(/'/g, "''");
-  const p = dbPass.replace(/'/g, "''");
-  await prisma.$executeRawUnsafe(`CREATE USER IF NOT EXISTS '${u}'@'%' IDENTIFIED BY '${p}'`);
-  await prisma.$executeRawUnsafe(`ALTER USER '${u}'@'%' IDENTIFIED BY '${p}'`);
-  await prisma.$executeRawUnsafe(`GRANT ALL PRIVILEGES ON *.* TO '${u}'@'%' WITH GRANT OPTION`);
+export function getOrCreateLanPassword(): string {
+  const secretPath = getLanSecretPath();
+  try {
+    if (fs.existsSync(secretPath)) {
+      const saved = JSON.parse(fs.readFileSync(secretPath, 'utf-8'));
+      if (typeof saved?.password === 'string' && saved.password.length >= 12) return saved.password;
+    }
+  } catch (err) {
+    console.warn('[DbBootstrap] LAN account file unreadable — generating a new password:', err);
+  }
+  // Letters and digits only, so it can be typed on a CLIENT PC and needs no escaping.
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  const bytes = crypto.randomBytes(16);
+  const password = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+  fs.writeFileSync(secretPath, JSON.stringify({ user: LAN_DB_USER, password }, null, 2), { mode: 0o600 });
+  return password;
+}
+
+/** The LAN login a CLIENT PC must enter, for display on the HOST's setup page. */
+export function getLanCredentials(): { user: string; password: string } {
+  return { user: LAN_DB_USER, password: getOrCreateLanPassword() };
+}
+
+/**
+ * Create/refresh the `diamo_lan`@'%' account with rights on the DIAMO database
+ * only (no other databases, no user management, no GRANT OPTION). Runs as the
+ * local root, which holds the privileges needed for CREATE USER / GRANT.
+ * Idempotent — safe on every launch.
+ */
+async function ensureLanUser(prisma: PrismaClient, dbName: string, password: string): Promise<void> {
+  const p = password.replace(/'/g, "''");
+  await prisma.$executeRawUnsafe(`CREATE USER IF NOT EXISTS '${LAN_DB_USER}'@'%' IDENTIFIED BY '${p}'`);
+  await prisma.$executeRawUnsafe(`ALTER USER '${LAN_DB_USER}'@'%' IDENTIFIED BY '${p}'`);
+  await prisma.$executeRawUnsafe(
+    `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES, ` +
+      `CREATE TEMPORARY TABLES, LOCK TABLES ON \`${dbName}\`.* TO '${LAN_DB_USER}'@'%'`
+  );
   await prisma.$executeRawUnsafe('FLUSH PRIVILEGES');
+}
+
+/**
+ * Earlier versions created `<host user>@'%'` (normally root, often with no
+ * password) with ALL PRIVILEGES ON *.* WITH GRANT OPTION, exposing the whole
+ * server to the network. Remove that account; the HOST itself keeps using
+ * `<user>@localhost`.
+ */
+async function removeLegacyNetworkAccount(prisma: PrismaClient, hostUser: string): Promise<void> {
+  if (!hostUser || hostUser === LAN_DB_USER) return;
+  const u = hostUser.replace(/'/g, "''");
+  const rows = await prisma.$queryRawUnsafe<Array<{ c: bigint | number }>>(
+    `SELECT COUNT(*) AS c FROM mysql.user WHERE user = '${u}' AND host = '%'`
+  );
+  if (Number(rows?.[0]?.c ?? 0) === 0) return;
+  await prisma.$executeRawUnsafe(`DROP USER '${u}'@'%'`);
+  await prisma.$executeRawUnsafe('FLUSH PRIVILEGES');
+  console.log(`[DbBootstrap] Removed legacy network account '${hostUser}'@'%'`);
 }

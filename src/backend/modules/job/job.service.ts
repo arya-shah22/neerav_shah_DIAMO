@@ -7,11 +7,70 @@ import { PrismaService } from '../../database/prisma.service';
 import { JobType, VoucherStatus, StockStatus } from '@prisma/client';
 import { formatVoucherNumber, nextVoucherSequenceNumber } from '../../utils/voucher-number-formatter';
 import { getOrCreateDefaultAccount } from '../../utils/default-account-helper';
+import { assertDateOpenForPosting, assertExistingVoucherOpen } from '../../utils/fy-guard';
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** Readable names for the job-work service types (prints must not show raw enum values). */
+export const JOB_SERVICE_LABELS: Record<string, string> = {
+  MAKEABLE_TO_POLISH: 'Makeable to Polish',
+  ROUGH_TO_4P: 'Rough to 4P',
+  ROUGH_TO_POLISH: 'Rough to Polish',
+  DIAMOND_CONVERSION: 'Diamond Conversion',
+};
+
+const PARTY_PRINT_SELECT = {
+  id: true, accountName: true, city: true, stateCode: true, gstinNumber: true,
+  addressLine1: true, addressLine2: true, mobile: true,
+} as const;
 
 @Injectable()
 export class JobService {
   @Inject(PrismaService)
   private readonly prisma!: PrismaService;
+
+  /**
+   * Job-work income / expense ledgers. Re-uses an existing head (the seeded
+   * "Job Work Expense", or one created earlier) instead of creating a second
+   * group + ledger for the same head (JW-04). New heads go under the standard
+   * Direct Income / Direct Expenses groups.
+   */
+  private async resolveJobLedger(companyId: number, kind: 'INCOME' | 'EXPENSE'): Promise<number> {
+    const names = kind === 'INCOME'
+      ? ['Job Work Income', 'Job Processing Income']
+      : ['Job Work Expense', 'Job Processing Expense'];
+    const existing = await this.prisma.account.findFirst({
+      where: { companyId, isDeleted: false, accountName: { in: names } },
+      orderBy: { id: 'asc' },
+      select: { id: true, accountName: true },
+    });
+    if (existing) {
+      // Prefer the standard name when both exist
+      if (existing.accountName !== names[0]) {
+        const preferred = await this.prisma.account.findFirst({
+          where: { companyId, isDeleted: false, accountName: names[0] },
+          select: { id: true },
+        });
+        if (preferred) return preferred.id;
+      }
+      return existing.id;
+    }
+    return getOrCreateDefaultAccount(
+      this.prisma,
+      companyId,
+      names[0],
+      kind === 'INCOME' ? 'Direct Income' : 'Direct Expenses',
+    );
+  }
+
+  /** Resolve the financial year from the request, else the company's active year. */
+  private async resolveFinancialYearId(companyId: number, raw: unknown): Promise<number> {
+    const requested = Number(raw);
+    if (requested > 0) return requested;
+    const fy = await this.prisma.financialYear.findFirst({ where: { companyId, isActive: true } });
+    if (!fy) throw new BadRequestException('No active financial year found. Select a financial year first.');
+    return fy.id;
+  }
 
   /**
    * List all job vouchers by type
@@ -24,8 +83,8 @@ export class JobService {
         { id: 'desc' }
       ],
       include: {
-        party: { select: { id: true, accountName: true, city: true } },
-        subcontractorParty: { select: { id: true, accountName: true, city: true } },
+        party: { select: PARTY_PRINT_SELECT },
+        subcontractorParty: { select: PARTY_PRINT_SELECT },
         items: {
           include: { quality: true }
         }
@@ -154,7 +213,7 @@ export class JobService {
     }
 
     const sequence = await this.prisma.voucherNumberSequence.findFirst({
-      where: { companyId, financialYearId, voucherType: dbVoucherType as any },
+      where: { companyId, financialYearId: fy.id, voucherType: dbVoucherType as any },
     });
 
     const nextNum = (sequence?.currentNumber || 0) + 1;
@@ -172,6 +231,7 @@ export class JobService {
    * Creates a job voucher (Income/Expense), logs cost capitalization, and posts double-entry GL ledgers
    */
   async create(companyId: number, data: Record<string, any>) {
+    data.financialYearId = (await assertDateOpenForPosting(this.prisma, companyId, data.voucherDate)).id; // FY-01/FY-02
     const financialYearId = Number(data.financialYearId);
     const jobType = data.jobType as JobType;
     const partyId = Number(data.partyId);
@@ -189,10 +249,7 @@ export class JobService {
     const billNumber = billNumberInput || voucherNumber;
 
     // Accounts for double entry GL postings
-    const baseLedgerId =
-      jobType === JobType.JOB_INCOME
-        ? await getOrCreateDefaultAccount(this.prisma, companyId, 'Job Processing Income', 'Direct Incomes', 'INCOME')
-        : await getOrCreateDefaultAccount(this.prisma, companyId, 'Job Processing Expense', 'Direct Expenses', 'EXPENSE');
+    const baseLedgerId = await this.resolveJobLedger(companyId, jobType === JobType.JOB_INCOME ? 'INCOME' : 'EXPENSE');
 
     return this.prisma.$transaction(async (tx) => {
       const itemsList = Array.isArray(data.items) ? data.items : [];
@@ -355,6 +412,7 @@ export class JobService {
    * Delete a job voucher (removes GL postings, reverts cost capitalization values)
    */
   async delete(id: number, companyId: number) {
+    await assertExistingVoucherOpen(this.prisma, companyId, 'job', id); // FY-02
     const voucher = await this.prisma.jobVoucher.findFirst({
       where: { id, companyId, isDeleted: false },
       include: { items: true, costEntries: true }
@@ -416,9 +474,10 @@ export class JobService {
    * Create Stage 1 Unified Job Work Ticket (Inward Rough Received & Issued to Subcontractor)
    */
   async createUnifiedJobWork(companyId: number, data: Record<string, any>) {
-    const financialYearId = Number(data.financialYearId || 1);
+    data.financialYearId = (await assertDateOpenForPosting(this.prisma, companyId, data.voucherDate || new Date())).id; // FY-01/FY-02
+    const financialYearId = await this.resolveFinancialYearId(companyId, data.financialYearId);
     const partyId = Number(data.partyId || data.customerId);
-    const subcontractorPartyId = Number(data.subcontractorPartyId || data.subcontractorId);
+    const subcontractorPartyId = Number(data.subcontractorPartyId || data.subcontractorId) || null;
     const voucherDate = data.voucherDate ? new Date(data.voucherDate) : new Date();
     const serviceType = data.serviceType || 'DIAMOND_CONVERSION';
 
@@ -428,14 +487,26 @@ export class JobService {
     const contractorExpenseRate = Number(data.contractorExpenseRate) || 0;
     const gstRate = Number(data.gstRate) || 0;
 
-    const transactionCurrency = (data.transactionCurrency || 'INR') as 'INR' | 'USD';
-    const exchangeRate = Number(data.exchangeRate) || 1.0;
+    if (!partyId) throw new BadRequestException('Customer / party is required');
+    if (!subcontractorPartyId) throw new BadRequestException('Subcontractor is required');
+    if (inwardRoughCarats <= 0) throw new BadRequestException('Inward carats must be greater than 0');
+    if (clientBilledRate <= 0) throw new BadRequestException('Client billed rate must be greater than 0');
 
-    const clientBilledTotal = inwardRoughCarats * clientBilledRate;
-    const contractorExpenseTotal = inwardRoughCarats * contractorExpenseRate;
-    const totalAmountAlt = transactionCurrency === 'USD' ? clientBilledTotal * exchangeRate : clientBilledTotal / (exchangeRate || 1);
+    const transactionCurrency = (data.transactionCurrency === 'USD' ? 'USD' : 'INR') as 'INR' | 'USD';
+    const exchangeRate = Number(data.exchangeRate) > 0 ? Number(data.exchangeRate) : 0;
+    if (transactionCurrency === 'USD' && !exchangeRate) {
+      throw new BadRequestException('Exchange rate is required for a USD job-work ticket');
+    }
 
-    const voucherNumber = await this.generateVoucherNumber(companyId, financialYearId, JobType.JOB_INCOME, voucherDate);
+    const clientBilledTotal = round2(inwardRoughCarats * clientBilledRate);
+    const contractorExpenseTotal = round2(inwardRoughCarats * contractorExpenseRate);
+    const totalAmountAlt = transactionCurrency === 'USD'
+      ? round2(clientBilledTotal * exchangeRate)
+      : (exchangeRate > 1 ? round2(clientBilledTotal / exchangeRate) : 0);
+
+    const manualNumber = data.isManualBillNumber === true && data.billNumber ? String(data.billNumber).trim() : '';
+    const voucherNumber = manualNumber
+      || await this.generateVoucherNumber(companyId, financialYearId, JobType.JOB_INCOME, voucherDate);
 
     return this.prisma.jobVoucher.create({
       data: {
@@ -456,11 +527,11 @@ export class JobService {
         contractorExpenseTotal,
         gstRate,
         transactionCurrency: transactionCurrency as any,
-        exchangeRate,
+        exchangeRate: exchangeRate || 1,
         totalAmountAlt,
         totalCarats: inwardRoughCarats,
         totalAmount: clientBilledTotal,
-        narration: data.narration || `Jobwork Issue: ${serviceType}`,
+        narration: data.narration || `Jobwork Issue: ${JOB_SERVICE_LABELS[serviceType] || serviceType}`,
       },
     });
   }
@@ -469,6 +540,7 @@ export class JobService {
    * Update Stage 1 Unified Job Work Ticket
    */
   async updateUnifiedJobWork(companyId: number, voucherId: number, data: Record<string, any>) {
+    await assertExistingVoucherOpen(this.prisma, companyId, 'job', voucherId, data.voucherDate); // FY-02
     const voucher = await this.prisma.jobVoucher.findFirst({
       where: { id: voucherId, companyId, isDeleted: false },
     });
@@ -487,11 +559,16 @@ export class JobService {
     const gstRate = Number(data.gstRate ?? voucher.gstRate);
 
     const transactionCurrency = (data.transactionCurrency || voucher.transactionCurrency || 'INR') as 'INR' | 'USD';
-    const exchangeRate = Number(data.exchangeRate || voucher.exchangeRate) || 1.0;
+    const exchangeRate = Number(data.exchangeRate || voucher.exchangeRate) || 0;
+    if (transactionCurrency === 'USD' && !(exchangeRate > 0)) {
+      throw new BadRequestException('Exchange rate is required for a USD job-work ticket');
+    }
 
-    const clientBilledTotal = inwardRoughCarats * clientBilledRate;
-    const contractorExpenseTotal = inwardRoughCarats * contractorExpenseRate;
-    const totalAmountAlt = transactionCurrency === 'USD' ? clientBilledTotal * exchangeRate : clientBilledTotal / (exchangeRate || 1);
+    const clientBilledTotal = round2(inwardRoughCarats * clientBilledRate);
+    const contractorExpenseTotal = round2(inwardRoughCarats * contractorExpenseRate);
+    const totalAmountAlt = transactionCurrency === 'USD'
+      ? round2(clientBilledTotal * exchangeRate)
+      : (exchangeRate > 1 ? round2(clientBilledTotal / exchangeRate) : 0);
 
     return this.prisma.jobVoucher.update({
       where: { id: voucherId },
@@ -506,7 +583,7 @@ export class JobService {
         contractorExpenseTotal,
         gstRate,
         transactionCurrency: transactionCurrency as any,
-        exchangeRate,
+        exchangeRate: exchangeRate || 1,
         totalAmountAlt,
         totalCarats: inwardRoughCarats,
         totalAmount: clientBilledTotal,
@@ -555,25 +632,27 @@ export class JobService {
     let sgst = 0;
     let igst = 0;
 
-    const partyState = voucher.party?.stateCode || '01';
-    const isSameState = company.stateCode === partyState;
+    // Place of supply: the party's state. A party without a state code is treated as
+    // intra-state (company's own state) rather than guessing another state.
+    const partyState = voucher.party?.stateCode || company.stateCode;
+    const isSameState = !company.stateCode || company.stateCode === partyState;
 
     if (gstPct > 0) {
       if (isSameState) {
-        cgst = (clientTotal * (gstPct / 2)) / 100;
-        sgst = (clientTotal * (gstPct / 2)) / 100;
+        cgst = round2((clientTotal * (gstPct / 2)) / 100);
+        sgst = round2((clientTotal * (gstPct / 2)) / 100);
       } else {
-        igst = (clientTotal * gstPct) / 100;
+        igst = round2((clientTotal * gstPct) / 100);
       }
     }
-    const netClientTotal = clientTotal + cgst + sgst + igst;
+    const netClientTotal = round2(clientTotal + cgst + sgst + igst);
 
-    // Ledger account lookup
-    const incomeLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'Job Processing Income', 'Job Work Income', 'INCOME');
-    const expenseLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'Job Processing Expense', 'Job Work Expense', 'EXPENSE');
-    const cgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'CGST Input/Output', 'Duties & Taxes', 'LIABILITY');
-    const sgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'SGST Input/Output', 'Duties & Taxes', 'LIABILITY');
-    const igstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'IGST Input/Output', 'Duties & Taxes', 'LIABILITY');
+    // Ledger account lookup (existing Job Work heads, no duplicate groups)
+    const incomeLedgerId = await this.resolveJobLedger(companyId, 'INCOME');
+    const expenseLedgerId = await this.resolveJobLedger(companyId, 'EXPENSE');
+    const cgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'CGST Input/Output', 'Duties & Taxes');
+    const sgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'SGST Input/Output', 'Duties & Taxes');
+    const igstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'IGST Input/Output', 'Duties & Taxes');
 
     return this.prisma.$transaction(async (tx) => {
       // 1. Update Voucher
@@ -760,7 +839,7 @@ export class JobService {
           sourceVoucherId: voucher.id,
           transactionCurrency: currency as any,
           exchangeRate: exRate,
-          originalAmountAlt: currency === 'USD' ? netClientTotal * exRate : netClientTotal / (exRate || 1),
+          originalAmountAlt: currency === 'USD' ? round2(netClientTotal * exRate) : (exRate > 1 ? round2(netClientTotal / exRate) : 0),
         },
       });
 
@@ -782,7 +861,7 @@ export class JobService {
             sourceVoucherId: voucher.id,
             transactionCurrency: currency as any,
             exchangeRate: exRate,
-            originalAmountAlt: currency === 'USD' ? contractorTotal * exRate : contractorTotal / (exRate || 1),
+            originalAmountAlt: currency === 'USD' ? round2(contractorTotal * exRate) : (exRate > 1 ? round2(contractorTotal / exRate) : 0),
           },
         });
       }
@@ -795,6 +874,7 @@ export class JobService {
    * Cancel / Reverse a Job Work Ticket
    */
   async cancelUnifiedJobWork(companyId: number, voucherId: number) {
+    await assertExistingVoucherOpen(this.prisma, companyId, 'job', voucherId); // FY-02
     const voucher = await this.prisma.jobVoucher.findFirst({
       where: { id: voucherId, companyId, isDeleted: false },
     });
@@ -851,8 +931,8 @@ export class JobService {
     if (!voucher) throw new BadRequestException('Jobwork ticket not found');
 
     const company = await this.prisma.company.findUnique({ where: { id: companyId } });
-    const companyName = company ? company.companyName : 'DIAMO ERP';
-    const city = company ? company.city : 'Surat';
+    const companyName = company?.companyName || '';
+    const companyAddress = [company?.addressLine1, company?.city].filter(Boolean).join(', ');
 
     const PDFDocument = require('pdfkit');
 
@@ -874,7 +954,9 @@ export class JobService {
 
       // Header
       doc.fillColor(primaryColor).fontSize(18).font('Helvetica-Bold').text(companyName.toUpperCase(), 40, 40);
-      doc.fillColor(secondaryColor).fontSize(9).font('Helvetica').text(`Address: ${city}, India | GSTIN: ${(company as any)?.gstIn || '24AAACJ0000A1Z5'}`, 40, 62);
+      const companyLine = [companyAddress ? `Address: ${companyAddress}` : '', company?.gstinNumber ? `GSTIN: ${company.gstinNumber}` : '']
+        .filter(Boolean).join(' | ');
+      if (companyLine) doc.fillColor(secondaryColor).fontSize(9).font('Helvetica').text(companyLine, 40, 62);
 
       const docTitle = isClientMode ? 'JOB WORK INVOICE' : 'SUBCONTRACTOR WORK ORDER';
       doc.fillColor(primaryColor).fontSize(13).font('Helvetica-Bold').text(docTitle, 350, 40, { align: 'right', width: 205 });
@@ -886,15 +968,19 @@ export class JobService {
       // Privacy-guarded Party Box
       if (isClientMode) {
         doc.fillColor(primaryColor).fontSize(10).font('Helvetica-Bold').text('BILLED TO (CLIENT):', 40, 100);
-        doc.fillColor(secondaryColor).fontSize(10).font('Helvetica-Bold').text(voucher.party?.accountName || 'Customer Party', 40, 114);
-        if (voucher.party?.city) {
-          doc.fillColor(secondaryColor).fontSize(9).font('Helvetica').text(`Location: ${voucher.party.city}`, 40, 128);
+        doc.fillColor(secondaryColor).fontSize(10).font('Helvetica-Bold').text(voucher.party?.accountName || '—', 40, 114);
+        const partyLine = [voucher.party?.city ? `Location: ${voucher.party.city}` : '', voucher.party?.gstinNumber ? `GSTIN: ${voucher.party.gstinNumber}` : '']
+          .filter(Boolean).join(' | ');
+        if (partyLine) {
+          doc.fillColor(secondaryColor).fontSize(9).font('Helvetica').text(partyLine, 40, 128);
         }
       } else {
         doc.fillColor(primaryColor).fontSize(10).font('Helvetica-Bold').text('ISSUED TO (SUBCONTRACTOR UNIT):', 40, 100);
-        doc.fillColor(secondaryColor).fontSize(10).font('Helvetica-Bold').text(voucher.subcontractorParty?.accountName || 'Processing Subcontractor', 40, 114);
-        if (voucher.subcontractorParty?.city) {
-          doc.fillColor(secondaryColor).fontSize(9).font('Helvetica').text(`Location: ${voucher.subcontractorParty.city}`, 40, 128);
+        doc.fillColor(secondaryColor).fontSize(10).font('Helvetica-Bold').text(voucher.subcontractorParty?.accountName || '—', 40, 114);
+        const subLine = [voucher.subcontractorParty?.city ? `Location: ${voucher.subcontractorParty.city}` : '', voucher.subcontractorParty?.gstinNumber ? `GSTIN: ${voucher.subcontractorParty.gstinNumber}` : '']
+          .filter(Boolean).join(' | ');
+        if (subLine) {
+          doc.fillColor(secondaryColor).fontSize(9).font('Helvetica').text(subLine, 40, 128);
         }
       }
 
@@ -922,7 +1008,7 @@ export class JobService {
 
       const rowTop = tableTop + 30;
       doc.fillColor(secondaryColor).fontSize(9).font('Helvetica');
-      doc.text(voucher.serviceType || 'DIAMOND_CONVERSION', 48, rowTop, { width: 150 });
+      doc.text(JOB_SERVICE_LABELS[voucher.serviceType || ''] || voucher.serviceType || '—', 48, rowTop, { width: 150 });
       doc.text(`${inCarats.toFixed(3)} ct (${voucher.inwardPieceCount || 1} pcs)`, 170, rowTop, { width: 110, align: 'right' });
       doc.text(outCarats !== null ? `${outCarats.toFixed(3)} ct (${outPcs || 1} pcs)` : 'In Process', 290, rowTop, { width: 80, align: 'right' });
       doc.text(rate.toFixed(2), 380, rowTop, { width: 70, align: 'right' });

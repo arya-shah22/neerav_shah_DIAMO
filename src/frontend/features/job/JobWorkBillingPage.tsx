@@ -8,6 +8,28 @@ import {
 } from 'lucide-react';
 import { invokeIpc } from '../../../shared/utils/ipc';
 
+export interface IJobPartyPrint {
+  accountName: string;
+  city?: string | null;
+  stateCode?: string | null;
+  gstinNumber?: string | null;
+  addressLine1?: string | null;
+  addressLine2?: string | null;
+  mobile?: string | null;
+}
+
+export const JOB_SERVICE_LABELS: Record<string, string> = {
+  MAKEABLE_TO_POLISH: 'Makeable to Polish',
+  ROUGH_TO_4P: 'Rough to 4P',
+  ROUGH_TO_POLISH: 'Rough to Polish',
+  DIAMOND_CONVERSION: 'Diamond Conversion',
+};
+
+// SAC heading for job work on goods owned by someone else (Chapter 99, heading 9988).
+const JOB_WORK_SAC = '9988';
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
 export interface IJobWorkTicket {
   id: number;
   ticketNumber: string;
@@ -32,8 +54,18 @@ export interface IJobWorkTicket {
   transactionCurrency: 'INR' | 'USD';
   exchangeRate: number;
   issueDate: string;
+  /** ISO date for prints (issueDate is already formatted dd/mm/yyyy) */
+  voucherDateIso: string | null;
   completionDate?: string;
   stockPacketId?: string;
+  gstRate: number;
+  cgstAmount: number;
+  sgstAmount: number;
+  igstAmount: number;
+  /** Client bill incl. GST (posted figure once completed) */
+  netClientTotal: number;
+  customer: IJobPartyPrint | null;
+  subcontractor: IJobPartyPrint | null;
 }
 
 export const JobWorkBillingPage: React.FC = () => {
@@ -60,6 +92,7 @@ export const JobWorkBillingPage: React.FC = () => {
   const [selectedTicket, setSelectedTicket] = useState<IJobWorkTicket | null>(null);
   const [outwardPcs, setOutwardPcs] = useState<number>(1);
   const [pieceWeights, setPieceWeights] = useState<Array<number | string>>(['']);
+  const [completing, setCompleting] = useState(false);
 
   // DIAMO Standard Print Template State
   const [printData, setPrintData] = useState<any | null>(null);
@@ -75,15 +108,29 @@ export const JobWorkBillingPage: React.FC = () => {
       if (res?.success && Array.isArray(res.data)) {
         const mapped: IJobWorkTicket[] = res.data.map((v: any) => {
           const isCompleted = v.status === 'POSTED' || v.status === 'CLOSED';
+          const isCancelled = v.status === 'CANCELLED';
 
           // Read actual DB fields from unified schema
           const inCarats = Number(v.inwardRoughCarats || v.totalCarats || 0);
           const inPcs = Number(v.inwardPieceCount) || (v.items?.[0]?.pieces || 1);
           const clientRate = Number(v.clientBilledRate) || Number(v.items?.[0]?.rate || 0);
           const contractorRate = Number(v.contractorExpenseRate) || 0;
-          const clientTotal = Number(v.totalAmount) || (inCarats * clientRate);
-          const contractorTotal = Number(v.contractorExpenseTotal) || (inCarats * contractorRate);
-          const margin = clientTotal - contractorTotal;
+          const clientTotal = round2(Number(v.totalAmount) || (inCarats * clientRate));
+          const contractorTotal = round2(Number(v.contractorExpenseTotal) || (inCarats * contractorRate));
+          const margin = round2(clientTotal - contractorTotal);
+          const cgst = Number(v.cgstAmount) || 0;
+          const sgst = Number(v.sgstAmount) || 0;
+          const igst = Number(v.igstAmount) || 0;
+          const netClient = isCompleted && Number(v.netAmount) > 0 ? Number(v.netAmount) : round2(clientTotal + cgst + sgst + igst);
+          const toParty = (a: any): IJobPartyPrint | null => a ? {
+            accountName: a.accountName,
+            city: a.city ?? null,
+            stateCode: a.stateCode ?? null,
+            gstinNumber: a.gstinNumber ?? null,
+            addressLine1: a.addressLine1 ?? null,
+            addressLine2: a.addressLine2 ?? null,
+            mobile: a.mobile ?? null,
+          } : null;
 
           // Read actual outward fields (only populated after Stage 2 completion)
           const outCarats = isCompleted ? Number(v.outwardPolishedCarats || 0) : null;
@@ -94,16 +141,17 @@ export const JobWorkBillingPage: React.FC = () => {
             ticketNumber: v.voucherNumber || `JW-${v.id}`,
             ticketDate: v.voucherDate ? new Date(v.voucherDate).toLocaleDateString('en-IN') : '—',
             issueDate: v.voucherDate ? new Date(v.voucherDate).toLocaleDateString('en-IN') : '—',
-            customerName: v.party?.accountName || 'Customer Party',
+            voucherDateIso: v.voucherDate ? new Date(v.voucherDate).toISOString() : null,
+            customerName: v.party?.accountName || '—',
             customerId: v.partyId,
-            subcontractorName: v.subcontractorParty?.accountName || 'Subcontractor',
+            subcontractorName: v.subcontractorParty?.accountName || '—',
             subcontractorId: v.subcontractorPartyId || 0,
             serviceType: (v.serviceType || 'DIAMOND_CONVERSION') as IJobWorkTicket['serviceType'],
             inwardRoughCarats: inCarats,
             inwardPieceCount: inPcs,
             outwardPolishedCarats: outCarats,
             outwardPieceCount: outPcs,
-            status: isCompleted ? 'COMPLETED' : 'IN_PROCESS',
+            status: isCancelled ? 'CANCELLED' : isCompleted ? 'COMPLETED' : 'IN_PROCESS',
             clientBilledRate: clientRate,
             clientBilledTotal: clientTotal,
             contractorExpenseRate: contractorRate,
@@ -111,7 +159,14 @@ export const JobWorkBillingPage: React.FC = () => {
             netMarginAmount: margin,
             netMarginPct: clientTotal > 0 ? (margin / clientTotal) * 100 : 0,
             transactionCurrency: (v.transactionCurrency || 'INR') as 'INR' | 'USD',
-            exchangeRate: Number(v.exchangeRate) || 1.0,
+            exchangeRate: Number(v.exchangeRate) || 0,
+            gstRate: Number(v.gstRate) || 0,
+            cgstAmount: cgst,
+            sgstAmount: sgst,
+            igstAmount: igst,
+            netClientTotal: netClient,
+            customer: toParty(v.party),
+            subcontractor: toParty(v.subcontractorParty),
           };
         });
         setTickets(mapped);
@@ -140,25 +195,34 @@ export const JobWorkBillingPage: React.FC = () => {
     let expUsd = 0;
     let count = 0;
 
-    tickets.forEach((t) => {
-      if (t.status !== 'CANCELLED') {
-        const isUsd = t.transactionCurrency === 'USD';
-        if (isUsd) {
-          billedUsd += t.clientBilledTotal;
-          expUsd += t.contractorExpenseTotal;
-        } else {
-          billedInr += t.clientBilledTotal;
-          expInr += t.contractorExpenseTotal;
-        }
+    let commInr = 0;
+    let commUsd = 0;
 
-        if (t.status === 'IN_PROCESS') {
-          count += 1;
-        }
+    // Only completed tickets are billed (posted). Billed figures include GST;
+    // margin is on the taxable value (GST is not income).
+    tickets.forEach((t) => {
+      if (t.status === 'IN_PROCESS') {
+        count += 1;
+      }
+      if (t.status !== 'COMPLETED') return;
+      const isUsd = t.transactionCurrency === 'USD';
+      if (isUsd) {
+        billedUsd += t.netClientTotal;
+        expUsd += t.contractorExpenseTotal;
+        commUsd += t.netMarginAmount;
+      } else {
+        billedInr += t.netClientTotal;
+        expInr += t.contractorExpenseTotal;
+        commInr += t.netMarginAmount;
       }
     });
 
-    const commInr = billedInr - expInr;
-    const commUsd = billedUsd - expUsd;
+    billedInr = round2(billedInr);
+    billedUsd = round2(billedUsd);
+    expInr = round2(expInr);
+    expUsd = round2(expUsd);
+    commInr = round2(commInr);
+    commUsd = round2(commUsd);
 
     return {
       totalBilledInr: billedInr,
@@ -207,7 +271,7 @@ export const JobWorkBillingPage: React.FC = () => {
 
   // Complete & Bill Jobwork — calls backend to post 4-way GL entries in MySQL
   const handleCompleteJob = async () => {
-    if (!selectedTicket || !companyId) return;
+    if (!selectedTicket || !companyId || completing) return;
 
     // Strict validation: every piece must have weight > 0
     for (let i = 0; i < pieceWeights.length; i++) {
@@ -226,6 +290,7 @@ export const JobWorkBillingPage: React.FC = () => {
       return;
     }
 
+    setCompleting(true);
     try {
       showToast('Posting Converted Jobwork Invoice & 4-Way General Ledger entries...', 'info');
       
@@ -249,7 +314,9 @@ export const JobWorkBillingPage: React.FC = () => {
         showToast(`Failed: ${res?.error || 'Unknown error'}`, 'error');
       }
     } catch (err) {
-      showToast('Failed to complete jobwork billing', 'error');
+      showToast(`Failed to complete jobwork billing: ${err instanceof Error ? err.message : 'Unknown error'}`, 'error');
+    } finally {
+      setCompleting(false);
     }
   };
 
@@ -272,95 +339,86 @@ export const JobWorkBillingPage: React.FC = () => {
     }
   };
 
-  // Open Standard DIAMO Print Preview Modal for Client Invoice (Billed to Arya Shah)
-  const handlePrintClientBill = async (ticket: IJobWorkTicket) => {
-    if (companyId) {
-      try {
-        const res = await invokeIpc<any>('print:get-template-config', { companyId, voucherType: 'JOB_INCOME' });
-        if (res?.success && res?.data) {
-          setPrintConfig(res.data);
-        } else {
-          setPrintConfig(null);
-        }
-      } catch (e) {
-        setPrintConfig(null);
-      }
-    }
-    const isCompleted = ticket.outwardPolishedCarats !== null;
-    let itemDesc = `${ticket.serviceType}`;
-    if (isCompleted) {
-      itemDesc += ` (Outward Polished Output: ${ticket.outwardPolishedCarats!.toFixed(3)} Cts in ${ticket.outwardPieceCount || 1} Pcs | Inward Rough: ${ticket.inwardRoughCarats.toFixed(3)} Cts / ${ticket.inwardPieceCount} Pc)`;
+  const describeTicket = (ticket: IJobWorkTicket) => {
+    let itemDesc = `Job work: ${JOB_SERVICE_LABELS[ticket.serviceType] || ticket.serviceType}`;
+    if (ticket.outwardPolishedCarats !== null) {
+      itemDesc += ` (Outward: ${ticket.outwardPolishedCarats.toFixed(3)} Cts in ${ticket.outwardPieceCount || 1} Pcs | Inward: ${ticket.inwardRoughCarats.toFixed(3)} Cts / ${ticket.inwardPieceCount} Pc)`;
     } else {
-      itemDesc += ` (Inward Rough: ${ticket.inwardRoughCarats.toFixed(3)} Cts / ${ticket.inwardPieceCount} Pc)`;
+      itemDesc += ` (Inward: ${ticket.inwardRoughCarats.toFixed(3)} Cts / ${ticket.inwardPieceCount} Pc)`;
     }
+    return itemDesc;
+  };
+
+  const loadPrintConfig = async (voucherType: 'JOB_INCOME' | 'JOB_EXPENSE') => {
+    if (!companyId) return;
+    try {
+      const res = await invokeIpc<any>('print:get-template-config', { companyId, voucherType });
+      setPrintConfig(res?.success && res?.data ? res.data : null);
+    } catch (e) {
+      setPrintConfig(null);
+    }
+  };
+
+  /** Rate is passed only for USD tickets, and only the ticket's own rate. */
+  const currencyFields = (ticket: IJobWorkTicket, amount: number) => (
+    ticket.transactionCurrency === 'USD' && ticket.exchangeRate > 0
+      ? { transactionCurrency: 'USD', exchangeRate: ticket.exchangeRate, totalAmountAlt: round2(amount * ticket.exchangeRate) }
+      : { transactionCurrency: ticket.transactionCurrency }
+  );
+
+  // Client bill: billed to the customer, with the customer's own GSTIN / address and the posted GST
+  const handlePrintClientBill = async (ticket: IJobWorkTicket) => {
+    await loadPrintConfig('JOB_INCOME');
+    const isCompleted = ticket.status === 'COMPLETED';
+    const net = isCompleted ? ticket.netClientTotal : ticket.clientBilledTotal;
 
     setPrintData({
-      invoiceType: 'JOB WORK BILLING INVOICE (CLIENT COPY)',
+      invoiceType: isCompleted ? 'JOB WORK TAX INVOICE' : 'JOB WORK ESTIMATE (NOT A TAX INVOICE)',
       voucherNumber: ticket.ticketNumber,
-      voucherDate: ticket.issueDate,
-      party: {
-        accountName: ticket.customerName,
-        city: 'Surat',
-        gstinNumber: '24AAACJ0000A1Z5',
-      },
+      voucherDate: ticket.voucherDateIso,
+      party: ticket.customer,
       items: [
         {
-          qualityName: itemDesc,
-          carats: ticket.inwardRoughCarats, // Actual original carats given by Party
-          pieces: ticket.inwardPieceCount,  // Actual original pieces given by Party
+          qualityName: describeTicket(ticket),
+          hsnCode: JOB_WORK_SAC,
+          carats: ticket.inwardRoughCarats,
+          pieces: ticket.inwardPieceCount,
           rate: ticket.clientBilledRate,
           amount: ticket.clientBilledTotal,
         }
       ],
-      netAmount: ticket.clientBilledTotal,
-      transactionCurrency: ticket.transactionCurrency,
-      exchangeRate: ticket.exchangeRate,
+      // Tax figures (same field names as sale invoices) for the print tax block
+      totalGrossAmount: ticket.clientBilledTotal,
+      gstRate: ticket.gstRate,
+      totalCgst: isCompleted ? ticket.cgstAmount : 0,
+      totalSgst: isCompleted ? ticket.sgstAmount : 0,
+      totalIgst: isCompleted ? ticket.igstAmount : 0,
+      netAmount: net,
+      ...currencyFields(ticket, net),
     });
   };
 
-  // Open Standard DIAMO Print Preview Modal for Subcontractor Slip (Issued to Jainee Jobwork)
+  // Vendor slip: issued to the subcontractor, with the subcontractor's own GSTIN / address
   const handlePrintVendorSlip = async (ticket: IJobWorkTicket) => {
-    if (companyId) {
-      try {
-        const res = await invokeIpc<any>('print:get-template-config', { companyId, voucherType: 'JOB_EXPENSE' });
-        if (res?.success && res?.data) {
-          setPrintConfig(res.data);
-        } else {
-          setPrintConfig(null);
-        }
-      } catch (e) {
-        setPrintConfig(null);
-      }
-    }
-    const isCompleted = ticket.outwardPolishedCarats !== null;
-    let itemDesc = `${ticket.serviceType}`;
-    if (isCompleted) {
-      itemDesc += ` (Outward Polished Output: ${ticket.outwardPolishedCarats!.toFixed(3)} Cts in ${ticket.outwardPieceCount || 1} Pcs | Inward Rough: ${ticket.inwardRoughCarats.toFixed(3)} Cts / ${ticket.inwardPieceCount} Pc)`;
-    } else {
-      itemDesc += ` (Inward Rough: ${ticket.inwardRoughCarats.toFixed(3)} Cts / ${ticket.inwardPieceCount} Pc)`;
-    }
+    await loadPrintConfig('JOB_EXPENSE');
 
     setPrintData({
-      invoiceType: 'JOB WORK ORDER (MANUFACTURER / SUBCONTRACTOR COPY)',
+      invoiceType: 'JOB WORK ORDER (SUBCONTRACTOR COPY)',
       voucherNumber: ticket.ticketNumber,
-      voucherDate: ticket.issueDate,
-      party: {
-        accountName: ticket.subcontractorName,
-        city: 'Surat',
-        gstinNumber: '24AAACJ0000A1Z5',
-      },
+      voucherDate: ticket.voucherDateIso,
+      party: ticket.subcontractor,
       items: [
         {
-          qualityName: itemDesc,
-          carats: ticket.inwardRoughCarats, // Actual original carats given by Party
-          pieces: ticket.inwardPieceCount,  // Actual original pieces given by Party
+          qualityName: describeTicket(ticket),
+          hsnCode: JOB_WORK_SAC,
+          carats: ticket.inwardRoughCarats,
+          pieces: ticket.inwardPieceCount,
           rate: ticket.contractorExpenseRate,
           amount: ticket.contractorExpenseTotal,
         }
       ],
       netAmount: ticket.contractorExpenseTotal,
-      transactionCurrency: ticket.transactionCurrency,
-      exchangeRate: ticket.exchangeRate,
+      ...currencyFields(ticket, ticket.contractorExpenseTotal),
     });
   };
 
@@ -394,15 +452,7 @@ export const JobWorkBillingPage: React.FC = () => {
     {
       key: 'serviceType',
       header: 'SERVICE',
-      render: (row) => {
-        const labels: Record<string, string> = {
-          MAKEABLE_TO_POLISH: 'Makeable to Polish',
-          ROUGH_TO_4P: 'Rough to 4P',
-          ROUGH_TO_POLISH: 'Rough to Polish',
-          DIAMOND_CONVERSION: 'Diamond Conversion',
-        };
-        return <Badge variant="info">{labels[row.serviceType] || row.serviceType}</Badge>;
-      },
+      render: (row) => <Badge variant="info">{JOB_SERVICE_LABELS[row.serviceType] || row.serviceType}</Badge>,
     },
     {
       key: 'inwardRoughCarats',
@@ -526,20 +576,20 @@ export const JobWorkBillingPage: React.FC = () => {
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '14px' }}>
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderLeft: '4px solid #0284c7', borderRadius: '12px', padding: '14px 18px' }}>
               <div style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase' }}>Billed to Clients (₹)</div>
-              <div style={{ fontSize: '20px', fontWeight: 800, color: '#0284c7', marginTop: '4px' }}>₹{totalBilledInr.toLocaleString('en-IN')}</div>
-              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>Gross INR Job Income</div>
+              <div style={{ fontSize: '20px', fontWeight: 800, color: '#0284c7', marginTop: '4px' }}>₹{totalBilledInr.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>Completed tickets, incl. GST</div>
             </div>
 
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderLeft: '4px solid #d97706', borderRadius: '12px', padding: '14px 18px' }}>
               <div style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase' }}>Contractor Cost (₹)</div>
-              <div style={{ fontSize: '20px', fontWeight: 800, color: '#d97706', marginTop: '4px' }}>₹{totalExpenseInr.toLocaleString('en-IN')}</div>
-              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>Gross INR Job Expense</div>
+              <div style={{ fontSize: '20px', fontWeight: 800, color: '#d97706', marginTop: '4px' }}>₹{totalExpenseInr.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+              <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>Completed tickets</div>
             </div>
 
             <div style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderLeft: '4px solid #16a34a', borderRadius: '12px', padding: '14px 18px' }}>
               <div style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-text-secondary)', textTransform: 'uppercase' }}>Net Margin (₹)</div>
-              <div style={{ fontSize: '20px', fontWeight: 800, color: '#16a34a', marginTop: '4px' }}>₹{netCommissionInr.toLocaleString('en-IN')}</div>
-              <div style={{ fontSize: '11px', color: '#16a34a', fontWeight: 600, marginTop: '2px' }}>INR Net Profit Margin</div>
+              <div style={{ fontSize: '20px', fontWeight: 800, color: '#16a34a', marginTop: '4px' }}>₹{netCommissionInr.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+              <div style={{ fontSize: '11px', color: '#16a34a', fontWeight: 600, marginTop: '2px' }}>Excl. GST, completed tickets</div>
             </div>
           </div>
         </div>
@@ -653,7 +703,7 @@ export const JobWorkBillingPage: React.FC = () => {
             <div style={{ background: 'var(--color-background-subtle, #f8fafc)', padding: '12px 16px', borderRadius: '8px', border: '1px solid var(--color-border)', fontSize: '13px' }}>
               <div><strong>Client:</strong> {selectedTicket.customerName}</div>
               <div><strong>Inward Rough Received:</strong> {selectedTicket.inwardRoughCarats.toFixed(3)} Cts ({selectedTicket.inwardPieceCount} Pc Rough)</div>
-              <div><strong>Service Type:</strong> {selectedTicket.serviceType}</div>
+              <div><strong>Service Type:</strong> {JOB_SERVICE_LABELS[selectedTicket.serviceType] || selectedTicket.serviceType}</div>
             </div>
 
             <div>
@@ -713,7 +763,7 @@ export const JobWorkBillingPage: React.FC = () => {
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', marginTop: '12px' }}>
               <Button variant="ghost" onClick={() => setReceiveModalOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={handleCompleteJob}>
+              <Button variant="primary" onClick={handleCompleteJob} disabled={completing} loading={completing}>
                 Complete Job & Post GL Ledger Entries
               </Button>
             </div>

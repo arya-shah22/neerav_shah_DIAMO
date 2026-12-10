@@ -8,9 +8,16 @@ import { Save, ArrowLeft, Plus, Trash2, Printer } from 'lucide-react';
 import { useIpc } from '../../hooks/useIpc';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
 import { useCompanyStore } from '../../state/company-store';
+import { useAuthStore } from '../../state/auth-store';
 import { Button, Input, Select, Badge, useToast } from '../../components/ui';
 import { PrintTemplate } from '../../components/ui/PrintTemplate';
-import { ChallanPurpose, ChallanStatus, CHALLAN_PURPOSE_LABELS, IChallanItem, CHALLAN_STATUS_LABELS, CHALLAN_STATUS_BADGE_VARIANT } from './challan.types';
+import {
+  ChallanPurpose, ChallanStatus, CHALLAN_PURPOSE_LABELS, IChallanItem, CHALLAN_STATUS_BADGE_VARIANT,
+  getChallanStatusLabel, getChallanStatusOptions, getChallanTerms,
+} from './challan.types';
+import { buildChallanPrintConfig, buildChallanPrintData, challanPurposeToVoucherType } from './challan-print';
+import { localDateInput } from '../../../shared/utils/formatters';
+import { isInvoiceParty } from '../../utils/party-filter';
 
 interface FormPageProps {
   purpose: ChallanPurpose;
@@ -29,6 +36,7 @@ interface AccountObj {
 interface QualityObj {
   id: number;
   qualityName: string;
+  hsnNumber?: string | null;
   isService?: boolean;
 }
 
@@ -56,6 +64,9 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
   const { showToast } = useToast();
   const { companyId, activeCompany } = useActiveCompany();
   const activeFinancialYear = useCompanyStore((s) => s.activeFinancialYear);
+  const userId = useAuthStore((s) => s.user?.id);
+  const terms = getChallanTerms(purpose);
+  const allowPartPacket = purpose === 'JOB_WORK';
 
   const [parties, setParties] = useState<AccountObj[]>([]);
   const [qualities, setQualities] = useState<QualityObj[]>([]);
@@ -68,9 +79,11 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
   const [showStatusModal, setShowStatusModal] = useState(false);
   const [targetStatus, setTargetStatus] = useState<string>('');
   const [returnItems, setReturnItems] = useState<{ id: number; rowNumber: number; qualityName: string; carats: number; pieces: number; returnedCarats: number; returnedPieces: number }[]>([]);
+  const [packetLimits, setPacketLimits] = useState<Record<number, { carats: number; pieces: number }>>({});
+  const [partyDetails, setPartyDetails] = useState<{ stateCode?: string | null; addressLine1?: string | null; addressLine2?: string | null } | null>(null);
 
   // Form states
-  const [challanDate, setChallanDate] = useState(new Date().toISOString().split('T')[0]);
+  const [challanDate, setChallanDate] = useState(localDateInput());
   const [partyId, setPartyId] = useState<string>('');
   const [mobile, setMobile] = useState('');
   const [city, setCity] = useState('');
@@ -81,7 +94,8 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
   const [isManualBillNumber, setIsManualBillNumber] = useState(false);
 
   const [transactionCurrency, setTransactionCurrency] = useState<'INR' | 'USD'>('INR');
-  const [exchangeRate, setExchangeRate] = useState<number>(90);
+  // No made-up default rate: prefilled from the latest saved rate for a new voucher, or the voucher's own rate.
+  const [exchangeRate, setExchangeRate] = useState<number>(0);
 
   // Items grid
   const [items, setItems] = useState<Partial<IChallanItem>[]>([
@@ -98,19 +112,16 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
   const { invoke: updateChallan } = useIpc('challan:update');
   const { invoke: updateChallanStatus } = useIpc('challan:update-status');
   const { invoke: getTemplateConfig } = useIpc<any>('print:get-template-config');
+  const { invoke: fetchLatestRate } = useIpc<any>('exchange-rate:latest');
 
   const handleOpenPrintPreview = async () => {
     setShowPrintModal(false);
+    let raw: any = null;
     if (companyId) {
-      let vType = 'MEMO_TRADING';
-      if (purpose === 'JOB_WORK') vType = 'MEMO_JOB_WORK';
-      else if (purpose === 'SALE_ORDER') vType = 'MEMO_SALE_ORDER';
-      else if (purpose === 'PURCHASE_ORDER') vType = 'MEMO_PURCHASE_ORDER';
-      const res = await getTemplateConfig({ companyId, voucherType: vType });
-      if (res?.success && res?.data) {
-        setPrintConfig(res.data);
-      }
+      const res = await getTemplateConfig({ companyId, voucherType: challanPurposeToVoucherType(purpose) });
+      if (res?.success && res?.data) raw = res.data;
     }
+    setPrintConfig(buildChallanPrintConfig(raw, purpose, activeCompany?.companyName || ''));
     setShowPrintPreview(true);
   };
 
@@ -126,7 +137,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
   useEffect(() => {
     if (!companyId) return;
     fetchAccounts({ companyId }).then((res) => {
-      if (res.success && res.data) setParties(res.data);
+      if (res.success && res.data) setParties(res.data.filter(isInvoiceParty));
     });
     fetchQualities({ companyId }).then((res) => {
       // Filter out service qualities for issues, keep for orders
@@ -152,7 +163,13 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
         }
       });
     }
-  }, [companyId, id, purpose, activeFinancialYear, fetchAccounts, fetchQualities, fetchStockPackets, fetchPreviewNo]);
+    if (!id) {
+      fetchLatestRate({ companyId }).then((res: any) => {
+        const latest = Number(res?.data?.exchangeRate);
+        if (res?.success && latest > 0) setExchangeRate(latest);
+      });
+    }
+  }, [companyId, id, purpose, activeFinancialYear, fetchAccounts, fetchQualities, fetchStockPackets, fetchPreviewNo, fetchLatestRate]);
 
   useEffect(() => {
     if (!companyId) return;
@@ -162,7 +179,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
         fetchQualities({ companyId }),
       ]);
       if (accRes.success && accRes.data) {
-        setParties(accRes.data);
+        setParties(accRes.data.filter(isInvoiceParty));
       }
       if (qlyRes.success && qlyRes.data) {
         setQualities(qlyRes.data);
@@ -190,6 +207,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
         setExpectedReturnDate(c.expectedReturnDate ? new Date(c.expectedReturnDate).toISOString().split('T')[0] : '');
         setNarration(c.narration || '');
         setChallanStatus(c.status);
+        setPartyDetails(c.party ? { stateCode: c.party.stateCode, addressLine1: c.party.addressLine1, addressLine2: c.party.addressLine2 } : null);
         if (c.transactionCurrency) setTransactionCurrency(c.transactionCurrency);
         if (c.exchangeRate) setExchangeRate(Number(c.exchangeRate));
 
@@ -208,6 +226,13 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
         if (usedPackets.length > 0) {
           setAvailablePackets(prev => [...prev, ...usedPackets]);
         }
+        // Rows on a saved challan may not issue more than they already hold (the packet's
+        // remaining weight is not known here); the server checks the real packet weight.
+        const limits: Record<number, { carats: number; pieces: number }> = {};
+        c.items.forEach((it: any) => {
+          if (it.stockPacketId) limits[it.stockPacketId] = { carats: Number(it.carats), pieces: it.pieces };
+        });
+        setPacketLimits(prev => ({ ...limits, ...prev }));
 
         setItems(c.items.map((it: any) => ({
           id: it.id,
@@ -218,7 +243,10 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
           rate: Number(it.rate),
           amount: Number(it.amount),
           stockPacketId: it.stockPacketId || null,
-          remarks: it.remarks || ''
+          stockPacketIdNumber: it.stockPacketIdNumber || null,
+          remarks: it.remarks || '',
+          returnedCarats: Number(it.returnedCarats) || 0,
+          returnedPieces: Number(it.returnedPieces) || 0,
         })));
       } else {
         showToast(res.error || 'Failed to load challan', 'error');
@@ -230,6 +258,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
   const handlePartyChange = (value: string) => {
     setPartyId(value);
     const selected = parties.find(p => p.id === Number(value));
+    setPartyDetails(selected ? { stateCode: (selected as any).stateCode, addressLine1: (selected as any).addressLine1, addressLine2: (selected as any).addressLine2 } : null);
     if (selected) {
       setMobile(selected.mobile || '');
       setCity(selected.city || '');
@@ -261,7 +290,11 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
   // Handle currency toggle with automatic rate conversion
   const handleCurrencyChange = (newCurr: 'INR' | 'USD') => {
     if (newCurr === transactionCurrency) return;
-    const rate = exchangeRate || 90;
+    const rate = Number(exchangeRate) || 0;
+    if (!(rate > 0) && items.some(row => Number(row.rate) > 0)) {
+      showToast('Enter the exchange rate before switching currency, so the rates can be converted', 'error');
+      return;
+    }
     const updated = items.map((row) => {
       if (!row.rate) return row;
       const newRate = newCurr === 'INR'
@@ -296,23 +329,46 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
           row.qualityId = pkt.qualityId;
           row.carats = pkt.caratWeight;
           row.pieces = pkt.pieceCount;
+          row.stockPacketIdNumber = pkt.stockIdNumber;
+          setPacketLimits(prev => ({ ...prev, [pkt.id]: { carats: Number(pkt.caratWeight), pieces: pkt.pieceCount } }));
           const pktCurr = pkt.originalCurrency || (pkt.targetSaleRateCurrency as any) || (pkt.costPerCarat < 1000 ? 'USD' : 'INR');
           const origRate = pkt.targetSaleRate || pkt.costPerCarat || 0;
-          const rateVal = exchangeRate || 90;
+          const rateVal = Number(exchangeRate) || 0;
 
-          // Convert rate if packet original currency differs from form transaction currency
+          // Convert rate if packet original currency differs from form transaction currency.
+          // Without an exchange rate the rate is left for the user to enter.
           let calculatedRate = origRate;
-          if (pktCurr === 'USD' && transactionCurrency === 'INR') {
-            calculatedRate = Math.round(origRate * rateVal * 100) / 100;
-          } else if (pktCurr === 'INR' && transactionCurrency === 'USD') {
-            calculatedRate = Math.round((origRate / rateVal) * 100) / 100;
+          if (pktCurr !== transactionCurrency) {
+            if (rateVal > 0) {
+              calculatedRate = pktCurr === 'USD'
+                ? Math.round(origRate * rateVal * 100) / 100
+                : Math.round((origRate / rateVal) * 100) / 100;
+            } else {
+              calculatedRate = 0;
+              showToast('Enter the exchange rate to convert the packet rate', 'info');
+            }
           }
 
           row.rate = calculatedRate;
           row.amount = Math.round(pkt.caratWeight * calculatedRate * 100) / 100;
         }
+      } else {
+        row.stockPacketIdNumber = null;
       }
     } else {
+      // Part of a packet may be issued on a job-work challan, never more than the packet holds (CH-04)
+      if (row.stockPacketId && (field === 'carats' || field === 'pieces')) {
+        const limit = packetLimits[row.stockPacketId];
+        const num = Number(value) || 0;
+        if (limit && field === 'carats' && num > limit.carats + 0.0005) {
+          showToast(`This packet has only ${limit.carats.toFixed(3)} ct`, 'error');
+          return;
+        }
+        if (limit && field === 'pieces' && num > limit.pieces) {
+          showToast(`This packet has only ${limit.pieces} pcs`, 'error');
+          return;
+        }
+      }
       row[field] = value as never;
       if (field === 'carats' || field === 'rate') {
         const carats = field === 'carats' ? Number(value) : (row.carats || 0);
@@ -351,6 +407,10 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
       showToast('Please ensure all items have selected qualities and carats greater than 0', 'error');
       return;
     }
+    if (transactionCurrency === 'USD' && !(Number(exchangeRate) > 0)) {
+      showToast('Please enter the exchange rate for a USD voucher', 'error');
+      return;
+    }
 
     const payload = {
       companyId,
@@ -362,7 +422,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
       expectedReturnDate: expectedReturnDate || null,
       narration,
       transactionCurrency,
-      exchangeRate,
+      exchangeRate: Number(exchangeRate) > 0 ? Number(exchangeRate) : null,
       isManualBillNumber,
       challanNumber: isManualBillNumber ? challanNumber : previewVoucherNo,
       billNumber: isManualBillNumber ? challanNumber : previewVoucherNo,
@@ -380,14 +440,14 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
     };
 
     const res = id
-      ? await updateChallan({ id: Number(id), companyId, data: payload })
-      : await createChallan({ companyId, financialYearId: activeFinancialYear.id, data: payload });
+      ? await updateChallan({ id: Number(id), companyId, data: payload, userId })
+      : await createChallan({ companyId, financialYearId: activeFinancialYear.id, data: payload, userId });
 
     if (res.success) {
-      showToast(id ? 'Challan updated successfully' : 'Challan created successfully', 'success');
+      showToast(`${terms.docName} ${id ? 'updated' : 'created'} successfully`, 'success');
       navigate(listRoute);
     } else {
-      showToast(res.error || 'Failed to save challan', 'error');
+      showToast(res.error || `Failed to save ${terms.docName.toLowerCase()}`, 'error');
     }
   };
 
@@ -397,6 +457,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
       id: Number(id),
       companyId,
       status,
+      userId,
       items: partialItems ? partialItems.map(it => ({
         id: it.id,
         returnedCarats: Number(it.returnedCarats) || 0,
@@ -404,7 +465,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
       })) : undefined
     });
     if (res.success) {
-      showToast(`Challan status updated to ${CHALLAN_STATUS_LABELS[status as ChallanStatus]}`, 'success');
+      showToast(`Status updated to ${getChallanStatusLabel(status, purpose)}`, 'success');
       setChallanStatus(status);
       setShowStatusModal(false);
       // Reload details
@@ -419,6 +480,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
             rate: Number(it.rate),
             amount: Number(it.amount),
             stockPacketId: it.stockPacketId || null,
+            stockPacketIdNumber: it.stockPacketIdNumber || null,
             remarks: it.remarks || '',
             returnedCarats: Number(it.returnedCarats) || 0,
             returnedPieces: Number(it.returnedPieces) || 0
@@ -434,30 +496,37 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
     if (!newStatus || newStatus === challanStatus) return;
     setTargetStatus(newStatus);
 
-    if (newStatus === 'PARTIALLY_RETURNED') {
+    // Job-work "Returned" asks for the received weight per line (process loss = issued - received)
+    if (newStatus === 'PARTIAL_RETURN' || (newStatus === 'RETURNED' && purpose === 'JOB_WORK')) {
+      const fullReturn = newStatus === 'RETURNED';
       const itemsToReturn = items.map(it => ({
         id: it.id || 0,
         rowNumber: it.rowNumber || 1,
         qualityName: qualities.find(q => q.id === Number(it.qualityId))?.qualityName || '—',
         carats: Number(it.carats) || 0,
         pieces: Number(it.pieces) || 1,
-        returnedCarats: Number(it.returnedCarats) || 0,
-        returnedPieces: Number(it.returnedPieces) || 0,
+        returnedCarats: fullReturn && !Number(it.returnedCarats) ? Number(it.carats) || 0 : Number(it.returnedCarats) || 0,
+        returnedPieces: fullReturn && !Number(it.returnedPieces) ? Number(it.pieces) || 0 : Number(it.returnedPieces) || 0,
       }));
       setReturnItems(itemsToReturn);
       setShowStatusModal(true);
     } else if (newStatus === 'CONVERTED') {
-      const firstPacketId = items.find((it) => it.stockPacketId)?.stockPacketId;
       const queryParams = new URLSearchParams();
-      if (firstPacketId) queryParams.set('packetId', String(firstPacketId));
       if (id) queryParams.set('challanId', String(id));
-      navigate(`/inventory/stock-conversion/new?${queryParams.toString()}`);
+      if (purpose === 'JOB_WORK') {
+        const firstPacketId = items.find((it) => it.stockPacketId)?.stockPacketId;
+        if (firstPacketId) queryParams.set('packetId', String(firstPacketId));
+        navigate(`/inventory/stock-conversion/new?${queryParams.toString()}`);
+      } else {
+        // Memo / sales order -> sale invoice; purchase order -> purchase invoice (CH-02)
+        navigate(`${purpose === 'PURCHASE_ORDER' ? '/transactions/purchases/new' : '/transactions/sales/new'}?${queryParams.toString()}`);
+      }
     } else if (newStatus === 'RETURNED') {
       if (confirm('Mark this challan as completely returned? All items will be marked fully returned, and reserved stock packets will become AVAILABLE.')) {
         await executeStatusUpdate(newStatus);
       }
     } else {
-      if (confirm(`Change status to ${CHALLAN_STATUS_LABELS[newStatus as ChallanStatus]}?`)) {
+      if (confirm(`Change status to ${getChallanStatusLabel(newStatus, purpose)}?`)) {
         await executeStatusUpdate(newStatus);
       }
     }
@@ -477,35 +546,36 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
     const selectedParty = parties.find(p => p.id === Number(partyId));
 
     const totalAmt = items.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-    const challanPrintData = {
+    const challanPrintData = buildChallanPrintData({
       voucherNumber: challanNumber || previewVoucherNo,
-      voucherDate: challanDate,
-      expectedReturnDate,
-      invoiceType: CHALLAN_PURPOSE_LABELS[purpose].toUpperCase(),
+      challanDate,
+      expectedReturnDate: expectedReturnDate || null,
       transactionCurrency,
       exchangeRate,
-      totalAmountAlt: totalAmt * (exchangeRate || 90),
+      totalAmount: totalAmt,
       party: selectedParty ? {
         accountName: selectedParty.accountName,
-        city: selectedParty.city || city,
-        mobile: selectedParty.mobile || mobile,
-        gstinNumber: selectedParty.gstinNumber || gstin,
-      } : { accountName: 'Cash Account', city, mobile, gstinNumber: gstin },
-      items: items.map((item, idx) => {
-        const qName = qualities.find(q => q.id === Number(item.qualityId))?.qualityName || 'Item';
+        city: city || selectedParty.city,
+        mobile: mobile || selectedParty.mobile,
+        gstinNumber: gstin || selectedParty.gstinNumber,
+        stateCode: partyDetails?.stateCode,
+        addressLine1: partyDetails?.addressLine1,
+        addressLine2: partyDetails?.addressLine2,
+      } : null,
+      items: items.map((item) => {
+        const q = qualities.find(qq => qq.id === Number(item.qualityId));
         return {
-          srNo: idx + 1,
-          hsnCode: '7102',
-          qualityName: qName,
-          carats: item.carats || 0,
-          pieces: item.pieces || 0,
-          rate: item.rate || 0,
-          amount: item.amount || 0,
+          qualityName: q?.qualityName || 'Item',
+          hsnCode: q?.hsnNumber || null,
+          packetNo: item.stockPacketIdNumber || null,
+          carats: Number(item.carats) || 0,
+          pieces: Number(item.pieces) || 0,
+          rate: Number(item.rate) || 0,
+          amount: Number(item.amount) || 0,
           remarks: item.remarks || '',
         };
       }),
-      netAmount: totalAmt,
-    };
+    }, purpose);
 
     return (
       <PrintTemplate
@@ -539,13 +609,13 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <span style={{ fontSize: 'var(--text-small)', color: 'var(--color-text-secondary)', fontWeight: 600 }}>STATUS:</span>
               <Badge variant={CHALLAN_STATUS_BADGE_VARIANT[challanStatus as ChallanStatus] || 'default'}>
-                {CHALLAN_STATUS_LABELS[challanStatus as ChallanStatus] || challanStatus}
+                {getChallanStatusLabel(challanStatus, purpose)}
               </Badge>
               <div style={{ width: '180px' }}>
                 <Select
                   value={challanStatus}
                   onChange={handleStatusChange}
-                  options={Object.entries(CHALLAN_STATUS_LABELS).map(([val, lbl]) => ({ value: val, label: lbl }))}
+                  options={getChallanStatusOptions(purpose, challanStatus)}
                   placeholder="Update Status"
                   searchable={false}
                   clearable={false}
@@ -613,7 +683,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
         />
 
         <Input
-          label="Challan Date *"
+          label={terms.dateLabel}
           type="date"
           value={challanDate}
           onChange={(e) => setChallanDate(e.target.value)}
@@ -621,7 +691,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
         />
 
         <Input
-          label="Expected Return Date"
+          label={terms.expectedDateLabel}
           type="date"
           value={expectedReturnDate}
           onChange={(e) => setExpectedReturnDate(e.target.value)}
@@ -640,9 +710,9 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
         />
 
         <Input
-          label="Exchange Rate ($1 = ₹) *"
+          label={`Exchange Rate ($1 = ₹)${transactionCurrency === 'USD' ? ' *' : ''}`}
           type="number"
-          value={exchangeRate}
+          value={exchangeRate || ''}
           onChange={(e) => handleExchangeRateChange(Number(e.target.value))}
           disabled={viewMode}
         />
@@ -732,7 +802,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
 
                   <td style={{ padding: '8px 4px' }}>
                     <Select
-                      value={String(row.qualityId)}
+                      value={row.qualityId ? String(row.qualityId) : ''}
                       onChange={(val: string) => handleRowChange(idx, 'qualityId', Number(val))}
                       options={qualities.map(q => ({ value: String(q.id), label: q.qualityName }))}
                       placeholder="Select Quality"
@@ -746,7 +816,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
                       type="number"
                       value={row.carats || ''}
                       onChange={(e) => handleRowChange(idx, 'carats', Number(e.target.value))}
-                      disabled={viewMode || !!row.stockPacketId}
+                      disabled={viewMode || (!!row.stockPacketId && !allowPartPacket)}
                     />
                   </td>
 
@@ -755,7 +825,7 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
                       type="number"
                       value={row.pieces || ''}
                       onChange={(e) => handleRowChange(idx, 'pieces', Number(e.target.value))}
-                      disabled={viewMode || !!row.stockPacketId}
+                      disabled={viewMode || (!!row.stockPacketId && !allowPartPacket)}
                     />
                   </td>
 
@@ -808,7 +878,9 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
                   <div>
                     <span>$ {totalAmount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                     <div style={{ fontSize: '11px', color: 'var(--color-text-secondary)', fontWeight: 500 }}>
-                      ₹ {(totalAmount * exchangeRate).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (@ ₹{exchangeRate})
+                      {exchangeRate > 0
+                        ? `₹ ${(Math.round(totalAmount * exchangeRate * 100) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (@ ₹${exchangeRate})`
+                        : 'Exchange rate not entered'}
                     </div>
                   </div>
                 ) : (
@@ -905,10 +977,12 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
             overflowY: 'auto'
           }}>
             <h3 style={{ fontSize: '18px', fontWeight: 700, marginBottom: '12px', color: 'var(--color-primary)' }}>
-              Register Goods Return
+              {purpose === 'JOB_WORK' ? 'Receive Goods Back from Job Work' : 'Register Goods Return'}
             </h3>
             <p style={{ fontSize: 'var(--text-small)', color: 'var(--color-text-secondary)', marginBottom: '20px' }}>
-              Specify the exact carat weight and number of pieces returned by the client.
+              {purpose === 'JOB_WORK'
+                ? 'Enter the weight and pieces received back. Any shortfall is booked as process loss and reduces the packet weight.'
+                : 'Specify the exact carat weight and number of pieces returned by the client.'}
             </p>
 
             <table style={{ width: '100%', borderCollapse: 'collapse', marginBottom: '20px', fontSize: 'var(--text-label)' }}>
@@ -917,8 +991,9 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
                   <th style={{ padding: '8px 4px' }}>Quality Name</th>
                   <th style={{ padding: '8px 4px', width: '100px' }}>Issued Carats</th>
                   <th style={{ padding: '8px 4px', width: '80px' }}>Issued Pcs</th>
-                  <th style={{ padding: '8px 4px', width: '120px' }}>Returned Carats</th>
-                  <th style={{ padding: '8px 4px', width: '100px' }}>Returned Pcs</th>
+                  <th style={{ padding: '8px 4px', width: '120px' }}>{purpose === 'JOB_WORK' ? 'Received Carats' : 'Returned Carats'}</th>
+                  <th style={{ padding: '8px 4px', width: '100px' }}>{purpose === 'JOB_WORK' ? 'Received Pcs' : 'Returned Pcs'}</th>
+                  {purpose === 'JOB_WORK' && <th style={{ padding: '8px 4px', width: '90px' }}>Loss (ct)</th>}
                 </tr>
               </thead>
               <tbody>
@@ -949,6 +1024,11 @@ export const ChallanFormPage: React.FC<FormPageProps> = ({ purpose, viewMode = f
                         }}
                       />
                     </td>
+                    {purpose === 'JOB_WORK' && (
+                      <td style={{ padding: '8px 4px' }}>
+                        {row.returnedCarats > 0 ? Math.max(0, row.carats - row.returnedCarats).toFixed(3) : '—'}
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

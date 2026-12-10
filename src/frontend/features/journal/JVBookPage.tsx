@@ -12,6 +12,7 @@ import { IAccount } from '../account/account.types';
 import { PrintTemplate } from '../../components/ui/PrintTemplate';
 
 import { useCompanyStore } from '../../state/company-store';
+import { localDateInput } from '../../../shared/utils/formatters';
 
 export const JVBookPage: React.FC = () => {
   const { showToast } = useToast();
@@ -20,6 +21,18 @@ export const JVBookPage: React.FC = () => {
   const [printData, setPrintData] = useState<any | null>(null);
   const [printConfig, setPrintConfig] = useState<any>(null);
   const { invoke: getTemplateConfig } = useIpc<any>('print:get-template-config');
+
+  // PT-05: print tooltip follows the template's paper size / orientation
+  const [printHint, setPrintHint] = useState('Print');
+  useEffect(() => {
+    if (!companyId) return;
+    getTemplateConfig({ companyId, voucherType: 'JOURNAL_VOUCHER' }).then((res) => {
+      const c = res.success ? res.data : null;
+      const size = c?.paperSize;
+      const ori = c?.orientation ? String(c.orientation).charAt(0).toUpperCase() + String(c.orientation).slice(1) : '';
+      setPrintHint(size ? `Print (${size}${ori ? ' ' + ori : ''})` : 'Print');
+    });
+  }, [companyId, getTemplateConfig]);
 
   const handlePrintClick = async (row: any) => {
     if (!companyId) return;
@@ -48,7 +61,7 @@ export const JVBookPage: React.FC = () => {
   const [billNumber, setBillNumber] = useState('');
   const [isManualBillNumber, setIsManualBillNumber] = useState(false);
   const [previewVoucherNo, setPreviewVoucherNo] = useState('');
-  const [voucherDate, setVoucherDate] = useState(new Date().toISOString().split('T')[0]);
+  const [voucherDate, setVoucherDate] = useState(localDateInput());
   const [drAccountId, setDrAccountId] = useState<number | null>(null);
   const [crAccountId, setCrAccountId] = useState<number | null>(null);
   const [amount, setAmount] = useState<number>(0);
@@ -193,7 +206,7 @@ export const JVBookPage: React.FC = () => {
 
   // Multi-Currency state for JV Book
   const [transactionCurrency, setTransactionCurrency] = useState<'INR' | 'USD'>('INR');
-  const [exchangeRate, setExchangeRate] = useState<number>(90);
+  const [exchangeRate, setExchangeRate] = useState<number>(0); // 0 = not entered (no made-up default rate)
 
   // Bill Adjustment / Kasar Settlement states
   const [isBillAdjustment, setIsBillAdjustment] = useState(false);
@@ -283,6 +296,10 @@ export const JVBookPage: React.FC = () => {
     }
     if (amount <= 0) {
       showToast('Amount must be greater than zero', 'error');
+      return;
+    }
+    if (transactionCurrency === 'USD' && !(exchangeRate > 0)) {
+      showToast('Enter the exchange rate (₹ per $) for a USD voucher', 'error');
       return;
     }
 
@@ -396,6 +413,11 @@ export const JVBookPage: React.FC = () => {
           const base = Number(row.totalDebit);
           if (!row.narration) return `₹ ${base.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
           const parsed = JSON.parse(row.narration);
+          // JV-01: vouchers now store the net payable (party amount) in the narration
+          if (parsed.netAmount !== undefined) {
+            const net = Number(parsed.netAmount) * (Number(row.exchangeRate) > 0 ? Number(row.exchangeRate) : 1);
+            return `₹ ${net.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
+          }
           const sgstPct = Number(parsed.sgst) || 0;
           const cgstPct = Number(parsed.cgst) || 0;
           const igstPct = Number(parsed.igst) || 0;
@@ -454,7 +476,7 @@ export const JVBookPage: React.FC = () => {
       width: '120px',
       render: (row) => (
         <div style={{ display: 'flex', gap: '4px' }}>
-          <Button variant="ghost" size="sm" onClick={() => handlePrintClick(row)} title="Print A4 Layout">
+          <Button variant="ghost" size="sm" onClick={() => handlePrintClick(row)} title={printHint}>
             <Printer size={14} color="var(--color-primary)" />
           </Button>
           <Button variant="ghost" size="sm" onClick={() => handleDelete(row.id, row.voucherNumber)} title="Delete">
@@ -684,11 +706,11 @@ export const JVBookPage: React.FC = () => {
             value={transactionCurrency}
             onChange={(val) => {
               const newCurrency = val as 'INR' | 'USD';
-              const rate = exchangeRate > 0 ? exchangeRate : 90;
+              const rate = exchangeRate;
               if (newCurrency === 'INR' && transactionCurrency === 'USD') {
-                if (amount > 0) setAmount(Number((amount * rate).toFixed(2)));
+                if (amount > 0 && rate > 0) setAmount(Number((amount * rate).toFixed(2)));
               } else if (newCurrency === 'USD' && transactionCurrency === 'INR') {
-                if (amount > 0) setAmount(Number((amount / rate).toFixed(2)));
+                if (amount > 0 && rate > 0) setAmount(Number((amount / rate).toFixed(2)));
               }
               setTransactionCurrency(newCurrency);
             }}
@@ -702,8 +724,9 @@ export const JVBookPage: React.FC = () => {
             <Input
               label="Exchange Rate (₹/$)"
               type="number"
-              value={exchangeRate}
-              onChange={(e) => setExchangeRate(Number(e.target.value) || 1)}
+              placeholder="e.g. 85.00"
+              value={exchangeRate > 0 ? exchangeRate : ''}
+              onChange={(e) => setExchangeRate(Number(e.target.value) || 0)}
             />
           )}
 
@@ -732,8 +755,8 @@ export const JVBookPage: React.FC = () => {
                 options={pendingBills.map((b) => {
                   const isUsd = b.transactionCurrency === 'USD';
                   const amt = Number(b.outstandingAmount);
-                  const exRate = Number(b.exchangeRate) || 90;
-                  const alt = b.outstandingAmountAlt ? Number(b.outstandingAmountAlt) : Math.round(amt * exRate);
+                  const exRate = Number(b.exchangeRate) || 0;
+                  const alt = b.outstandingAmountAlt ? Number(b.outstandingAmountAlt) : Math.round(amt * exRate * 100) / 100;
                   const text = isUsd
                     ? `${b.billNumber} (${new Date(b.billDate).toLocaleDateString('en-IN')}) — Unpaid: $${amt.toLocaleString('en-US', { minimumFractionDigits: 2 })} / ₹${alt.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
                     : `${b.billNumber} (${new Date(b.billDate).toLocaleDateString('en-IN')}) — Unpaid: ₹${amt.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
@@ -776,7 +799,7 @@ export const JVBookPage: React.FC = () => {
           )}
 
           <Input
-            label="Kasar / Discount Amount *"
+            label={isBillAdjustment ? 'Kasar / Discount Amount *' : 'Amount *'}
             type="number"
             placeholder="0.00"
             value={amount || ''}
@@ -909,7 +932,7 @@ export const JVBookPage: React.FC = () => {
                 <>
                   $ {Number(amount + sgstAmt + cgstAmt + igstAmt - tdsAmt).toLocaleString('en-US', { minimumFractionDigits: 2 })}
                   <span style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginLeft: '8px' }}>
-                    (₹ {Number((amount + sgstAmt + cgstAmt + igstAmt - tdsAmt) * (exchangeRate || 90)).toLocaleString('en-IN', { minimumFractionDigits: 2 })})
+                    (₹ {Number((amount + sgstAmt + cgstAmt + igstAmt - tdsAmt) * exchangeRate).toLocaleString('en-IN', { minimumFractionDigits: 2 })})
                   </span>
                 </>
               ) : (

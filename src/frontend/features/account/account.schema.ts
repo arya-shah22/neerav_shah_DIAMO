@@ -30,9 +30,9 @@ export const accountSchema = z.object({
   bankIfsc: z.string().max(11).optional().or(z.literal('')),
   openingBalanceAmount: z.number().default(0),
   openingBalanceType: z.enum(['DEBIT', 'CREDIT']).optional().nullable(),
-  addAllFirms: z.boolean().default(true),
+  addAllFirms: z.boolean().default(false),
   targetCompanyIds: z.array(z.number()).optional().default([]),
-  canBuySellBoth: z.boolean().optional().default(true),
+  canBuySellBoth: z.boolean().optional().default(false),
 });
 
 export type AccountFormData = z.infer<typeof accountSchema>;

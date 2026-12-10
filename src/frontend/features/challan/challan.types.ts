@@ -10,16 +10,19 @@ export type ChallanPurpose =
   | 'SALE_ORDER'
   | 'PURCHASE_ORDER';
 
+// Must match the Prisma `ChallanStatus` enum exactly — any other value is
+// rejected by the database ("Invalid value for argument status").
 export type ChallanStatus =
   | 'DRAFT'
   | 'ISSUED'
   | 'DISPATCHED'
-  | 'RECEIVED'
+  | 'PENDING'
+  | 'PARTIAL_RETURN'
   | 'RETURNED'
-  | 'PARTIALLY_RETURNED'
   | 'CONVERTED'
   | 'CLOSED'
-  | 'CANCELLED';
+  | 'CANCELLED'
+  | 'OVERDUE';
 
 export interface IChallanItem {
   id?: number;
@@ -33,10 +36,12 @@ export interface IChallanItem {
   returnedCarats?: number;
   returnedPieces?: number;
   stockPacketId?: number | null;
+  stockPacketIdNumber?: string | null;
   remarks?: string | null;
   quality?: {
     id: number;
     qualityName: string;
+    hsnNumber?: string | null;
   };
 }
 
@@ -68,6 +73,9 @@ export interface IChallan {
     mobile?: string | null;
     city?: string | null;
     gstinNumber?: string | null;
+    stateCode?: string | null;
+    addressLine1?: string | null;
+    addressLine2?: string | null;
   };
   items: IChallanItem[];
 }
@@ -85,12 +93,66 @@ export const CHALLAN_STATUS_LABELS: Record<ChallanStatus, string> = {
   DRAFT: 'Draft',
   ISSUED: 'Issued',
   DISPATCHED: 'Dispatched',
-  RECEIVED: 'Received',
+  PENDING: 'Pending',
+  PARTIAL_RETURN: 'Partially Returned',
   RETURNED: 'Returned',
-  PARTIALLY_RETURNED: 'Partially Returned',
   CONVERTED: 'Converted',
   CLOSED: 'Closed',
   CANCELLED: 'Cancelled',
+  OVERDUE: 'Overdue',
+};
+
+/** Order-specific wording (orders are not issued on approval, so nothing is "returned"). */
+const ORDER_STATUS_LABELS: Partial<Record<ChallanStatus, string>> = {
+  ISSUED: 'Open',
+  DISPATCHED: 'Dispatched',
+  CONVERTED: 'Invoiced',
+  CLOSED: 'Closed',
+  CANCELLED: 'Cancelled',
+};
+
+export const isOrderPurpose = (purpose: ChallanPurpose): boolean =>
+  purpose === 'SALE_ORDER' || purpose === 'PURCHASE_ORDER';
+
+/** Statuses a user may move a voucher to, per purpose. */
+export const CHALLAN_STATUS_OPTIONS_BY_PURPOSE: Record<ChallanPurpose, ChallanStatus[]> = {
+  TRADING_JHANGHAD: ['ISSUED', 'PARTIAL_RETURN', 'RETURNED', 'CONVERTED', 'CLOSED', 'CANCELLED'],
+  JOB_WORK: ['ISSUED', 'PARTIAL_RETURN', 'RETURNED', 'CONVERTED', 'CLOSED', 'CANCELLED'],
+  SALE_ORDER: ['ISSUED', 'DISPATCHED', 'CONVERTED', 'CLOSED', 'CANCELLED'],
+  PURCHASE_ORDER: ['ISSUED', 'CONVERTED', 'CLOSED', 'CANCELLED'],
+  INTERNAL_TRANSFER: ['ISSUED', 'RETURNED', 'CLOSED', 'CANCELLED'],
+  CERTIFICATION: ['ISSUED', 'PARTIAL_RETURN', 'RETURNED', 'CLOSED', 'CANCELLED'],
+};
+
+export const getChallanStatusLabel = (status: string, purpose: ChallanPurpose): string => {
+  const s = status as ChallanStatus;
+  if (isOrderPurpose(purpose) && ORDER_STATUS_LABELS[s]) return ORDER_STATUS_LABELS[s]!;
+  if (purpose === 'TRADING_JHANGHAD' && s === 'CONVERTED') return 'Converted to Invoice';
+  return CHALLAN_STATUS_LABELS[s] || status;
+};
+
+/** Options for a status picker; keeps the current status selectable even if not in the purpose list. */
+export const getChallanStatusOptions = (purpose: ChallanPurpose, current?: string) => {
+  const list = [...CHALLAN_STATUS_OPTIONS_BY_PURPOSE[purpose]];
+  if (current && !list.includes(current as ChallanStatus) && CHALLAN_STATUS_LABELS[current as ChallanStatus]) {
+    list.unshift(current as ChallanStatus);
+  }
+  return list.map((value) => ({ value, label: getChallanStatusLabel(value, purpose) }));
+};
+
+/** Purpose-specific UI wording (CH-05). */
+export const getChallanTerms = (purpose: ChallanPurpose) => {
+  const isOrder = isOrderPurpose(purpose);
+  return {
+    docName: isOrder ? 'Order' : purpose === 'JOB_WORK' ? 'Job Work Challan' : 'Memo',
+    dateLabel: isOrder ? 'Order Date *' : 'Challan Date *',
+    expectedDateLabel: isOrder
+      ? (purpose === 'SALE_ORDER' ? 'Expected Delivery Date' : 'Expected Receipt Date')
+      : 'Expected Return Date',
+    printExpectedDateLabel: isOrder
+      ? (purpose === 'SALE_ORDER' ? 'DELIVERY BY' : 'EXPECTED BY')
+      : 'RETURN BY',
+  };
 };
 
 export const CHALLAN_STATUS_BADGE_VARIANT: Record<
@@ -100,10 +162,11 @@ export const CHALLAN_STATUS_BADGE_VARIANT: Record<
   DRAFT: 'default',
   ISSUED: 'primary',
   DISPATCHED: 'info',
-  RECEIVED: 'success',
+  PENDING: 'warning',
+  PARTIAL_RETURN: 'warning',
   RETURNED: 'success',
-  PARTIALLY_RETURNED: 'warning',
   CONVERTED: 'info',
   CLOSED: 'default',
   CANCELLED: 'danger',
+  OVERDUE: 'danger',
 };

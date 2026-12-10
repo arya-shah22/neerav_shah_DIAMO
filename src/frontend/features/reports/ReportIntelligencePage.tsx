@@ -4,21 +4,19 @@
 // ═══════════════════════════════════════════════════════════════
 
 import React, { useState, useEffect } from 'react';
-import { Search, Star, Play, FileText, Archive, Calendar, Plus, Trash2, ArrowRight, Folder, ShieldCheck, CheckCircle, AlertTriangle, Lock, Unlock, Printer, RefreshCw } from 'lucide-react';
+import { Search, Star, Play, FileText, Archive, Calendar, Plus, Trash2, ArrowRight, Folder, ShieldCheck, CheckCircle, AlertTriangle, Printer, RefreshCw } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { Button, Input } from '../../components/ui';
 import { useActiveCompany } from '../../hooks/useActiveCompany';
-import * as XLSX from 'xlsx';
 import {
-  getBalanceSheetPDFHtml,
-  getProfitLossPDFHtml,
-  getTrialBalancePDFHtml,
-  getCashFlowPDFHtml,
-  getFundFlowPDFHtml,
-  getStockReportPDFHtml,
-  getDayBookPDFHtml,
-  getOutstandingPDFHtml
-} from '../../utils/reportExports';
+  SCHEDULABLE_REPORT_PATHS,
+  SCHEDULE_FORMATS,
+  reportSchedulesKey,
+  reportArchivesKey,
+  readStoredList,
+  localDateStr,
+  runReportExport,
+} from '../../hooks/useReportScheduler';
 
 type IntelligenceTab = 'SEARCH_LIBRARY' | 'AUTOMATION' | 'ARCHIVES' | 'AUDIT';
 
@@ -72,57 +70,40 @@ export const ReportIntelligencePage: React.FC = () => {
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState<any>(null);
   const [validationHistory, setValidationHistory] = useState<any[]>([]);
-  const [periodLocked, setPeriodLocked] = useState(false);
-  const [lockDate, setLockDate] = useState('2026-03-31');
-  const [certifiedBy, setCertifiedBy] = useState('Auditor Arya Shah');
+  const [certifiedBy, setCertifiedBy] = useState('');
 
   useEffect(() => {
     // Load favorites
     const favs = localStorage.getItem('diamo_report_favs');
     if (favs) setFavorites(JSON.parse(favs));
 
-    // Load schedules
-    const schedList = localStorage.getItem('diamo_report_schedules');
-    if (schedList) {
-      setSchedules(JSON.parse(schedList));
+    // Schedules and archives are kept per company (no demo entries).
+    if (!companyId) {
+      setSchedules([]);
+      setArchives([]);
     } else {
-      const initial = [
-        { id: '1', name: 'Balance Sheet', destinationFolder: 'Documents/DIAMO_Auto_Exports', frequency: 'Monthly', format: 'PDF', status: 'ACTIVE' },
-        { id: '2', name: 'MIS & Analytics', destinationFolder: 'Desktop/ERP_Weekly_Stats', frequency: 'Weekly', format: 'Excel', status: 'ACTIVE' }
-      ];
-      setSchedules(initial);
-      localStorage.setItem('diamo_report_schedules', JSON.stringify(initial));
+      setSchedules(readStoredList(reportSchedulesKey(companyId)));
+
+      // Load archives and filter out deleted files
+      const parsed = readStoredList(reportArchivesKey(companyId));
+      setArchives(parsed);
+      if (parsed.length > 0) {
+        window.api.invoke('system:filter-existing-files', { archives: parsed }).then((res: any) => {
+          if (res && res.success && Array.isArray(res.archives)) {
+            setArchives(res.archives);
+            localStorage.setItem(reportArchivesKey(companyId), JSON.stringify(res.archives));
+          }
+        }).catch(() => undefined);
+      }
     }
 
-    // Load archives and filter out deleted files
-    const archList = localStorage.getItem('diamo_report_archives');
-    if (archList) {
-      const parsed = JSON.parse(archList);
-      window.api.invoke('system:filter-existing-files', { archives: parsed }).then((res: any) => {
-        if (res && res.success) {
-          setArchives(res.archives);
-          localStorage.setItem('diamo_report_archives', JSON.stringify(res.archives));
-        } else {
-          setArchives(parsed);
-        }
-      }).catch(() => {
-        setArchives(parsed);
-      });
-    } else {
-      const initialArch = [
-        { id: 'mock-3', version: 'v1.0.3', name: 'General Ledger', date: '17/07/2026 10:14 PM', format: 'PDF', trigger: 'Manual Export', params: 'FY 2026-27, Account: Arya' },
-        { id: 'mock-2', version: 'v1.0.2', name: 'Balance Sheet', date: '17/07/2026 09:30 AM', format: 'PDF', trigger: 'Auto Schedule', params: 'FY 2026-27, Date: 17/07/2026' },
-        { id: 'mock-1', version: 'v1.0.1', name: 'GSTR-1 Report', date: '16/07/2026 04:45 PM', format: 'Excel', trigger: 'Manual Export', params: 'Period: 01/07/2026 to 16/07/2026' }
-      ];
-      setArchives(initialArch);
-      localStorage.setItem('diamo_report_archives', JSON.stringify(initialArch));
+    // The old page-level "period lock" only lived in browser storage and locked nothing; drop its leftovers.
+    try {
+      localStorage.removeItem('diamo_period_locked');
+      localStorage.removeItem('diamo_lock_date');
+    } catch {
+      // storage unavailable
     }
-
-    // Load Period Lock Configurations
-    const isLocked = localStorage.getItem('diamo_period_locked') === 'true';
-    setPeriodLocked(isLocked);
-    const lockedUntil = localStorage.getItem('diamo_lock_date') || '2026-03-31';
-    setLockDate(lockedUntil);
 
     // Load validation history
     if (companyId) {
@@ -136,16 +117,15 @@ export const ReportIntelligencePage: React.FC = () => {
 
   // Synchronise state from background scheduler when updates occur in localStorage
   useEffect(() => {
+    if (!companyId) return;
     const handleStorageChange = () => {
-      const archList = localStorage.getItem('diamo_report_archives');
-      if (archList) setArchives(JSON.parse(archList));
-      const schedList = localStorage.getItem('diamo_report_schedules');
-      if (schedList) setSchedules(JSON.parse(schedList));
+      setArchives(readStoredList(reportArchivesKey(companyId)));
+      setSchedules(readStoredList(reportSchedulesKey(companyId)));
     };
 
     window.addEventListener('storage', handleStorageChange);
     return () => window.removeEventListener('storage', handleStorageChange);
-  }, []);
+  }, [companyId]);
 
   // Handle Search Input (Smart Query Parser)
   useEffect(() => {
@@ -195,11 +175,19 @@ export const ReportIntelligencePage: React.FC = () => {
 
   // Add Schedule
   const addSchedule = () => {
+    if (!companyId) {
+      alert('Open a company before creating a schedule.');
+      return;
+    }
     if (!newSched.destinationFolder.trim()) {
       alert('Please specify a target folder path for auto-exports.');
       return;
     }
-    const reportName = ALL_REPORTS.find(r => r.path === newSched.reportPath)?.name || 'Custom Report';
+    if (!SCHEDULABLE_REPORT_PATHS.includes(newSched.reportPath)) {
+      alert('This report cannot be exported automatically.');
+      return;
+    }
+    const reportName = ALL_REPORTS.find(r => r.path === newSched.reportPath)?.name || 'Report';
     const newRecord = {
       id: Date.now().toString(),
       name: reportName,
@@ -207,18 +195,24 @@ export const ReportIntelligencePage: React.FC = () => {
       destinationFolder: newSched.destinationFolder,
       frequency: newSched.frequency,
       format: newSched.format,
-      status: 'ACTIVE'
+      status: 'ACTIVE',
+      createdAt: new Date().toISOString(),
+      // First automatic run is the next period; "Trigger Now" exports immediately.
+      lastTriggered: localDateStr(),
     };
-    const updated = [...schedules, newRecord];
+    const updated = [...readStoredList(reportSchedulesKey(companyId)), newRecord];
     setSchedules(updated);
-    localStorage.setItem('diamo_report_schedules', JSON.stringify(updated));
+    localStorage.setItem(reportSchedulesKey(companyId), JSON.stringify(updated));
   };
 
   // Remove Schedule
   const deleteSchedule = (id: string) => {
-    const updated = schedules.filter(s => s.id !== id);
+    if (!companyId) return;
+    const target = schedules.find(s => s.id === id);
+    if (!window.confirm(`Delete the schedule "${target?.name || ''}"? Files already exported are kept.`)) return;
+    const updated = readStoredList(reportSchedulesKey(companyId)).filter((s: any) => s.id !== id);
     setSchedules(updated);
-    localStorage.setItem('diamo_report_schedules', JSON.stringify(updated));
+    localStorage.setItem(reportSchedulesKey(companyId), JSON.stringify(updated));
   };
 
   // Open Saved Version File Natively
@@ -239,9 +233,10 @@ export const ReportIntelligencePage: React.FC = () => {
 
   // Delete Archive Entry
   const deleteArchiveEntry = (id: string) => {
+    if (!companyId) return;
     const updated = archives.filter(a => a.id !== id);
     setArchives(updated);
-    localStorage.setItem('diamo_report_archives', JSON.stringify(updated));
+    localStorage.setItem(reportArchivesKey(companyId), JSON.stringify(updated));
   };
 
   // Run Health diagnostics reconciliation matrix
@@ -265,6 +260,10 @@ export const ReportIntelligencePage: React.FC = () => {
   // Sign and Certify report validation certificate
   const signAndCertify = async () => {
     if (!companyId || !validationResult) return;
+    if (!certifiedBy.trim()) {
+      alert('Enter the name of the person certifying this report.');
+      return;
+    }
     try {
       const payload = {
         companyId,
@@ -276,7 +275,13 @@ export const ReportIntelligencePage: React.FC = () => {
       };
       const res: any = await window.api.invoke('report:generate-certificate', payload);
       if (res && res.success) {
-        alert(`Validation Certificate successfully generated & registered!\nCertificate No: ${res.certificateNo}`);
+        alert(
+          `Validation Certificate generated & registered.\nCertificate No: ${res.certificateNo}` +
+            (res.status ? `\nStatus: ${res.status}` : '') +
+            (res.status && res.status !== validationResult.status
+              ? `\n(The checks were re-run when certifying; the recorded status is ${res.status}.)`
+              : ''),
+        );
         // Reload history list
         const histRes: any = await window.api.invoke('report:get-validation-history', { companyId });
         if (histRes && histRes.success) {
@@ -288,14 +293,6 @@ export const ReportIntelligencePage: React.FC = () => {
     } catch (e: any) {
       alert(`Error generating certificate: ${e.message}`);
     }
-  };
-
-  // Toggle Period Lock
-  const togglePeriodLock = (locked: boolean) => {
-    setPeriodLocked(locked);
-    localStorage.setItem('diamo_period_locked', String(locked));
-    localStorage.setItem('diamo_lock_date', lockDate);
-    alert(`Financial postings ${locked ? 'LOCKED' : 'UNLOCKED'} prior to date: ${lockDate}`);
   };
 
   // Print Validation Certificate
@@ -373,494 +370,22 @@ export const ReportIntelligencePage: React.FC = () => {
     printWindow.document.close();
   };
 
-  const generateReportHTML = (reportPath: string, _companyName: string, d: any): string => {
-    if (!activeCompany) return '';
-    const dateNow = new Date().toLocaleDateString('en-IN');
-    const filterDate = dateNow.split('/').reverse().join('-');
-    const startDate = '';
-    const endDate = dateNow.split('/').reverse().join('-');
-
-    if (reportPath === '/reports/balance-sheet') {
-      return getBalanceSheetPDFHtml(d, activeCompany, filterDate);
-    }
-    if (reportPath === '/reports/profit-loss') {
-      return getProfitLossPDFHtml(d, activeCompany, startDate, endDate);
-    }
-    if (reportPath === '/reports/trial-balance') {
-      return getTrialBalancePDFHtml(d, activeCompany, filterDate);
-    }
-    if (reportPath === '/reports/cash-flow') {
-      return getCashFlowPDFHtml(d, activeCompany, startDate, endDate);
-    }
-    if (reportPath === '/reports/fund-flow') {
-      return getFundFlowPDFHtml(d, activeCompany, startDate, endDate);
-    }
-    if (reportPath === '/reports/stock') {
-      return getStockReportPDFHtml(d, activeCompany, 'REGISTER');
-    }
-    if (reportPath === '/reports/day-book') {
-      return getDayBookPDFHtml(d, activeCompany, dateNow, null);
-    }
-    if (reportPath === '/reports/outstanding') {
-      return getOutstandingPDFHtml(d, activeCompany, 'RECEIVABLE');
-    }
-
-    return `<html><body><h1>Report not supported</h1></body></html>`;
-  };
-
-  // ═══════════════════════════════════════════════════════════════════
-  // CSV GENERATORS — Exact replicas of each page's handleExportCSV
-  // ═══════════════════════════════════════════════════════════════════
-
-  const generateCSVContent = (reportPath: string, d: any): string => {
-    // ── Balance Sheet CSV (exact replica of BalanceSheetPage.handleExportCSV) ──
-    if (reportPath === '/reports/balance-sheet') {
-      const rows: any[][] = [
-        ['LIABILITIES & CAPITAL', '', 'ASSETS', ''],
-        ['Group Name', 'Amount', 'Group Name', 'Amount'],
-      ];
-      const maxLength = Math.max((d.capital?.length || 0) + (d.liabilities?.length || 0), d.assets?.length || 0);
-      const liabList = [...(d.capital || []).map((c: any) => ({ name: c.groupName, amount: c.amount })), ...(d.liabilities || []).map((l: any) => ({ name: l.groupName, amount: l.amount }))];
-      for (let i = 0; i < maxLength; i++) {
-        const liab = liabList[i] || { name: '', amount: '' };
-        const asset = (d.assets || [])[i] || { name: '', amount: '' };
-        rows.push([liab.name ? `"${liab.name}"` : '', liab.amount, asset.name ? `"${asset.name}"` : '', asset.amount]);
-      }
-      rows.push([]);
-      rows.push(['"Total Liabilities & Capital"', (d.totalLiabilities || 0) + (d.totalCapital || 0), '"Total Assets"', d.totalAssets || 0]);
-      if (d.profitLossDetails) {
-        const pl = d.profitLossDetails;
-        rows.push([]);
-        rows.push(['TRADING & PROFIT & LOSS SUMMARY']);
-        rows.push(['Opening Stock', 0, 'Sales', pl.revenue?.sales || 0]);
-        rows.push(['Purchases', pl.costOfGoods?.purchases || 0, 'Direct Income', pl.revenue?.jobWorkIncome || 0]);
-        rows.push(['Direct Expenses', (pl.costOfGoods?.jobWorkExpense || 0) + (pl.costOfGoods?.directExpense || 0), 'Indirect Income', pl.otherIncome || 0]);
-        rows.push(['Indirect Expenses', pl.expenses?.operatingExpense || 0, 'Closing Stock', 0]);
-        rows.push([pl.netProfit < 0 ? 'NET LOSS' : '', pl.netProfit < 0 ? Math.abs(pl.netProfit) : '', pl.netProfit >= 0 ? 'NET PROFIT' : '', pl.netProfit >= 0 ? pl.netProfit : '']);
-      }
-      return rows.map(e => e.join(',')).join('\n');
-    }
-
-    // ── Profit & Loss CSV (exact replica of ProfitLossPage.handleExportCSV) ──
-    if (reportPath === '/reports/profit-loss') {
-      const rows: any[][] = [
-        ['SECTION', 'PARTICULARS', 'AMOUNT'],
-        ['1. REVENUE', 'Sales Income', d.revenue?.sales || 0],
-        ['', 'Job Work Income', d.revenue?.jobWorkIncome || 0],
-        ['', 'Total Revenue (A)', d.revenue?.total || 0],
-        [],
-        ['2. COST OF SALES', 'Purchases', d.costOfGoods?.purchases || 0],
-        ['', 'Job Work Expenses', d.costOfGoods?.jobWorkExpense || 0],
-        ['', 'Direct Expenses', d.costOfGoods?.directExpense || 0],
-        ['', 'Total Cost of Sales (B)', d.costOfGoods?.total || 0],
-        [],
-        ['GROSS PROFIT', 'Gross Profit (A - B)', d.grossProfit || 0],
-        [],
-        ['3. OPERATING EXPENSES', 'Indirect & Operating Expenses', d.expenses?.operatingExpense || 0],
-        ['', 'Total Operating Expenses (C)', d.expenses?.total || 0],
-        [],
-        ['4. OTHER INDIRECT INCOME', 'Interest & Other Incomes (D)', d.otherIncome || 0],
-        [],
-        ['NET PROFIT', 'Net Profit For The Period', d.netProfit || 0]
-      ];
-      return rows.map(e => e.map((val: any) => typeof val === 'string' ? `"${val}"` : val).join(',')).join('\n');
-    }
-
-    // ── Trial Balance CSV (exact replica of TrialBalancePage.handleExportCSV) ──
-    if (reportPath === '/reports/trial-balance') {
-      const headers = ['ACCOUNT GROUP', 'DEBIT (Dr)', 'CREDIT (Cr)'];
-      const rows = (d.groups || []).map((row: any) => [`"${row.groupName}"`, row.debit, row.credit]);
-      rows.push(['"Total Balance"', d.totalDebit || 0, d.totalCredit || 0]);
-      rows.push(['"Variance"', d.variance || 0, '']);
-      return [headers.join(','), ...rows.map((e: any) => e.join(','))].join('\n');
-    }
-
-    // ── Cash Flow CSV (exact replica of CashFlowPage.handleExportCSV) ──
-    if (reportPath === '/reports/cash-flow') {
-      const rows: any[][] = [
-        ['SECTION', 'PARTICULARS', 'INFLOW / (OUTFLOW)'],
-        ['Cash at Beginning of Period', '', d.openingCash || 0],
-        [],
-        ['1. OPERATING ACTIVITIES', 'Operating Inflows', d.operating?.inflow || 0],
-        ['', 'Operating Outflows', -(d.operating?.outflow || 0)],
-        ['', 'Net Operating Cash (A)', d.operating?.net || 0],
-        [],
-        ['2. INVESTING ACTIVITIES', 'Investing Inflows', d.investing?.inflow || 0],
-        ['', 'Investing Outflows', -(d.investing?.outflow || 0)],
-        ['', 'Net Investing Cash (B)', d.investing?.net || 0],
-        [],
-        ['3. FINANCING ACTIVITIES', 'Financing Inflows', d.financing?.inflow || 0],
-        ['', 'Financing Outflows', -(d.financing?.outflow || 0)],
-        ['', 'Net Financing Cash (C)', d.financing?.net || 0],
-        [],
-        ['NET CASH MOVEMENT', 'Net Change in Cash (A + B + C)', d.netChange || 0],
-        ['Cash at End of Period', '', d.closingCash || 0]
-      ];
-      return rows.map(e => e.map((val: any) => typeof val === 'string' ? `"${val}"` : val).join(',')).join('\n');
-    }
-
-    // ── Fund Flow CSV (exact replica of FundFlowPage.handleExportCSV) ──
-    if (reportPath === '/reports/fund-flow') {
-      const rows: any[][] = [
-        ['SECTION', 'PARTICULARS', 'OPENING', 'CLOSING', 'NET CHANGE'],
-        ['1. WORKING CAPITAL'],
-        ['Current Assets', '', d.workingCapital?.openingCurrentAssets || 0, d.workingCapital?.closingCurrentAssets || 0, (d.workingCapital?.closingCurrentAssets || 0) - (d.workingCapital?.openingCurrentAssets || 0)],
-        ['Current Liabilities', '', d.workingCapital?.openingCurrentLiabilities || 0, d.workingCapital?.closingCurrentLiabilities || 0, (d.workingCapital?.closingCurrentLiabilities || 0) - (d.workingCapital?.openingCurrentLiabilities || 0)],
-        ['Working Capital', '', d.workingCapital?.openingWorkingCapital || 0, d.workingCapital?.closingWorkingCapital || 0, d.workingCapital?.change || 0],
-        [],
-        ['2. SOURCES OF FUNDS'],
-        ...(d.sources || []).map((s: any) => [s.description, '', '', '', s.amount]),
-        ['Total Sources', '', '', '', d.sourcesTotal || 0],
-        [],
-        ['3. APPLICATION OF FUNDS'],
-        ...(d.applications || []).map((a: any) => [a.description, '', '', '', a.amount]),
-        ['Total Applications', '', '', '', d.applicationsTotal || 0],
-      ];
-      return rows.map(e => e.map((val: any) => typeof val === 'string' ? `"${val}"` : val).join(',')).join('\n');
-    }
-
-    // ── Stock Report CSV (exact replica of StockReportPage.handleExportCSV REGISTER tab) ──
-    if (reportPath === '/reports/stock') {
-      const rows: any[][] = [];
-      rows.push(['STOCK REPORT SUMMARY']);
-      rows.push(['Total Packets', d.summary?.totalPackets || 0, `${ (d.summary?.totalCarats || 0).toFixed(3) } Cts`]);
-      rows.push(['Total Valuation', `₹${ (d.summary?.totalValuation || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 }) } `]);
-      rows.push([]);
-      rows.push(['PACKET NUMBER', 'QUALITY', 'SHAPE', 'COLOR', 'CLARITY', 'CARATS', 'RATE', 'VALUE', 'STATUS', 'LOCATION']);
-      (d.packets || []).forEach((p: any) => {
-        rows.push([
-          `"${p.stockIdNumber || p.packetNumber || ''}"`,
-          `"${p.qualityName || '—'}"`,
-          `"${p.shape || '—'}"`,
-          `"${p.color || '—'}"`,
-          `"${p.clarity || '—'}"`,
-          p.caratWeight || p.carats || 0,
-          p.costRate || 0,
-          p.totalValue || p.valuation || 0,
-          `"${p.currentStatus || p.status || '—'}"`,
-          `"${p.location || '—'}"`
-        ]);
-      });
-      return rows.map(e => e.join(',')).join('\n');
-    }
-
-    // ── Day Book CSV (exact replica of DayBookPage.handleExportCSV) ──
-    if (reportPath === '/reports/day-book') {
-      const headers = ['VOUCHER NO', 'TYPE', 'PARTICULARS', 'DEBIT (DR)', 'CREDIT (CR)', 'NARRATION'];
-      const rows = (d.transactions || []).map((t: any) => [
-        `"${t.voucherNumber || ''}"`,
-        `"${t.voucherType || ''}"`,
-        `"${t.accountName || ''}"`,
-        t.debitCreditType === 'DEBIT' ? t.amount : 0,
-        t.debitCreditType === 'CREDIT' ? t.amount : 0,
-        `"${t.narration || ''}"`
-      ]);
-      return [headers.join(','), ...rows.map((e: any) => e.join(','))].join('\n');
-    }
-
-    // ── Outstanding CSV ──
-    if (reportPath === '/reports/outstanding') {
-      const entries = Array.isArray(d) ? d : [];
-      const headers = ['ACCOUNT NAME', 'TOTAL OUTSTANDING', '0-30 DAYS', '31-60 DAYS', '61-90 DAYS', '91-180 DAYS', '181-365 DAYS', '>365 DAYS'];
-      const rows = entries.map((e: any) => [
-        `"${e.accountName || ''}"`,
-        e.totalOutstanding || 0,
-        e.aging?.bucket_0_30 || 0,
-        e.aging?.bucket_31_60 || 0,
-        e.aging?.bucket_61_90 || 0,
-        e.aging?.bucket_91_180 || 0,
-        e.aging?.bucket_181_365 || 0,
-        e.aging?.bucket_above_365 || 0
-      ]);
-      return [headers.join(','), ...rows.map((e: any) => e.join(','))].join('\n');
-    }
-
-    return 'No data available for this report type.';
-  };
-
-  // ═══════════════════════════════════════════════════════════════════
-  // XLSX GENERATORS — Exact replicas using SheetJS (xlsx)
-  // ═══════════════════════════════════════════════════════════════════
-
-  const generateXLSXBase64 = (reportPath: string, d: any): string => {
-    let rows: any[][] = [];
-    let sheetName = 'Statement';
-
-    // ── Balance Sheet XLSX ──
-    if (reportPath === '/reports/balance-sheet') {
-      sheetName = 'Balance Sheet';
-      rows = [
-        ['DIAMO ERP — BALANCE SHEET'],
-        ['Company:', activeCompany?.companyName || 'DIAMO'],
-        ['Date Generated:', new Date().toLocaleString('en-IN')],
-        [],
-        ['LIABILITIES & CAPITAL', '', 'ASSETS', ''],
-        ['Group Name', 'Amount', 'Group Name', 'Amount'],
-      ];
-      const liabList = [...(d.capital || []).map((c: any) => ({ name: c.groupName, amount: c.amount })), ...(d.liabilities || []).map((l: any) => ({ name: l.groupName, amount: l.amount }))];
-      const maxLen = Math.max(liabList.length, (d.assets || []).length);
-      for (let i = 0; i < maxLen; i++) {
-        const liab = liabList[i] || { name: '', amount: '' };
-        const asset = (d.assets || [])[i] || { name: '', amount: '' };
-        rows.push([liab.name, liab.amount, asset.name, asset.amount]);
-      }
-      rows.push([]);
-      rows.push(['Total Liabilities & Capital', (d.totalLiabilities || 0) + (d.totalCapital || 0), 'Total Assets', d.totalAssets || 0]);
-
-    // ── Profit & Loss XLSX ──
-    } else if (reportPath === '/reports/profit-loss') {
-      sheetName = 'Profit & Loss';
-      rows = [
-        ['DIAMO ERP — PROFIT & LOSS STATEMENT'],
-        ['Company:', activeCompany?.companyName || 'DIAMO'],
-        ['Date Generated:', new Date().toLocaleString('en-IN')],
-        [],
-        ['SECTION', 'PARTICULARS', 'AMOUNT'],
-        ['1. REVENUE', 'Sales Income', d.revenue?.sales || 0],
-        ['', 'Job Work Income', d.revenue?.jobWorkIncome || 0],
-        ['', 'Total Revenue (A)', d.revenue?.total || 0],
-        [],
-        ['2. COST OF SALES', 'Purchases', d.costOfGoods?.purchases || 0],
-        ['', 'Job Work Expenses', d.costOfGoods?.jobWorkExpense || 0],
-        ['', 'Direct Expenses', d.costOfGoods?.directExpense || 0],
-        ['', 'Total Cost of Sales (B)', d.costOfGoods?.total || 0],
-        [],
-        ['GROSS PROFIT', 'Gross Profit (A - B)', d.grossProfit || 0],
-        [],
-        ['3. OPERATING EXPENSES', 'Indirect & Operating Expenses', d.expenses?.operatingExpense || 0],
-        ['', 'Total Operating Expenses (C)', d.expenses?.total || 0],
-        [],
-        ['4. OTHER INCOME', 'Interest & Other Incomes (D)', d.otherIncome || 0],
-        [],
-        ['NET PROFIT', 'Net Profit For The Period', d.netProfit || 0],
-      ];
-
-    // ── Trial Balance XLSX ──
-    } else if (reportPath === '/reports/trial-balance') {
-      sheetName = 'Trial Balance';
-      rows = [
-        ['DIAMO ERP — TRIAL BALANCE'],
-        ['Company:', activeCompany?.companyName || 'DIAMO'],
-        ['Date Generated:', new Date().toLocaleString('en-IN')],
-        [],
-        ['ACCOUNT GROUP', 'DEBIT (Dr)', 'CREDIT (Cr)'],
-      ];
-      (d.groups || []).forEach((g: any) => { rows.push([g.groupName, g.debit, g.credit]); });
-      rows.push(['Total Balance', d.totalDebit || 0, d.totalCredit || 0]);
-      rows.push(['Variance', d.variance || 0, '']);
-
-    // ── Cash Flow XLSX ──
-    } else if (reportPath === '/reports/cash-flow') {
-      sheetName = 'Cash Flow';
-      rows = [
-        ['DIAMO ERP — CASH FLOW STATEMENT'],
-        ['Company:', activeCompany?.companyName || 'DIAMO'],
-        ['Date Generated:', new Date().toLocaleString('en-IN')],
-        [],
-        ['SECTION', 'PARTICULARS', 'AMOUNT'],
-        ['Opening Balance', '', d.openingCash || 0],
-        [],
-        ['1. OPERATING', 'Inflows', d.operating?.inflow || 0],
-        ['', 'Outflows', -(d.operating?.outflow || 0)],
-        ['', 'Net Operating Cash (A)', d.operating?.net || 0],
-        [],
-        ['2. INVESTING', 'Inflows', d.investing?.inflow || 0],
-        ['', 'Outflows', -(d.investing?.outflow || 0)],
-        ['', 'Net Investing Cash (B)', d.investing?.net || 0],
-        [],
-        ['3. FINANCING', 'Inflows', d.financing?.inflow || 0],
-        ['', 'Outflows', -(d.financing?.outflow || 0)],
-        ['', 'Net Financing Cash (C)', d.financing?.net || 0],
-        [],
-        ['NET CASH MOVEMENT', 'Net Change (A+B+C)', d.netChange || 0],
-        ['CLOSING BALANCE', '', d.closingCash || 0],
-      ];
-
-    // ── Fund Flow XLSX ──
-    } else if (reportPath === '/reports/fund-flow') {
-      sheetName = 'Fund Flow';
-      rows = [
-        ['DIAMO ERP — FUND FLOW STATEMENT'],
-        ['Company:', activeCompany?.companyName || 'DIAMO'],
-        ['Date Generated:', new Date().toLocaleString('en-IN')],
-        [],
-        ['SECTION', 'PARTICULARS', 'OPENING', 'CLOSING', 'NET CHANGE'],
-        ['Working Capital'],
-        ['', 'Current Assets', d.workingCapital?.openingCurrentAssets || 0, d.workingCapital?.closingCurrentAssets || 0, (d.workingCapital?.closingCurrentAssets || 0) - (d.workingCapital?.openingCurrentAssets || 0)],
-        ['', 'Current Liabilities', d.workingCapital?.openingCurrentLiabilities || 0, d.workingCapital?.closingCurrentLiabilities || 0, (d.workingCapital?.closingCurrentLiabilities || 0) - (d.workingCapital?.openingCurrentLiabilities || 0)],
-        ['', 'Net Working Capital', d.workingCapital?.openingWorkingCapital || 0, d.workingCapital?.closingWorkingCapital || 0, d.workingCapital?.change || 0],
-        [],
-        ['Sources of Funds'],
-        ...(d.sources || []).map((s: any) => ['', s.description, '', '', s.amount]),
-        ['', 'Total Sources', '', '', d.sourcesTotal || 0],
-        [],
-        ['Application of Funds'],
-        ...(d.applications || []).map((a: any) => ['', a.description, '', '', a.amount]),
-        ['', 'Total Applications', '', '', d.applicationsTotal || 0],
-      ];
-
-    // ── Stock XLSX ──
-    } else if (reportPath === '/reports/stock') {
-      sheetName = 'Stock Report';
-      rows = [
-        ['DIAMO ERP — STOCK REPORT'],
-        ['Company:', activeCompany?.companyName || 'DIAMO'],
-        ['Date Generated:', new Date().toLocaleString('en-IN')],
-        ['Total Packets:', d.summary?.totalPackets || 0],
-        ['Total Carats:', (d.summary?.totalCarats || 0).toFixed(3)],
-        ['Total Valuation:', d.summary?.totalValuation || 0],
-        [],
-        ['PACKET NUMBER', 'QUALITY', 'SHAPE', 'COLOR', 'CLARITY', 'CARATS', 'RATE', 'VALUE', 'STATUS', 'LOCATION'],
-      ];
-      (d.packets || []).forEach((p: any) => {
-        rows.push([p.stockIdNumber || p.packetNumber || '', p.qualityName || '—', p.shape || '—', p.color || '—', p.clarity || '—', p.caratWeight || p.carats || 0, p.costRate || 0, p.totalValue || p.valuation || 0, p.currentStatus || p.status || '—', p.location || '—']);
-      });
-
-    // ── Day Book XLSX ──
-    } else if (reportPath === '/reports/day-book') {
-      sheetName = 'Day Book';
-      rows = [
-        ['DIAMO ERP — DAY BOOK'],
-        ['Company:', activeCompany?.companyName || 'DIAMO'],
-        ['Date Generated:', new Date().toLocaleString('en-IN')],
-        [],
-        ['VOUCHER NO', 'TYPE', 'PARTICULARS', 'DEBIT (DR)', 'CREDIT (CR)', 'NARRATION'],
-      ];
-      (d.transactions || []).forEach((t: any) => {
-        rows.push([t.voucherNumber || '', t.voucherType || '', t.accountName || '', t.debitCreditType === 'DEBIT' ? t.amount : 0, t.debitCreditType === 'CREDIT' ? t.amount : 0, t.narration || '']);
-      });
-
-    // ── Outstanding XLSX ──
-    } else if (reportPath === '/reports/outstanding') {
-      sheetName = 'Outstanding';
-      rows = [
-        ['DIAMO ERP — OUTSTANDING STATEMENTS'],
-        ['Company:', activeCompany?.companyName || 'DIAMO'],
-        ['Date Generated:', new Date().toLocaleString('en-IN')],
-        [],
-        ['ACCOUNT NAME', 'TOTAL OUTSTANDING', '0-30 DAYS', '31-60 DAYS', '61-90 DAYS', '91-180 DAYS', '181-365 DAYS', '>365 DAYS'],
-      ];
-      const entries = Array.isArray(d) ? d : [];
-      entries.forEach((e: any) => {
-        rows.push([e.accountName || '', e.totalOutstanding || 0, e.aging?.bucket_0_30 || 0, e.aging?.bucket_31_60 || 0, e.aging?.bucket_61_90 || 0, e.aging?.bucket_91_180 || 0, e.aging?.bucket_181_365 || 0, e.aging?.bucket_above_365 || 0]);
-      });
-    } else {
-      rows = [['No data available for this report type.']];
-    }
-
-    const ws = XLSX.utils.aoa_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, sheetName);
-    return XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
-  };
-
-
-  // Trigger Schedule Now (Offline export execution with real PDF and XLSX)
-  const triggerScheduleNow = async (s: any, triggerType: 'Manual Force Run' | 'Auto Schedule' = 'Manual Force Run') => {
-    const dateStr = new Date().toLocaleString('en-IN', { hour12: true });
-    const versionNum = `v1.0.${archives.length + 1}`;
-    const today = new Date().toISOString().split('T')[0];
-    const filename = `${s.name.replace(/\s+/g, '_')}_${today}.${s.format.toLowerCase()}`;
-
-    if (!companyId) {
-      if (triggerType === 'Manual Force Run') alert('Error: No active company selected.');
+  // Trigger Schedule Now (writes the real file and records it in this company's archives)
+  const triggerScheduleNow = async (s: any) => {
+    if (!companyId || !activeCompany) {
+      alert('Error: No active company selected.');
       return;
     }
-
     try {
-      let res: any;
-      let reportPath = s.reportPath;
-      if (!reportPath) {
-        if (s.name.toLowerCase().includes('balance')) reportPath = '/reports/balance-sheet';
-        else if (s.name.toLowerCase().includes('profit') || s.name.toLowerCase().includes('loss')) reportPath = '/reports/profit-loss';
-        else if (s.name.toLowerCase().includes('cash')) reportPath = '/reports/cash-flow';
-        else if (s.name.toLowerCase().includes('fund')) reportPath = '/reports/fund-flow';
-        else if (s.name.toLowerCase().includes('trial')) reportPath = '/reports/trial-balance';
-        else if (s.name.toLowerCase().includes('stock')) reportPath = '/reports/stock';
-        else if (s.name.toLowerCase().includes('day')) reportPath = '/reports/day-book';
-        else if (s.name.toLowerCase().includes('outstanding')) reportPath = '/reports/outstanding';
-      }
-
-      // ── Unified data fetch for all report types ──
-      const fetchReportData = async (): Promise<any> => {
-        const payload = { companyId };
-        let fetchRes: any;
-        if (reportPath === '/reports/profit-loss') {
-          fetchRes = await window.api.invoke('report:profit-loss', payload);
-        } else if (reportPath === '/reports/balance-sheet') {
-          fetchRes = await window.api.invoke('report:balance-sheet', payload);
-        } else if (reportPath === '/reports/cash-flow') {
-          fetchRes = await window.api.invoke('report:cash-flow', payload);
-        } else if (reportPath === '/reports/fund-flow') {
-          fetchRes = await window.api.invoke('report:fund-flow', payload);
-        } else if (reportPath === '/reports/trial-balance') {
-          fetchRes = await window.api.invoke('report:trial-balance', payload);
-        } else if (reportPath === '/reports/stock') {
-          fetchRes = await window.api.invoke('report:stock', { companyId, filters: {} });
-        } else if (reportPath === '/reports/day-book') {
-          const todayStr = new Date().toISOString().split('T')[0];
-          fetchRes = await window.api.invoke('report:day-book', { companyId, dateStr: todayStr });
-        } else if (reportPath === '/reports/outstanding') {
-          fetchRes = await window.api.invoke('report:outstanding', { companyId, type: 'RECEIVABLE' });
-        }
-        return (fetchRes && fetchRes.success) ? fetchRes.data : {};
-      };
-
-      const rawData = await fetchReportData();
-
-      if (s.format.toUpperCase() === 'PDF') {
-        const htmlContent = generateReportHTML(reportPath, activeCompany?.companyName || 'DIAMO', rawData);
-        res = await window.api.invoke('system:print-pdf-direct', {
-          html: htmlContent,
-          targetPath: s.destinationFolder,
-          filename
-        });
-      } else if (s.format.toUpperCase() === 'XLSX') {
-        const base64Content = generateXLSXBase64(reportPath, rawData);
-        res = await window.api.invoke('system:save-file-direct', {
-          targetPath: s.destinationFolder,
-          filename,
-          content: base64Content,
-          encoding: 'base64'
-        });
+      const res = await runReportExport(s, activeCompany, companyId, 'Manual Force Run');
+      if (res.success) {
+        setArchives(readStoredList(reportArchivesKey(companyId)));
+        alert(`Report "${s.name}" (${s.format}) saved${res.filePath ? ` to:\n${res.filePath}` : ` in ${s.destinationFolder}`}`);
       } else {
-        const csvContent = generateCSVContent(reportPath, rawData);
-        res = await window.api.invoke('system:save-file-direct', {
-          targetPath: s.destinationFolder,
-          filename,
-          content: csvContent
-        });
-      }
-
-      if (res && res.success) {
-        const newArchive = {
-          id: Date.now().toString() + Math.random().toString(36).substring(2, 7),
-          version: versionNum,
-          name: s.name,
-          date: dateStr,
-          format: s.format,
-          trigger: triggerType,
-          params: `FY 2026-27, Saved Path: ${res.filePath}`,
-          filePath: res.filePath,
-          timestamp: Date.now()
-        };
-        
-        const updatedArchives = [newArchive, ...archives];
-        setArchives(updatedArchives);
-        localStorage.setItem('diamo_report_archives', JSON.stringify(updatedArchives));
-
-        if (triggerType === 'Manual Force Run') {
-          alert(`Successfully generated report "${s.name}" (${s.format}) and actually saved to your computer disk at: \n${res.filePath}`);
-        }
-      } else {
-        if (triggerType === 'Manual Force Run') {
-          alert(`Failed to save report to local disk: ${res?.error || 'Unknown error'}`);
-        }
+        alert(`Failed to export report: ${res.error || 'Unknown error'}`);
       }
     } catch (err: any) {
-      if (triggerType === 'Manual Force Run') {
-        alert(`Error writing report file to disk: ${err.message}`);
-      }
+      alert(`Error writing report file to disk: ${err.message}`);
     }
   };
 
@@ -1028,7 +553,7 @@ export const ReportIntelligencePage: React.FC = () => {
                     onChange={(e) => setNewSched({ ...newSched, reportPath: e.target.value })}
                     style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--color-border)', background: 'var(--color-surface)', fontSize: '13px', outline: 'none' }}
                   >
-                    {ALL_REPORTS.map(r => (
+                    {ALL_REPORTS.filter(r => SCHEDULABLE_REPORT_PATHS.includes(r.path)).map(r => (
                       <option key={r.path} value={r.path}>{r.name}</option>
                     ))}
                   </select>
@@ -1057,8 +582,9 @@ export const ReportIntelligencePage: React.FC = () => {
                     onChange={(e) => setNewSched({ ...newSched, format: e.target.value })}
                     style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--color-border)', background: 'var(--color-surface)', fontSize: '13px', outline: 'none' }}
                   >
-                    <option value="PDF">PDF</option>
-                    <option value="CSV">CSV</option>
+                    {SCHEDULE_FORMATS.map(f => (
+                      <option key={f} value={f}>{f === 'XLSX' ? 'Excel (XLSX)' : f}</option>
+                    ))}
                   </select>
                 </div>
                 <Button variant="primary" onClick={addSchedule} style={{ padding: '10px 24px', height: '37px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -1071,6 +597,11 @@ export const ReportIntelligencePage: React.FC = () => {
             <div style={cardStyle}>
               <h3 style={{ fontSize: '15px', fontWeight: 700 }}><Calendar size={18} style={{ display: 'inline-block', marginRight: '6px' }} /> Active local export schedules</h3>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {schedules.length === 0 && (
+                  <div style={{ textAlign: 'center', color: 'var(--color-text-secondary)', fontSize: '13px', padding: '16px' }}>
+                    No schedules yet. Schedules run only while the app is open, for the company they were created in.
+                  </div>
+                )}
                 {schedules.map((s) => (
                   <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', border: '1px solid var(--color-border)', borderRadius: '6px' }}>
                     <div style={{ display: 'flex', gap: '20px', alignItems: 'center' }}>
@@ -1079,7 +610,10 @@ export const ReportIntelligencePage: React.FC = () => {
                       </div>
                       <div>
                         <div style={{ fontWeight: 700, fontSize: '14px' }}>{s.name}</div>
-                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>Backup Path: {s.destinationFolder} | Frequency: {s.frequency} | Format: {s.format}</div>
+                        <div style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>Export Folder: {s.destinationFolder} | Frequency: {s.frequency} | Format: {s.format}{s.lastTriggered ? ` | Last run: ${s.lastTriggered}` : ''}</div>
+                        {s.lastError && (
+                          <div style={{ fontSize: '11px', color: 'var(--color-error)', marginTop: '2px' }}>Last automatic run failed: {s.lastError}</div>
+                        )}
                       </div>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
@@ -1103,6 +637,11 @@ export const ReportIntelligencePage: React.FC = () => {
           <div style={cardStyle}>
             <h3 style={{ fontSize: '15px', fontWeight: 700 }}><Archive size={18} style={{ display: 'inline-block', marginRight: '6px' }} /> Local version archives</h3>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {archives.length === 0 && (
+                <div style={{ textAlign: 'center', color: 'var(--color-text-secondary)', fontSize: '13px', padding: '16px' }}>
+                  No exported reports yet for this company.
+                </div>
+              )}
               {[...archives].sort((a, b) => {
                 const parseDate = (dStr: string) => {
                   try {
@@ -1211,7 +750,7 @@ export const ReportIntelligencePage: React.FC = () => {
                       <span style={{ fontSize: '13px', fontWeight: 600 }}>Certified By:</span>
                       <input 
                         type="text" 
-                        value={certifiedBy} 
+                        placeholder="Name of the certifying person" value={certifiedBy} 
                         onChange={(e) => setCertifiedBy(e.target.value)} 
                         style={{ border: '1px solid var(--color-border)', padding: '6px 12px', fontSize: '12px', borderRadius: '4px', outline: 'none', background: 'var(--color-surface)', color: 'var(--color-text-primary)' }}
                       />
@@ -1222,40 +761,6 @@ export const ReportIntelligencePage: React.FC = () => {
                   </div>
                 </div>
               )}
-            </div>
-
-            {/* Period locking cards */}
-            <div style={cardStyle}>
-              <h3 style={{ fontSize: '15px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                {periodLocked ? <Lock size={18} style={{ color: 'var(--color-error)' }} /> : <Unlock size={18} style={{ color: 'var(--color-primary)' }} />} Period Locking (Closed Books)
-              </h3>
-              <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', marginTop: '2px' }}>
-                Strict audit control: Lock posting of journals, invoices, and cash transactions prior to a set historical date.
-              </p>
-              
-              <div style={{ display: 'flex', gap: '16px', alignItems: 'center', marginTop: '16px' }}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>Lock Postings Prior To:</span>
-                  <input 
-                    type="date" 
-                    value={lockDate} 
-                    onChange={(e) => setLockDate(e.target.value)}
-                    style={{ border: '1px solid var(--color-border)', padding: '6px 12px', fontSize: '12px', borderRadius: '4px', outline: 'none', background: 'var(--color-surface)', color: 'var(--color-text-primary)' }}
-                  />
-                </div>
-
-                <div style={{ marginTop: '18px' }}>
-                  {periodLocked ? (
-                    <Button variant="secondary" onClick={() => togglePeriodLock(false)} style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', fontSize: '12px' }}>
-                      <Unlock size={14} /> Unlock Financial Postings
-                    </Button>
-                  ) : (
-                    <Button variant="primary" onClick={() => togglePeriodLock(true)} style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', fontSize: '12px', background: 'var(--color-error)' }}>
-                      <Lock size={14} /> Lock Postings Strictly
-                    </Button>
-                  )}
-                </div>
-              </div>
             </div>
 
             {/* Digital certificates list */}

@@ -12,6 +12,7 @@ import {
   ChallanPurpose,
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { assertValidVoucherNumberConfig } from '../../utils/voucher-number-formatter';
 import { generateStockIdNumber, previewNextStockIdNumber } from '../../utils/stock-id-generator';
 import { DEFAULT_DIAMOND_SHAPES, mergeDiamondShapes } from '../../../shared/constants/diamond-shapes';
 
@@ -94,6 +95,21 @@ export class StockService {
       }
     }
 
+    // Sold / consumed packets have 0 ct left; expose the weight they were
+    // registered with so the list does not lose it (STK-06).
+    const zeroCaratIds = packets.filter((p) => Number(p.caratWeight) === 0).map((p) => p.id);
+    const originalCaratMap = new Map<number, number>();
+    if (zeroCaratIds.length > 0) {
+      const firstMovements = await this.prisma.stockMovement.findMany({
+        where: { stockPacketId: { in: zeroCaratIds }, carats: { gt: 0 } },
+        orderBy: [{ movementDate: 'asc' }, { createdAt: 'asc' }],
+        select: { stockPacketId: true, carats: true },
+      });
+      for (const m of firstMovements) {
+        if (!originalCaratMap.has(m.stockPacketId)) originalCaratMap.set(m.stockPacketId, Number(m.carats));
+      }
+    }
+
     // The packet's own costCurrency is authoritative. The purchase-invoice
     // join is only a fallback for rows written before that column existed --
     // and it breaks entirely once stock is deleted, because delete() nulls
@@ -103,7 +119,12 @@ export class StockService {
       const currency = ((pkt as any).costCurrency as 'USD' | 'INR')
         || originCurrencyMap.get(pkt.id)
         || 'INR';
-      return { ...pkt, originalCurrency: currency, transactionCurrency: currency };
+      return {
+        ...pkt,
+        originalCurrency: currency,
+        transactionCurrency: currency,
+        originalCaratWeight: originalCaratMap.get(pkt.id) ?? null,
+      };
     });
   }
 
@@ -336,6 +357,12 @@ export class StockService {
     voucherType: VoucherType,
     data: { prefix: string; separator: string; suffix: string; digitLength: number; includeYear: boolean; includeMonth?: boolean }
   ) {
+    // SET-02: reject over-long numbering rules with a readable message.
+    try {
+      assertValidVoucherNumberConfig(data as any);
+    } catch (err) {
+      throw new BadRequestException(err instanceof Error ? err.message : 'Invalid numbering rule');
+    }
     const existing = await this.prisma.voucherNumberConfig.findFirst({
       where: { companyId, financialYearId, voucherType },
     });
@@ -502,15 +529,16 @@ export class StockService {
     await this.validateUniqueStockId(companyId, stockIdNumber);
     await this.validateCertificateNumber(companyId, data.certificateNumber as string | undefined);
 
-    const costPerCarat = Number(data.costPerCarat) || 0;
-    const totalCost = data.totalCost != null ? Number(data.totalCost) : caratWeight * costPerCarat;
+    // Cost/ct and total cost are kept consistent: entering only the total
+    // derives cost/ct (STK-03), entering only cost/ct derives the total.
+    const { costPerCarat, totalCost } = resolvePacketCost(caratWeight, data.costPerCarat, data.totalCost);
     const costCurrency = (data as any).costCurrency === 'USD' ? 'USD' : 'INR';
-    const costExchangeRate = Number((data as any).costExchangeRate) > 0 ? Number((data as any).costExchangeRate) : 1;
+    const costExchangeRate = resolveCostExchangeRate(costCurrency, (data as any).costExchangeRate);
     const targetSaleRate = data.targetSaleRate != null && !isNaN(Number(data.targetSaleRate)) ? Number(data.targetSaleRate) : null;
 
     const registrationDate = data.registrationDate
       ? new Date(data.registrationDate as string)
-      : new Date();
+      : localToday();
 
     const targetStatus =
       (data.currentStatus as StockStatus) || StockStatus.AVAILABLE;
@@ -608,9 +636,12 @@ export class StockService {
           // INR-priced one and valuation adds dollars to rupees.
           costCurrency: costCurrency as any,
           costExchangeRate: costExchangeRate,
-          costPerCaratInr: costCurrency === 'USD' ? Math.round(costPerCarat * costExchangeRate * 100) / 100 : costPerCarat,
-          totalCostInr: costCurrency === 'USD' ? Math.round(totalCost * costExchangeRate * 100) / 100 : totalCost,
+          costPerCaratInr: costCurrency === 'USD' ? round2(costPerCarat * costExchangeRate) : costPerCarat,
+          totalCostInr: costCurrency === 'USD' ? round2(totalCost * costExchangeRate) : totalCost,
           targetSaleRate,
+          // The form labels the target rate in the cost currency; record it so
+          // the sale picker does not read a $ target as rupees.
+          targetSaleRateCurrency: targetSaleRate != null ? (costCurrency as any) : null,
           currentStatus: targetStatus,
           currentOwnership: StockOwnership.COMPANY,
           currentLocation: toUpperOrNull(data.currentLocation),
@@ -682,14 +713,33 @@ export class StockService {
       await this.validateCertificateNumber(companyId, data.certificateNumber as string, id);
     }
 
-    const costPerCarat =
-      data.costPerCarat != null ? Number(data.costPerCarat) : Number(existing.costPerCarat);
-    const totalCost =
-      data.totalCost != null ? Number(data.totalCost) : caratWeight * costPerCarat;
+    const existingCpc = Number(existing.costPerCarat) || 0;
+    const existingTotal = Number(existing.totalCost) || 0;
+    const caratsChanged = caratWeight !== Number(existing.caratWeight);
+    let costPerCarat: number;
+    let totalCost: number;
+    if (data.costPerCarat != null || data.totalCost != null) {
+      ({ costPerCarat, totalCost } = resolvePacketCost(caratWeight, data.costPerCarat, data.totalCost));
+    } else if (caratsChanged || existingCpc === 0 || existingTotal === 0) {
+      // Carats changed (or one side of the stored cost is missing): rebuild the
+      // missing/stale side from the one that is set.
+      ({ costPerCarat, totalCost } = existingCpc > 0
+        ? resolvePacketCost(caratWeight, existingCpc, undefined)
+        : resolvePacketCost(caratWeight, undefined, existingTotal));
+    } else {
+      costPerCarat = existingCpc;
+      totalCost = existingTotal;
+    }
     const costCurrency =
       (data as any).costCurrency === 'USD' ? 'USD' : ((data as any).costCurrency === 'INR' ? 'INR' : ((existing as any).costCurrency || 'INR'));
-    const costExchangeRate = Number((data as any).costExchangeRate) > 0
-      ? Number((data as any).costExchangeRate)
+    const costRateProvided = (data as any).costCurrency !== undefined || (data as any).costExchangeRate !== undefined;
+    const costExchangeRate = costRateProvided
+      ? resolveCostExchangeRate(
+          costCurrency,
+          (data as any).costExchangeRate != null && (data as any).costExchangeRate !== ''
+            ? (data as any).costExchangeRate
+            : (existing as any).costExchangeRate,
+        )
       : (Number((existing as any).costExchangeRate) > 0 ? Number((existing as any).costExchangeRate) : 1);
     const targetSaleRate =
       data.targetSaleRate !== undefined
@@ -810,9 +860,12 @@ export class StockService {
           // INR-priced one and valuation adds dollars to rupees.
           costCurrency: costCurrency as any,
           costExchangeRate: costExchangeRate,
-          costPerCaratInr: costCurrency === 'USD' ? Math.round(costPerCarat * costExchangeRate * 100) / 100 : costPerCarat,
-          totalCostInr: costCurrency === 'USD' ? Math.round(totalCost * costExchangeRate * 100) / 100 : totalCost,
+          costPerCaratInr: costCurrency === 'USD' ? round2(costPerCarat * costExchangeRate) : costPerCarat,
+          totalCostInr: costCurrency === 'USD' ? round2(totalCost * costExchangeRate) : totalCost,
           targetSaleRate,
+          ...(data.targetSaleRate !== undefined
+            ? { targetSaleRateCurrency: targetSaleRate != null ? (costCurrency as any) : null }
+            : {}),
           currentStatus: newStatus,
           currentLocation:
             data.currentLocation !== undefined
@@ -914,7 +967,11 @@ export class StockService {
       throw new BadRequestException(`Stock ID "${stockIdNumber}" already exists`);
     }
     if (dup?.isDeleted) {
-      await this.purgeSoftDeletedPacket(dup.id);
+      // Never hard-delete an archived packet (and its history) just to reuse
+      // its number (IMP-11).
+      throw new BadRequestException(
+        `Stock ID "${stockIdNumber}" belongs to an archived packet and cannot be reused`,
+      );
     }
   }
 
@@ -932,16 +989,14 @@ export class StockService {
     if (dup && !dup.isDeleted) {
       throw new BadRequestException(`Certificate number "${trimmed}" is already in use`);
     }
+    if (dup?.isDeleted) {
+      throw new BadRequestException(
+        `Certificate number "${trimmed}" belongs to archived packet ${dup.stockIdNumber}`,
+      );
+    }
   }
 
 
-
-  private async purgeSoftDeletedPacket(id: number) {
-    await this.prisma.stockMovement.deleteMany({ where: { stockPacketId: id } });
-    await this.prisma.stockReservation.deleteMany({ where: { stockPacketId: id } });
-    await this.prisma.stockMedia.deleteMany({ where: { stockPacketId: id } });
-    await this.prisma.stockPacket.delete({ where: { id } });
-  }
 
   private async syncMediaLinks(
     tx: Tx,
@@ -1014,11 +1069,23 @@ export class StockService {
     qualityId: number,
     rows: any[],
     userId?: number,
+    defaultExchangeRate?: number,
   ) {
     await this.validateQuality(companyId, qualityId);
 
+    // Optional per-row Quality column (IMP-08): matched by name against this
+    // company's stock qualities. Rows without it go to the quality picked in
+    // the dialog.
+    const companyQualities = await this.prisma.quality.findMany({
+      where: { companyId, isDeleted: false, isService: false },
+      select: { id: true, qualityName: true },
+    });
+    const qualityByName = new Map(companyQualities.map((q) => [q.qualityName.trim().toUpperCase(), q.id]));
+
     const imported: string[] = [];
     const skipped: Array<{ row: number; stockId: string; reason: string }> = [];
+    const seenIds = new Set<string>();
+    const seenCerts = new Set<string>();
 
     for (let index = 0; index < rows.length; index++) {
       const rawRow = rows[index];
@@ -1032,83 +1099,84 @@ export class StockService {
       const rawStockId = row.stockIdNumber || rawRow?.['Stock ID'] || rawRow?.['stockIdNumber'] || rawRow?.['Stock #'];
       const stockIdNumber = rawStockId ? String(rawStockId).trim() : '';
       const rowNum = index + 2;
+      const skip = (reason: string) => skipped.push({ row: rowNum, stockId: stockIdNumber, reason });
 
       if (!stockIdNumber) {
-        skipped.push({
-          row: rowNum,
-          stockId: '',
-          reason: 'Missing Stock ID',
-        });
+        skip('Missing Stock ID');
+        continue;
+      }
+      if (seenIds.has(stockIdNumber.toUpperCase())) {
+        skip(`Stock ID "${stockIdNumber}" appears more than once in the file`);
         continue;
       }
 
-      const existing = await this.prisma.stockPacket.findFirst({
-        where: { companyId, stockIdNumber },
-      });
-      if (existing) {
-        if (!existing.isDeleted) {
-          skipped.push({
-            row: rowNum,
-            stockId: stockIdNumber,
-            reason: `Duplicate Stock ID "${stockIdNumber}" already exists`,
-          });
-          continue;
-        } else {
-          // If previous stock was soft-deleted / archived, purge it so it can be re-imported
-          await this.purgeSoftDeletedPacket(existing.id);
-        }
+      // ── Validate every value before touching the database (IMP-04/05/06) ──
+      let parsed: ReturnType<typeof parseImportRow>;
+      try {
+        parsed = parseImportRow(row, defaultExchangeRate);
+      } catch (err: any) {
+        skip(err instanceof ImportRowError ? err.message : 'Invalid values in this row');
+        continue;
       }
 
-      const certNumber = row.certificateNumber?.trim();
+      let rowQualityId = qualityId;
+      const qualityName = emptyToNull(row.qualityName);
+      if (qualityName) {
+        const matched = qualityByName.get(qualityName.toUpperCase());
+        if (!matched) {
+          skip(`Quality "${qualityName}" not found in the Quality master`);
+          continue;
+        }
+        rowQualityId = matched;
+      }
+
+      // Existing packets with the same ID / certificate -- active or archived --
+      // are never deleted or overwritten by an import (IMP-11).
+      const existing = await this.prisma.stockPacket.findFirst({
+        where: { companyId, stockIdNumber },
+        select: { isDeleted: true },
+      });
+      if (existing) {
+        skip(existing.isDeleted
+          ? `Stock ID "${stockIdNumber}" belongs to an archived packet; it was not changed`
+          : `Duplicate Stock ID "${stockIdNumber}" already exists`);
+        continue;
+      }
+
+      const certNumber = emptyToNull(row.certificateNumber);
       if (certNumber) {
+        if (seenCerts.has(certNumber.toUpperCase())) {
+          skip(`Certificate Number "${certNumber}" appears more than once in the file`);
+          continue;
+        }
         const certExists = await this.prisma.stockPacket.findFirst({
           where: { companyId, certificateNumber: certNumber },
+          select: { isDeleted: true, stockIdNumber: true },
         });
         if (certExists) {
-          if (!certExists.isDeleted) {
-            skipped.push({
-              row: rowNum,
-              stockId: stockIdNumber,
-              reason: `Certificate Number "${certNumber}" already exists`,
-            });
-            continue;
-          } else {
-            // Purge archived packet with same cert number so new stone can be registered
-            await this.purgeSoftDeletedPacket(certExists.id);
-          }
+          skip(certExists.isDeleted
+            ? `Certificate Number "${certNumber}" belongs to archived packet ${certExists.stockIdNumber}; it was not changed`
+            : `Certificate Number "${certNumber}" already exists`);
+          continue;
         }
       }
 
       try {
-        const caratWeight = Number(row.caratWeight) || 0;
-        const pieceCount = Number(row.pieceCount) || 1;
-        const costPerCarat = Number(row.costPerCarat) || 0;
-        const totalCost = row.totalCost != null && row.totalCost !== '' ? Number(row.totalCost) : caratWeight * costPerCarat;
+        const {
+          caratWeight, pieceCount, costPerCarat, totalCost, costCurrency, costExchangeRate,
+          targetSaleRate, targetSaleRateCurrency, initialStatus, category, registrationDate,
+        } = parsed;
 
         const measurementsData = syncStockMeasurements(row);
 
-        // Determine initial status based on imported availability column
-        let initialStatus: StockStatus = StockStatus.AVAILABLE;
-        const avail = String(row.availability || '').toUpperCase();
-        if (avail.includes('HOLD') || avail.includes('MEMO') || avail.includes('RESERVED') || avail.includes('PENDING')) {
-          initialStatus = StockStatus.HOLD;
-        } else if (avail.includes('SOLD')) {
-          initialStatus = StockStatus.SOLD;
-        }
-
         await this.prisma.$transaction(async (tx) => {
-          const hasCert = !!(row.certificateNumber || row.certificateType);
-          const computedCategory: StockCategory = hasCert
-            ? StockCategory.CERTIFIED
-            : (row.category ? ((row.category as string).toUpperCase() as StockCategory) : StockCategory.NON_CERTIFIED);
-
           const packet = await tx.stockPacket.create({
                 data: {
                   companyId,
-                  qualityId,
+                  qualityId: rowQualityId,
                   stockIdNumber,
-                  category: computedCategory,
-                  registrationDate: new Date(),
+                  category,
+                  registrationDate,
                   shape: toUpperOrNull(row.shape),
                   caratWeight,
                   pieceCount,
@@ -1184,9 +1252,17 @@ export class StockService {
                   growthType: toUpperOrNull(row.growthType),
                   bgm: toUpperOrNull(row.bgm),
                   certificateType: toUpperOrNull(row.certificateType),
-                  certificateNumber: emptyToNull(row.certificateNumber),
+                  certificateNumber: certNumber,
                   costPerCarat,
                   totalCost,
+                  // Imported cost keeps its currency and rate (IMP-02 / PRN-25),
+                  // so reports value a $ row in rupees exactly once.
+                  costCurrency: costCurrency as any,
+                  costExchangeRate,
+                  costPerCaratInr: costCurrency === 'USD' ? round2(costPerCarat * costExchangeRate) : costPerCarat,
+                  totalCostInr: costCurrency === 'USD' ? round2(totalCost * costExchangeRate) : totalCost,
+                  targetSaleRate,
+                  targetSaleRateCurrency: targetSaleRateCurrency as any,
                   currentStatus: initialStatus,
                   currentOwnership: 'COMPANY',
                   createdBy: userId ?? null,
@@ -1196,7 +1272,7 @@ export class StockService {
               await tx.stockMovement.create({
                 data: {
                   stockPacketId: packet.id,
-                  movementDate: new Date(),
+                  movementDate: registrationDate,
                   movementType: MovementType.STOCK_CREATION,
                   previousStatus: StockStatus.CREATED,
                   newStatus: initialStatus,
@@ -1216,20 +1292,23 @@ export class StockService {
           });
 
           imported.push(stockIdNumber);
+          seenIds.add(stockIdNumber.toUpperCase());
+          if (certNumber) seenCerts.add(certNumber.toUpperCase());
       } catch (err: any) {
-        let reason = err.message || 'Validation or database error';
-        if (reason.includes('UQ_stock_packets_id_number') || reason.includes('stock_id_number')) {
+        // Never surface raw Prisma/SQL text (paths, queries) to the user (IMP-06).
+        const raw = String(err?.message || '');
+        let reason = 'Could not save this row: a value was rejected by the database';
+        if (raw.includes('UQ_stock_packets_id_number') || raw.includes('stock_id_number')) {
           reason = `Duplicate Stock ID "${stockIdNumber}" already exists`;
-        } else if (reason.includes('certificate_number') || reason.includes('certificateNumber')) {
-          reason = `Certificate Number "${row.certificateNumber || ''}" is already in use`;
-        } else if (reason.includes('column is too long')) {
-          reason = 'Column value is too long';
+        } else if (raw.includes('UQ_stock_packets_company_cert_number') || raw.includes('certificate_number')) {
+          reason = `Certificate Number "${certNumber || ''}" is already in use`;
+        } else if (raw.includes('too long')) {
+          reason = 'A text value in this row is too long';
+        } else if (raw.includes('Out of range')) {
+          reason = 'A numeric value in this row is out of range';
         }
-        skipped.push({
-          row: rowNum,
-          stockId: stockIdNumber,
-          reason,
-        });
+        console.error('[stock.importCsv] row', rowNum, raw);
+        skip(reason);
       }
     }
 
@@ -1240,6 +1319,228 @@ export class StockService {
       skippedDetails: skipped,
     };
   }
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * Keep cost/ct x carats = total cost (STK-03, EXP-05, IMP-03).
+ * - cost/ct only  -> total = cost/ct x carats
+ * - total only    -> cost/ct = total / carats
+ * - both          -> must agree (within rounding of a 2-decimal rate)
+ * A value of 0 / blank counts as "not entered".
+ */
+function resolvePacketCost(
+  caratWeight: number,
+  costPerCaratIn: unknown,
+  totalCostIn: unknown,
+): { costPerCarat: number; totalCost: number } {
+  const cpc = costPerCaratIn == null || costPerCaratIn === '' ? 0 : Number(costPerCaratIn);
+  const total = totalCostIn == null || totalCostIn === '' ? 0 : Number(totalCostIn);
+  if (!Number.isFinite(cpc) || !Number.isFinite(total)) {
+    throw new BadRequestException('Cost must be a number');
+  }
+  if (cpc < 0 || total < 0) throw new BadRequestException('Cost cannot be negative');
+  if (cpc > 0) {
+    const computed = round2(cpc * caratWeight);
+    if (total > 0 && Math.abs(total - computed) > costTolerance(caratWeight)) {
+      throw new BadRequestException(
+        `Cost per carat x carats (${computed.toFixed(2)}) does not match Total Cost (${total.toFixed(2)})`,
+      );
+    }
+    return { costPerCarat: round2(cpc), totalCost: total > 0 ? round2(total) : computed };
+  }
+  if (total > 0 && caratWeight > 0) {
+    return { costPerCarat: round2(total / caratWeight), totalCost: round2(total) };
+  }
+  return { costPerCarat: 0, totalCost: 0 };
+}
+
+/** Rounding slack: a 2-decimal rate can be off by 0.005/ct, plus paise rounding. */
+function costTolerance(caratWeight: number): number {
+  return Math.max(0.01, caratWeight * 0.005 + 0.01);
+}
+
+/**
+ * A USD cost needs a real USD->INR rate; silently using 1 made the INR value
+ * equal the dollar figure (STK-02).
+ */
+function resolveCostExchangeRate(costCurrency: string, rateIn: unknown): number {
+  if (costCurrency !== 'USD') return 1;
+  const rate = Number(rateIn);
+  if (!Number.isFinite(rate) || rate <= 1) {
+    throw new BadRequestException('Enter the USD to INR exchange rate for this USD cost');
+  }
+  return rate;
+}
+
+class ImportRowError extends Error {}
+
+/**
+ * Strict number parser for imported values. Accepts plain numbers and
+ * thousands separators ("1,250.50" or Indian "1,25,000"); rejects anything
+ * else -- including a comma used as a decimal point ("1,25"), which used to
+ * become 125 (IMP-05) -- instead of turning it into 0 (IMP-04).
+ */
+function parseImportNumber(value: unknown, label: string): number | undefined {
+  if (value == null) return undefined;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new ImportRowError(`${label} is not a valid number`);
+    return value;
+  }
+  let str = String(value).trim().replace(/^(?:US\$|\$|₹|RS\.?|INR|USD)\s*/i, '').trim();
+  if (str === '') return undefined;
+  if (str.includes(',')) {
+    const western = /^-?\d{1,3}(,\d{3})+(\.\d+)?$/;
+    const indian = /^-?\d{1,2}(,\d{2})*,\d{3}(\.\d+)?$/;
+    if (!western.test(str) && !indian.test(str)) {
+      throw new ImportRowError(`${label} "${String(value)}" is ambiguous -- use a dot for decimals (e.g. 1.25)`);
+    }
+    str = str.replace(/,/g, '');
+  }
+  if (!/^-?\d+(\.\d+)?$/.test(str) && !/^-?\.\d+$/.test(str)) {
+    throw new ImportRowError(`${label} "${String(value)}" is not a valid number`);
+  }
+  return Number(str);
+}
+
+function parseImportCurrency(value: unknown): 'USD' | 'INR' | undefined {
+  const str = emptyToNull(value);
+  if (!str) return undefined;
+  const v = str.toUpperCase().replace(/\s+/g, '');
+  if (v === 'USD' || v === '$' || v === 'US$' || v === 'DOLLAR' || v === 'DOLLARS') return 'USD';
+  if (v === 'INR' || v === '₹' || v === 'RS' || v === 'RS.' || v === 'RUPEE' || v === 'RUPEES') return 'INR';
+  throw new ImportRowError(`Currency "${str}" is not recognised -- use USD or INR`);
+}
+
+/** Today's date in the machine's local time zone, stored as a calendar date. */
+function localToday(): Date {
+  const now = new Date();
+  return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+}
+
+function parseImportDate(value: unknown): Date | undefined {
+  if (value == null || value === '') return undefined;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    // Excel serial date (days since 1899-12-30)
+    const serial = new Date(Date.UTC(1899, 11, 30) + Math.round(value) * 86400000);
+    if (!Number.isNaN(serial.getTime())) return serial;
+  }
+  const str = String(value).trim();
+  if (!str) return undefined;
+  let y: number | undefined;
+  let m: number | undefined;
+  let d: number | undefined;
+  let match = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?$/);
+  if (match) {
+    y = Number(match[1]); m = Number(match[2]); d = Number(match[3]);
+  } else {
+    match = str.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/);
+    if (match) {
+      // Indian convention: DD/MM/YYYY
+      d = Number(match[1]); m = Number(match[2]); y = Number(match[3]);
+    }
+  }
+  if (y == null || m == null || d == null) {
+    throw new ImportRowError(`Date "${str}" is not valid -- use YYYY-MM-DD or DD/MM/YYYY`);
+  }
+  const date = new Date(Date.UTC(y, m - 1, d));
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) {
+    throw new ImportRowError(`Date "${str}" is not a real calendar date`);
+  }
+  return date;
+}
+
+const MAX_CARATS_PER_PIECE = 100;
+
+/** Validate and normalise one import row. Throws ImportRowError with a user-facing reason. */
+function parseImportRow(row: Record<string, any>, defaultExchangeRate?: number) {
+  const caratWeight = parseImportNumber(row.caratWeight, 'Carats');
+  if (caratWeight == null) throw new ImportRowError('Carats is missing');
+  if (caratWeight <= 0) throw new ImportRowError('Carats must be greater than zero');
+
+  const piecesRaw = parseImportNumber(row.pieceCount, 'Pieces');
+  const pieceCount = piecesRaw == null ? 1 : piecesRaw;
+  if (!Number.isInteger(pieceCount) || pieceCount < 1) {
+    throw new ImportRowError('Pieces must be a whole number of at least 1');
+  }
+  if (caratWeight / pieceCount > MAX_CARATS_PER_PIECE) {
+    throw new ImportRowError(
+      `${caratWeight} ct for ${pieceCount} pc is over ${MAX_CARATS_PER_PIECE} ct per piece -- check the decimal separator`,
+    );
+  }
+
+  const cpcIn = parseImportNumber(row.costPerCarat, 'Rate / Cost per carat');
+  const totalIn = parseImportNumber(row.totalCost, 'Total Cost');
+  if ((cpcIn ?? 0) < 0 || (totalIn ?? 0) < 0) throw new ImportRowError('Cost cannot be negative');
+  let costPerCarat = 0;
+  let totalCost = 0;
+  try {
+    ({ costPerCarat, totalCost } = resolvePacketCost(caratWeight, cpcIn, totalIn));
+  } catch (err: any) {
+    throw new ImportRowError(err?.message || 'Rate and Total Cost do not agree');
+  }
+
+  const costCurrency = parseImportCurrency(row.costCurrency);
+  if (costPerCarat > 0 && !costCurrency) {
+    throw new ImportRowError('Cost currency is unknown -- add a Currency column (USD or INR) or use a header like "Rate ($/ct)"');
+  }
+  const currency = costCurrency || 'INR';
+
+  let costExchangeRate = 1;
+  if (currency === 'USD') {
+    const rowRate = parseImportNumber(row.costExchangeRate, 'Exchange Rate');
+    const rate = rowRate ?? defaultExchangeRate;
+    if (rate == null || !(rate > 1)) {
+      throw new ImportRowError('USD cost needs an exchange rate -- fill the Exchange Rate column or the rate in the import dialog');
+    }
+    costExchangeRate = rate;
+  }
+
+  const targetSaleRate = parseImportNumber(row.targetSaleRate, 'Target Sale Rate');
+  if (targetSaleRate != null && targetSaleRate < 0) throw new ImportRowError('Target Sale Rate cannot be negative');
+  const targetSaleRateCurrency = targetSaleRate != null
+    ? (parseImportCurrency(row.targetSaleRateCurrency) || currency)
+    : null;
+
+  // Category: only the two known values are accepted (IMP-09).
+  const hasCert = !!(emptyToNull(row.certificateNumber) || emptyToNull(row.certificateType));
+  let category: StockCategory = StockCategory.NON_CERTIFIED;
+  const catRaw = emptyToNull(row.category);
+  if (catRaw) {
+    const cat = catRaw.toUpperCase().replace(/[\s-]+/g, '_');
+    if (cat === 'CERTIFIED') category = StockCategory.CERTIFIED;
+    else if (cat === 'NON_CERTIFIED' || cat === 'NONCERTIFIED') category = StockCategory.NON_CERTIFIED;
+    else throw new ImportRowError(`Category "${catRaw}" is not valid -- use CERTIFIED or NON_CERTIFIED`);
+  }
+  if (hasCert) category = StockCategory.CERTIFIED;
+
+  // Availability: a sale or a memo must go through its own voucher (IMP-07).
+  const avail = String(row.availability || '').toUpperCase();
+  let initialStatus: StockStatus = StockStatus.AVAILABLE;
+  if (avail.includes('SOLD')) {
+    throw new ImportRowError('Availability "SOLD": record the sale with a Sale Invoice instead of importing a sold stone');
+  } else if (avail.includes('MEMO')) {
+    throw new ImportRowError('Availability "On Memo": import as AVAILABLE and issue the memo from the Memo module');
+  } else if (avail.includes('HOLD') || avail.includes('RESERVED') || avail.includes('PENDING')) {
+    initialStatus = StockStatus.HOLD;
+  }
+
+  const registrationDate = parseImportDate(row.registrationDate) || localToday();
+
+  return {
+    caratWeight,
+    pieceCount,
+    costPerCarat,
+    totalCost,
+    costCurrency: currency,
+    costExchangeRate,
+    targetSaleRate: targetSaleRate ?? null,
+    targetSaleRateCurrency,
+    initialStatus,
+    category,
+    registrationDate,
+  };
 }
 
 function emptyToNull(value: unknown): string | null {

@@ -47,11 +47,22 @@ export class BackupController {
     }
   }
 
-  async handleRestoreBackup(payload: { companyId: number; backupId: number; userId?: number }) {
+  async handleRestoreBackup(payload: { companyId: number; backupId: number; userId?: number; password?: string }) {
     try {
-      const data = await this.backupService.restoreBackup(payload.companyId, payload.backupId, payload.userId);
-      return { success: true, ...data };
+      const data = await this.backupService.restoreBackup(payload.companyId, payload.backupId, payload.userId, payload.password);
+      return { success: true, message: data.message, data };
     } catch (err) {
+      console.error('[Backup] Restore failed:', err);
+      return { success: false, error: (err as Error).message };
+    }
+  }
+
+  async handleRestoreFromFile(payload: { companyId: number; filePath: string; userId?: number; password?: string }) {
+    try {
+      const data = await this.backupService.restoreFromFile(payload.companyId, payload.filePath, payload.userId, payload.password);
+      return { success: true, message: data.message, data };
+    } catch (err) {
+      console.error('[Backup] Restore from file failed:', err);
       return { success: false, error: (err as Error).message };
     }
   }

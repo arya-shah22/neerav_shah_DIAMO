@@ -47,8 +47,10 @@ export const StockDetailPage: React.FC = () => {
 
   // Currency toggle state
   const [viewCurrency, setViewCurrency] = useState<'USD' | 'INR'>('USD');
-  const [exchangeRateInput, setExchangeRateInput] = useState<string>('83.25');
-  const exchangeRate = Number(exchangeRateInput) || 1;
+  // What-if rate, only used where the packet has no stored rate of its own
+  // (e.g. showing an INR packet in $). Pre-filled from the latest stored rate.
+  const [exchangeRateInput, setExchangeRateInput] = useState<string>('');
+  const exchangeRate = Number(exchangeRateInput) || 0;
 
   const { data: packet, loading, invoke: fetchStock } = useIpc<IStockPacket>('stock:get');
   const { data: timeline, invoke: fetchTimeline } = useIpc<IStockMovement[]>('stock:timeline');
@@ -57,8 +59,10 @@ export const StockDetailPage: React.FC = () => {
   useEffect(() => {
     if (!companyId) return;
     fetchLatestRate({ companyId }).then((res) => {
-      if (res?.success && res.data?.exchangeRate) {
-        setExchangeRateInput(String(res.data.exchangeRate));
+      // The backend answers 1 when no rate was ever stored; that is not a rate.
+      const rate = Number(res?.data?.exchangeRate);
+      if (res?.success && rate > 1) {
+        setExchangeRateInput(String(rate));
       }
     });
   }, [companyId, fetchLatestRate]);
@@ -100,6 +104,15 @@ export const StockDetailPage: React.FC = () => {
     borderRadius: 'var(--radius-lg)',
     padding: '24px',
   };
+
+  // Currency each stored figure was entered in.
+  const costCurrency: 'USD' | 'INR' =
+    ((packet as any).costCurrency || (packet as any).originalCurrency) === 'USD' ? 'USD' : 'INR';
+  const targetCurrency: 'USD' | 'INR' = (packet.targetSaleRateCurrency as 'USD' | 'INR' | null | undefined) || costCurrency;
+  const costSym = costCurrency === 'USD' ? '$' : '₹';
+  const costLoc = costCurrency === 'USD' ? 'en-US' : 'en-IN';
+  const targetSym = targetCurrency === 'USD' ? '$' : '₹';
+  const targetLoc = targetCurrency === 'USD' ? 'en-US' : 'en-IN';
 
   // Extract all fields for search & pinning
   const allFields: Array<{ label: string; value: React.ReactNode; category: string }> = packet ? [
@@ -202,10 +215,10 @@ export const StockDetailPage: React.FC = () => {
     { label: 'Comment', value: packet.diamondComment, category: 'Inclusions & Specialty' },
 
     // Valuation & Target Rate
-    { label: 'Cost / Carat', value: `$ ${Number(packet.costPerCarat).toLocaleString('en-US', { minimumFractionDigits: 2 })}`, category: 'Valuation & Target Rate' },
-    { label: 'Total Cost', value: `$ ${Number(packet.totalCost).toLocaleString('en-US', { minimumFractionDigits: 2 })}`, category: 'Valuation & Target Rate' },
-    { label: 'Target Rate / Carat', value: packet.targetSaleRate != null ? `$ ${Number(packet.targetSaleRate).toLocaleString('en-US', { minimumFractionDigits: 2 })}` : null, category: 'Valuation & Target Rate' },
-    { label: 'Target Valuation', value: packet.targetSaleRate != null ? `$ ${(Number(packet.caratWeight) * Number(packet.targetSaleRate)).toLocaleString('en-US', { minimumFractionDigits: 2 })}` : null, category: 'Valuation & Target Rate' },
+    { label: 'Cost / Carat', value: `${costSym} ${Number(packet.costPerCarat).toLocaleString(costLoc, { minimumFractionDigits: 2 })}`, category: 'Valuation & Target Rate' },
+    { label: 'Total Cost', value: `${costSym} ${Number(packet.totalCost).toLocaleString(costLoc, { minimumFractionDigits: 2 })}`, category: 'Valuation & Target Rate' },
+    { label: 'Target Rate / Carat', value: packet.targetSaleRate != null ? `${targetSym} ${Number(packet.targetSaleRate).toLocaleString(targetLoc, { minimumFractionDigits: 2 })}` : null, category: 'Valuation & Target Rate' },
+    { label: 'Target Valuation', value: packet.targetSaleRate != null ? `${targetSym} ${(Number(packet.caratWeight) * Number(packet.targetSaleRate)).toLocaleString(targetLoc, { minimumFractionDigits: 2 })}` : null, category: 'Valuation & Target Rate' },
 
     // Media
     { label: 'Image Link', value: packet.imageLink ? <a href={packet.imageLink} target="_blank" rel="noreferrer" style={{ color: 'var(--color-accent)' }}>{packet.imageLink}</a> : null, category: 'Media' },
@@ -247,7 +260,7 @@ export const StockDetailPage: React.FC = () => {
               <option value="USD">USD ($)</option>
               <option value="INR">INR (₹)</option>
             </select>
-            {viewCurrency === 'INR' ? (
+            {viewCurrency !== costCurrency && !(Number(packet.costExchangeRate) > 1 && costCurrency === 'USD') ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                 <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)' }}>Rate ($1=₹):</span>
                 <input
@@ -558,21 +571,40 @@ export const StockDetailPage: React.FC = () => {
           <div style={cardStyle}>
             <h2 style={{ fontSize: 'var(--text-heading)', fontWeight: 600, marginBottom: '16px' }}>Valuation & Target Rate</h2>
             {(() => {
-              const costPerCaratDisp = viewCurrency === 'INR' ? Number(packet.costPerCarat) * exchangeRate : Number(packet.costPerCarat);
-              const totalCostDisp = viewCurrency === 'INR' ? Number(packet.totalCost) * exchangeRate : Number(packet.totalCost);
+              // Convert each figure from ITS OWN currency into the view currency
+              // (STK-04: "INR" used to only swap the symbol). A USD cost uses the
+              // packet's own stored rate; the what-if rate is only a fallback.
               const sym = viewCurrency === 'INR' ? '₹' : '$';
               const loc = viewCurrency === 'INR' ? 'en-IN' : 'en-US';
+              const ownRate = Number(packet.costExchangeRate) > 1 ? Number(packet.costExchangeRate) : 0;
+              const fx = ownRate || exchangeRate;
+              const toView = (amount: number, from: 'USD' | 'INR'): number | null => {
+                if (from === viewCurrency) return amount;
+                if (!(fx > 1)) return null;
+                return from === 'USD' ? amount * fx : amount / fx;
+              };
+              const fmt = (v: number | null) => (v == null ? '—' : `${sym} ${v.toLocaleString(loc, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
 
-              const targetRateUsd = packet.targetSaleRate != null ? Number(packet.targetSaleRate) : null;
-              const targetRateDisp = targetRateUsd != null ? (viewCurrency === 'INR' ? targetRateUsd * exchangeRate : targetRateUsd) : null;
-              const targetValDisp = targetRateUsd != null ? (viewCurrency === 'INR' ? (Number(packet.caratWeight) * targetRateUsd) * exchangeRate : Number(packet.caratWeight) * targetRateUsd) : null;
-              const profitDisp = targetRateUsd != null ? (viewCurrency === 'INR' ? (targetRateUsd - Number(packet.costPerCarat)) * exchangeRate : targetRateUsd - Number(packet.costPerCarat)) : null;
+              const costPerCaratDisp = viewCurrency === 'INR' && costCurrency === 'USD' && packet.costPerCaratInr != null
+                ? Number(packet.costPerCaratInr)
+                : toView(Number(packet.costPerCarat), costCurrency);
+              const totalCostDisp = viewCurrency === 'INR' && costCurrency === 'USD' && packet.totalCostInr != null
+                ? Number(packet.totalCostInr)
+                : toView(Number(packet.totalCost), costCurrency);
+
+              const targetRateRaw = packet.targetSaleRate != null ? Number(packet.targetSaleRate) : null;
+              const targetRateDisp = targetRateRaw != null ? toView(targetRateRaw, targetCurrency) : null;
+              const targetValDisp = targetRateDisp != null ? Number(packet.caratWeight) * targetRateDisp : null;
+              const profitDisp = targetRateDisp != null && costPerCaratDisp != null ? targetRateDisp - costPerCaratDisp : null;
 
               return (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  <DetailRow label="Cost / Carat" value={`${sym} ${costPerCaratDisp.toLocaleString(loc, { minimumFractionDigits: 2 })}`} searchQuery={searchQuery} />
-                  <DetailRow label="Total Cost" value={`${sym} ${totalCostDisp.toLocaleString(loc, { minimumFractionDigits: 2 })}`} searchQuery={searchQuery} />
-                  {targetRateUsd != null && targetRateDisp != null && targetValDisp != null && profitDisp != null ? (
+                  <DetailRow label="Cost / Carat" value={fmt(costPerCaratDisp)} searchQuery={searchQuery} />
+                  <DetailRow label="Total Cost" value={fmt(totalCostDisp)} searchQuery={searchQuery} />
+                  {costCurrency === 'USD' && ownRate > 0 && (
+                    <DetailRow label="Cost Exchange Rate" value={`$1 = ₹${ownRate}`} searchQuery={searchQuery} />
+                  )}
+                  {targetRateRaw != null && targetRateDisp != null && targetValDisp != null && profitDisp != null ? (
                     <>
                       <DetailRow
                         label="Target Rate / Carat"

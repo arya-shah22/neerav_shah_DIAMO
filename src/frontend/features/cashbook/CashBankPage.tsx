@@ -12,6 +12,7 @@ import { IAccount } from '../account/account.types';
 import { PrintTemplate } from '../../components/ui/PrintTemplate';
 
 import { useCompanyStore } from '../../state/company-store';
+import { localDateInput } from '../../../shared/utils/formatters';
 
 export const CashBankPage: React.FC = () => {
   const { showToast } = useToast();
@@ -43,9 +44,21 @@ export const CashBankPage: React.FC = () => {
 
   // Form states
   const [transactionType, setTransactionType] = useState<'CASH_PAYMENT' | 'CASH_RECEIPT' | 'BANK_PAYMENT' | 'BANK_RECEIPT'>('CASH_PAYMENT');
+
+  // PT-05: print tooltip follows the template's paper size / orientation
+  const [printHint, setPrintHint] = useState('Print');
+  useEffect(() => {
+    if (!companyId) return;
+    getTemplateConfig({ companyId, voucherType: transactionType }).then((res) => {
+      const c = res.success ? res.data : null;
+      const size = c?.paperSize;
+      const ori = c?.orientation ? String(c.orientation).charAt(0).toUpperCase() + String(c.orientation).slice(1) : '';
+      setPrintHint(size ? `Print (${size}${ori ? ' ' + ori : ''})` : 'Print');
+    });
+  }, [companyId, transactionType, getTemplateConfig]);
   const [isManualBillNumber, setIsManualBillNumber] = useState(false);
   const [previewVoucherNo, setPreviewVoucherNo] = useState('');
-  const [voucherDate, setVoucherDate] = useState(new Date().toISOString().split('T')[0]);
+  const [voucherDate, setVoucherDate] = useState(localDateInput());
   const [manualVoucherNo, setManualVoucherNo] = useState('');
   const [partyId, setPartyId] = useState<number | null>(null);
   const [amount, setAmount] = useState<number>(0);
@@ -65,7 +78,16 @@ export const CashBankPage: React.FC = () => {
 
   // Multi-Currency States
   const [transactionCurrency, setTransactionCurrency] = useState<'INR' | 'USD'>('INR');
-  const [exchangeRate, setExchangeRate] = useState<number>(90.00);
+  // CB-02: 0 = "not entered" (the field shows empty instead of snapping to 1)
+  const [exchangeRate, setExchangeRate] = useState<number>(0);
+  const [latestRate, setLatestRate] = useState<number>(0);
+  const { invoke: fetchLatestRate } = useIpc<any>('exchange-rate:latest');
+
+  // POST-01 / CB-01: Cash/Bank ledger chosen on the voucher
+  const { invoke: fetchGroups } = useIpc<any[]>('account-group:list');
+  const [groupsList, setGroupsList] = useState<any[]>([]);
+  const [cashBankAccountId, setCashBankAccountId] = useState<number | null>(null);
+  const [selectedLedgerBalance, setSelectedLedgerBalance] = useState<number>(0);
 
   const { invoke: getAllConfigs } = useIpc<any>('stock:get-all-configs');
   const [showMonthFilter, setShowMonthFilter] = useState(false);
@@ -105,57 +127,84 @@ export const CashBankPage: React.FC = () => {
   const [cashUsdBalance, setCashUsdBalance] = useState<number>(0);
   const [bankBalance, setBankBalance] = useState<number>(0);
   const [bankUsdBalance, setBankUsdBalance] = useState<number>(0);
+  // CB-07: INR book value of the USD ledgers (does not move with the form's rate)
+  const [cashUsdInr, setCashUsdInr] = useState<number>(0);
+  const [bankUsdInr, setBankUsdInr] = useState<number>(0);
 
   const refreshData = useCallback(async () => {
     if (!companyId) return;
     await refreshVouchers({ companyId });
-    const accs = await fetchAccounts({ companyId });
+    const [accs, grps] = await Promise.all([fetchAccounts({ companyId }), fetchGroups(companyId)]);
     if (accs.success) {
       setAccountsList(accs.data || []);
     }
-  }, [companyId, refreshVouchers, fetchAccounts]);
+    if (grps.success) {
+      setGroupsList(grps.data || []);
+    }
+  }, [companyId, refreshVouchers, fetchAccounts, fetchGroups]);
 
   useEffect(() => {
     refreshData();
   }, [refreshData]);
 
+  // CB-02: default USD rate = latest stored rate (never a made-up figure)
+  useEffect(() => {
+    if (!companyId) return;
+    fetchLatestRate({ companyId }).then((res) => {
+      const r = Number(res?.data?.exchangeRate);
+      if (res.success && r > 1) setLatestRate(r);
+    });
+  }, [companyId, fetchLatestRate]);
+
+  // FY-01: preview the number in the series of the FY that contains the voucher date
   useEffect(() => {
     if (!companyId) return;
     if (activeFinancialYear) {
-      fetchPreviewNo({ companyId, financialYearId: activeFinancialYear.id, type: transactionType }).then((res) => {
+      fetchPreviewNo({ companyId, financialYearId: activeFinancialYear.id, type: transactionType, voucherDate }).then((res) => {
         if (res.success && res.data) {
           setPreviewVoucherNo(res.data);
           setManualVoucherNo(res.data);
         }
       });
     }
-  }, [companyId, transactionType, activeFinancialYear, fetchPreviewNo]);
+  }, [companyId, transactionType, activeFinancialYear, fetchPreviewNo, voucherDate]);
 
-  // Handoff default Cash vs Bank account selection based on Currency
-  const getAssetAccountId = useCallback((): number | null => {
-    const isCash = transactionType === 'CASH_PAYMENT' || transactionType === 'CASH_RECEIPT';
-    if (isCash) {
-      if (transactionCurrency === 'USD') {
-        const usdMatch = accountsList.find(a => a.accountName.toLowerCase().includes('cash') && a.accountName.toLowerCase().includes('usd'));
-        if (usdMatch) return usdMatch.id;
-      }
-      const inrMatch = accountsList.find(a => a.accountName.toLowerCase().includes('cash') && !a.accountName.toLowerCase().includes('usd'));
-      if (inrMatch) return inrMatch.id;
-      const anyCash = accountsList.find(a => a.accountName.toLowerCase().includes('cash'));
-      return anyCash ? anyCash.id : null;
-    } else {
-      if (transactionCurrency === 'USD') {
-        const usdBankMatch = accountsList.find(a => a.accountName.toLowerCase().includes('bank') && a.accountName.toLowerCase().includes('usd'));
-        if (usdBankMatch) return usdBankMatch.id;
-      }
-      const inrBankMatch = accountsList.find(a => a.accountName.toLowerCase().includes('bank') && !a.accountName.toLowerCase().includes('usd'));
-      if (inrBankMatch) return inrBankMatch.id;
-      const anyBank = accountsList.find(a => a.accountName.toLowerCase().includes('bank'));
-      return anyBank ? anyBank.id : null;
+  // Is an account a Cash (or Bank) ledger? Checks the account name and its group chain.
+  const isLedgerOfKind = useCallback((a: IAccount, kind: 'cash' | 'bank') => {
+    if (a.accountName.toLowerCase().includes(kind)) return true;
+    const byId = new Map<number, any>(groupsList.map((g) => [g.id, g]));
+    let g: any = byId.get((a as any).accountGroupId) || (a as any).accountGroup;
+    for (let depth = 0; g && depth < 6; depth++) {
+      if (String(g.groupName || '').toLowerCase().includes(kind)) return true;
+      g = g.parentGroupId ? byId.get(g.parentGroupId) : null;
     }
-  }, [transactionType, transactionCurrency, accountsList]);
+    return false;
+  }, [groupsList]);
 
-  const assetAccountId = getAssetAccountId();
+  const isCashTx = transactionType === 'CASH_PAYMENT' || transactionType === 'CASH_RECEIPT';
+  const cashBankLedgers = React.useMemo(
+    () => accountsList.filter((a) => isLedgerOfKind(a, isCashTx ? 'cash' : 'bank')),
+    [accountsList, isLedgerOfKind, isCashTx],
+  );
+
+  // Pre-select a ledger of the right kind (USD ledger for USD vouchers when one exists)
+  useEffect(() => {
+    if (cashBankAccountId && cashBankLedgers.some((a) => a.id === cashBankAccountId)) return;
+    const wantUsd = transactionCurrency === 'USD';
+    const match = cashBankLedgers.find((a) => a.accountName.toLowerCase().includes('usd') === wantUsd) || cashBankLedgers[0];
+    setCashBankAccountId(match ? match.id : null);
+  }, [cashBankLedgers, transactionCurrency, cashBankAccountId]);
+
+  const assetAccountId = cashBankAccountId;
+  const selectedLedger = cashBankLedgers.find((a) => a.id === assetAccountId) || null;
+  const selectedLedgerIsUsd = !!selectedLedger && selectedLedger.accountName.toLowerCase().includes('usd');
+
+  useEffect(() => {
+    if (!companyId || !assetAccountId) { setSelectedLedgerBalance(0); return; }
+    getBalance({ companyId, cashBankAccountId: assetAccountId }).then((res) => {
+      if (res.success) setSelectedLedgerBalance(Number(res.data) || 0);
+    });
+  }, [companyId, assetAccountId, getBalance, vouchers]);
 
   // Load unpaid bills & credit/debit notes when party or type changes
   useEffect(() => {
@@ -178,20 +227,20 @@ export const CashBankPage: React.FC = () => {
       // Load Credit/Debit return adjustments
       const notesRes = await fetchPartyNotes({ companyId, partyId });
       if (notesRes.success) {
-        const list = notesRes.data || [];
-        
+        // CB-07: only notes in the voucher currency can be offset
+        const list = (notesRes.data || []).filter((n: any) => (n.transactionCurrency || 'INR') === transactionCurrency);
+
         // Cumulative Sums
         let creditSum = 0;
         let debitSum = 0;
 
         if (isPurchase) {
-          // Payments: CREDIT adjustment is PURCHASE_DEBIT_NOTE, DEBIT adjustment is PURCHASE_RETURN
+          // CB-03: Payments — purchase returns AND purchase credit notes both reduce
+          // the payable, so both are credit offsets (reduce the cash paid).
           creditSum = list
-            .filter((n: any) => n.invoiceType === 'PURCHASE_DEBIT_NOTE')
+            .filter((n: any) => n.invoiceType === 'PURCHASE_DEBIT_NOTE' || n.invoiceType === 'PURCHASE_RETURN')
             .reduce((sum: number, n: any) => sum + (Number(n.outstandingAmount) || 0), 0);
-          debitSum = list
-            .filter((n: any) => n.invoiceType === 'PURCHASE_RETURN')
-            .reduce((sum: number, n: any) => sum + (Number(n.outstandingAmount) || 0), 0);
+          debitSum = 0;
         } else {
           // Receipts: CREDIT adjustment is SALE_RETURN, DEBIT adjustment is SALE_DEBIT_NOTE
           creditSum = list
@@ -202,12 +251,12 @@ export const CashBankPage: React.FC = () => {
             .reduce((sum: number, n: any) => sum + (Number(n.outstandingAmount) || 0), 0);
         }
 
-        setTotalCreditNotesVal(creditSum);
-        setTotalDebitNotesVal(debitSum);
+        setTotalCreditNotesVal(Math.round(creditSum * 100) / 100);
+        setTotalDebitNotesVal(Math.round(debitSum * 100) / 100);
       }
     };
     loadUnpaidBillsAndNotes();
-  }, [companyId, partyId, transactionType, fetchUnpaidPurchases, fetchUnpaidSales, fetchPartyNotes, vouchers]);
+  }, [companyId, partyId, transactionType, fetchUnpaidPurchases, fetchUnpaidSales, fetchPartyNotes, vouchers, transactionCurrency]);
 
   // Fetch running balances for Cash (INR), Cash (USD), Bank (INR), and Bank (USD)
   useEffect(() => {
@@ -216,6 +265,8 @@ export const CashBankPage: React.FC = () => {
       
       let cashInrSum = 0;
       let cashUsdSum = 0;
+      let cashUsdInrSum = 0;
+      let bankUsdInrSum = 0;
       const cashAccs = accountsList.filter(a => {
         const groupName = (a as any).accountGroup?.groupName?.toLowerCase() || '';
         const name = a.accountName.toLowerCase();
@@ -226,12 +277,16 @@ export const CashBankPage: React.FC = () => {
         const res = await getBalance({ companyId, cashBankAccountId: cAcc.id });
         if (res.success) {
           const isUsd = cAcc.accountName.toLowerCase().includes('usd');
-          if (isUsd) cashUsdSum += Number(res.data) || 0;
-          else cashInrSum += Number(res.data) || 0;
+          if (isUsd) {
+            cashUsdSum += Number(res.data) || 0;
+            const inr = await getBalance({ companyId, cashBankAccountId: cAcc.id, inBase: true });
+            if (inr.success) cashUsdInrSum += Number(inr.data) || 0;
+          } else cashInrSum += Number(res.data) || 0;
         }
       }
       setCashBalance(cashInrSum);
       setCashUsdBalance(cashUsdSum);
+      setCashUsdInr(cashUsdInrSum);
 
       let bankInrSum = 0;
       let bankUsdSum = 0;
@@ -245,12 +300,16 @@ export const CashBankPage: React.FC = () => {
         const res = await getBalance({ companyId, cashBankAccountId: bAcc.id });
         if (res.success) {
           const isUsd = bAcc.accountName.toLowerCase().includes('usd');
-          if (isUsd) bankUsdSum += Number(res.data) || 0;
-          else bankInrSum += Number(res.data) || 0;
+          if (isUsd) {
+            bankUsdSum += Number(res.data) || 0;
+            const inr = await getBalance({ companyId, cashBankAccountId: bAcc.id, inBase: true });
+            if (inr.success) bankUsdInrSum += Number(inr.data) || 0;
+          } else bankInrSum += Number(res.data) || 0;
         }
       }
       setBankBalance(bankInrSum);
       setBankUsdBalance(bankUsdSum);
+      setBankUsdInr(bankUsdInrSum);
     };
     fetchBalances();
   }, [companyId, accountsList, getBalance, vouchers]);
@@ -264,8 +323,8 @@ export const CashBankPage: React.FC = () => {
       setTransactionCurrency(isUsd ? 'USD' : 'INR');
       if (matched.exchangeRate) {
         setExchangeRate(Number(matched.exchangeRate));
-      } else if (isUsd) {
-        setExchangeRate(90.00);
+      } else if (isUsd && latestRate > 0) {
+        setExchangeRate(latestRate);
       }
       setAmount(Number(matched.outstandingAmount) || 0);
     } else {
@@ -277,19 +336,21 @@ export const CashBankPage: React.FC = () => {
   const handleCurrencyChange = (newCurrency: 'INR' | 'USD') => {
     if (newCurrency === transactionCurrency) return;
 
-    const rate = exchangeRate > 0 ? exchangeRate : 90;
-    if (newCurrency === 'INR' && transactionCurrency === 'USD') {
+    // No made-up rate: only convert the typed amount when a real rate is known
+    const rate = exchangeRate > 0 ? exchangeRate : latestRate;
+    if (rate > 0 && newCurrency === 'INR' && transactionCurrency === 'USD') {
       // Convert USD ($12,000) -> INR (₹1,080,000)
       if (amount > 0) {
         setAmount(Number((amount * rate).toFixed(2)));
       }
-    } else if (newCurrency === 'USD' && transactionCurrency === 'INR') {
+    } else if (rate > 0 && newCurrency === 'USD' && transactionCurrency === 'INR') {
       // Convert INR (₹1,080,000) -> USD ($12,000)
       if (amount > 0) {
         setAmount(Number((amount / rate).toFixed(2)));
       }
     }
 
+    if (newCurrency === 'USD' && exchangeRate <= 0 && latestRate > 0) setExchangeRate(latestRate);
     setTransactionCurrency(newCurrency);
   };
 
@@ -299,6 +360,7 @@ export const CashBankPage: React.FC = () => {
   const activeDebitOffset = applyDebitAdjustment ? debitAdjustmentAmount : 0;
   const netAmountFlow = Math.max(0, amount - activeCreditOffset + activeDebitOffset);
 
+  const selectedBill = unpaidBills.find((b) => b.voucherNumber === referenceBillNo) || null;
   const isCashType = transactionType === 'CASH_PAYMENT' || transactionType === 'CASH_RECEIPT';
   const runningBalance = isCashType ? cashBalance : bankBalance;
 
@@ -425,8 +487,8 @@ export const CashBankPage: React.FC = () => {
   const billOptions = unpaidBills.map(b => {
     const isUsd = b.transactionCurrency === 'USD';
     const amt = Number(b.outstandingAmount);
-    const exRate = Number(b.exchangeRate) || 90;
-    const alt = b.outstandingAmountAlt ? Number(b.outstandingAmountAlt) : Math.round(amt * exRate);
+    const exRate = Number(b.exchangeRate) || 0;
+    const alt = b.outstandingAmountAlt ? Number(b.outstandingAmountAlt) : Math.round(amt * exRate * 100) / 100;
     const label = isUsd
       ? `${b.billNumber || b.voucherNumber} (Outstanding: $${amt.toLocaleString('en-US', { minimumFractionDigits: 2 })} / ₹${alt.toLocaleString('en-IN', { minimumFractionDigits: 2 })})`
       : `${b.billNumber || b.voucherNumber} (Outstanding: ₹${amt.toLocaleString('en-IN', { minimumFractionDigits: 2 })})`;
@@ -481,7 +543,7 @@ export const CashBankPage: React.FC = () => {
       render: (row) => {
         const isUsd = row.transactionCurrency === 'USD';
         const amt = Number(row.amount);
-        const alt = row.amountAlt ? Number(row.amountAlt) : Math.round(amt * (Number(row.exchangeRate) || 90));
+        const alt = row.amountAlt ? Number(row.amountAlt) : Math.round(amt * (Number(row.exchangeRate) || 0) * 100) / 100;
         if (isUsd) {
           return (
             <div style={{ display: 'flex', flexDirection: 'column' }}>
@@ -508,7 +570,7 @@ export const CashBankPage: React.FC = () => {
       width: '120px',
       render: (row) => (
         <div style={{ display: 'flex', gap: '4px' }}>
-          <Button variant="ghost" size="sm" onClick={() => handlePrintClick(row)} title="Print A4 Layout">
+          <Button variant="ghost" size="sm" onClick={() => handlePrintClick(row)} title={printHint}>
             <Printer size={14} color="var(--color-primary)" />
           </Button>
           <Button variant="ghost" size="sm" onClick={() => handleDelete(row.id, row.voucherNumber)} title="Delete">
@@ -604,7 +666,7 @@ export const CashBankPage: React.FC = () => {
               $ {cashUsdBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}
             </div>
             <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)', marginTop: '2px' }}>
-              (₹ {(cashUsdBalance * exchangeRate).toLocaleString('en-IN', { minimumFractionDigits: 2 })})
+              (₹ {cashUsdInr.toLocaleString('en-IN', { minimumFractionDigits: 2 })})
             </div>
           </div>
         </div>
@@ -673,7 +735,7 @@ export const CashBankPage: React.FC = () => {
               $ {bankUsdBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}
             </div>
             <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-text-secondary)', marginTop: '2px' }}>
-              (₹ {(bankUsdBalance * exchangeRate).toLocaleString('en-IN', { minimumFractionDigits: 2 })})
+              (₹ {bankUsdInr.toLocaleString('en-IN', { minimumFractionDigits: 2 })})
             </div>
           </div>
         </div>
@@ -790,6 +852,21 @@ export const CashBankPage: React.FC = () => {
             shortcutType="account"
           />
 
+          <div style={{ display: 'flex', flexDirection: 'column' }}>
+            <Select
+              label={`${isCashTx ? 'Cash' : 'Bank'} Ledger *`}
+              value={assetAccountId ? String(assetAccountId) : ''}
+              onChange={(val) => setCashBankAccountId(Number(val) || null)}
+              options={cashBankLedgers.map((l) => ({ value: String(l.id), label: l.accountName }))}
+              placeholder={`Select ${isCashTx ? 'cash' : 'bank'} ledger`}
+            />
+            {selectedLedger && (
+              <span style={{ fontSize: '11px', color: 'var(--color-text-secondary)', marginTop: '4px', fontWeight: 600 }}>
+                Balance: {selectedLedgerIsUsd ? '$' : '₹'} {selectedLedgerBalance.toLocaleString(selectedLedgerIsUsd ? 'en-US' : 'en-IN', { minimumFractionDigits: 2 })}
+              </span>
+            )}
+          </div>
+
           <Select
             label="Bill Number"
             value={referenceBillNo}
@@ -813,8 +890,9 @@ export const CashBankPage: React.FC = () => {
               label="Exchange Rate ($1 = ₹) *"
               type="number"
               step="0.01"
-              value={exchangeRate}
-              onChange={(e) => setExchangeRate(Number(e.target.value) || 1)}
+              placeholder="e.g. 85.00"
+              value={exchangeRate > 0 ? exchangeRate : ''}
+              onChange={(e) => setExchangeRate(Number(e.target.value) || 0)}
             />
           )}
 
@@ -829,6 +907,16 @@ export const CashBankPage: React.FC = () => {
             {transactionCurrency === 'USD' && amount > 0 && (
               <span style={{ fontSize: '11px', color: 'var(--color-primary)', marginTop: '4px', fontWeight: 600 }}>
                 Equivalent: ₹{(amount * exchangeRate).toLocaleString('en-IN', { minimumFractionDigits: 2 })} (@ ₹{exchangeRate}/$)
+              </span>
+            )}
+            {selectedBill && netAmountFlow > Number(selectedBill.outstandingAmount) + 0.01 && (
+              <span style={{ fontSize: '11px', color: 'var(--color-danger)', marginTop: '4px', fontWeight: 600 }}>
+                Warning: this is more than the bill's outstanding ({Number(selectedBill.outstandingAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}). The excess will stay on account.
+              </span>
+            )}
+            {isCashTx && transactionCurrency === 'INR' && netAmountFlow >= 200000 && (
+              <span style={{ fontSize: '11px', color: 'var(--color-danger)', marginTop: '4px', fontWeight: 600 }}>
+                Warning: Sec 269ST - cash of ₹2,00,000 or more from one person in a day/transaction is not permitted. Sec 40A(3)/269SS may also disallow cash payments above ₹10,000 / loans above ₹20,000.
               </span>
             )}
           </div>

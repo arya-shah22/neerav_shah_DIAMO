@@ -112,9 +112,13 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
   const [showCopyModal, setShowCopyModal] = useState(false);
   const [selectedTargets, setSelectedTargets] = useState<string[]>([]);
 
-  // Company Scope State (Auto-ticked apply to all firms)
-  const [applyToAllFirms, setApplyToAllFirms] = useState(true);
+  // Company Scope State — current firm only by default. The same scope is used
+  // by Save, Copy To and Reset, and touching other firms needs a confirmation.
+  const [applyToAllFirms, setApplyToAllFirms] = useState(false);
   const [selectedCompanyIds, setSelectedCompanyIds] = useState<number[]>([companyId]);
+
+  // Last saved layout of the selected document type (for unsaved-change warnings)
+  const [savedConfigJson, setSavedConfigJson] = useState<string>(JSON.stringify(DEFAULT_LAYOUT_CONFIG));
 
   const { companies: storeCompanies } = useCompanyStore();
   const { data: ipcCompanies, invoke: fetchCompanies } = useIpc<any[]>('company:list');
@@ -153,12 +157,41 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
   // Load config for selected doc type
   const loadConfig = useCallback(async () => {
     const res = await getTemplateConfig({ companyId, voucherType: selectedDocType });
-    if (res.success && res.data) {
-      setConfig(mergeWithDefaults(res.data));
-    } else {
-      setConfig({ ...DEFAULT_LAYOUT_CONFIG });
-    }
+    const loaded = res.success && res.data ? mergeWithDefaults(res.data) : { ...DEFAULT_LAYOUT_CONFIG };
+    setConfig(loaded);
+    setSavedConfigJson(JSON.stringify(loaded));
   }, [companyId, selectedDocType]);
+
+  const isDirty = JSON.stringify(config) !== savedConfigJson;
+
+  // PT-02: don't silently throw away unsaved changes when switching document type
+  const handleSelectDocType = (type: string) => {
+    if (type === selectedDocType) return;
+    if (isDirty && !window.confirm('You have unsaved changes to this layout. Discard them and switch document type?')) {
+      return;
+    }
+    setSelectedDocType(type);
+  };
+
+  /** Firms the Save / Copy To / Reset actions apply to (always includes the current firm). */
+  const getScopeCompanyIds = (): number[] => {
+    const ids = applyToAllFirms
+      ? (companyListToRender || []).map((c: any) => Number(c.id))
+      : selectedCompanyIds;
+    return Array.from(new Set([companyId, ...ids].filter((id) => Number.isFinite(id) && id > 0)));
+  };
+
+  /** Ask before an action overwrites layouts in firms other than the current one. */
+  const confirmScope = (action: string, ids: number[]): boolean => {
+    if (ids.length <= 1) return true;
+    const names = ids
+      .map((id) => {
+        const c = (companyListToRender || []).find((x: any) => Number(x.id) === id);
+        return c?.companyName || c?.name || `Firm #${id}`;
+      })
+      .join(', ');
+    return window.confirm(`${action} will overwrite this layout in ${ids.length} firms:\n${names}\n\nContinue?`);
+  };
 
   useEffect(() => { loadAllTemplates(); }, [loadAllTemplates]);
   useEffect(() => { loadConfig(); }, [loadConfig]);
@@ -187,9 +220,8 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
   };
 
   const handleSave = async () => {
-    const targetCompanyIds = applyToAllFirms
-      ? (companyListToRender || []).map((c: any) => c.id)
-      : selectedCompanyIds;
+    const targetCompanyIds = getScopeCompanyIds();
+    if (!confirmScope('Saving', targetCompanyIds)) return;
 
     const res = await saveTemplateConfig({
       companyId,
@@ -199,6 +231,7 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
     });
     if (res.success) {
       showToast(res.data?.message || 'Print template saved', 'success');
+      setSavedConfigJson(JSON.stringify(config));
       loadAllTemplates();
     } else {
       showToast(res.error || 'Failed to save', 'error');
@@ -206,11 +239,14 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
   };
 
   const handleReset = async () => {
-    if (window.confirm('Reset all print template settings to factory defaults for this document type?')) {
-      const res = await resetTemplateConfig({ companyId, voucherType: selectedDocType });
+    const targetCompanyIds = getScopeCompanyIds();
+    const scopeText = targetCompanyIds.length > 1 ? ` in ${targetCompanyIds.length} firms` : '';
+    if (window.confirm(`Reset all print template settings to factory defaults for this document type${scopeText}?`)) {
+      const res = await resetTemplateConfig({ companyId, voucherType: selectedDocType, targetCompanyIds });
       if (res.success) {
         setConfig({ ...DEFAULT_LAYOUT_CONFIG });
-        showToast('Template reset to factory defaults', 'success');
+        setSavedConfigJson(JSON.stringify(DEFAULT_LAYOUT_CONFIG));
+        showToast(res.data?.message || 'Template reset to factory defaults', 'success');
         loadAllTemplates();
       } else {
         showToast(res.error || 'Failed to reset', 'error');
@@ -244,11 +280,15 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
       return;
     }
 
+    const targetCompanyIds = getScopeCompanyIds();
+    if (!confirmScope('Copying', targetCompanyIds)) return;
+
     const res = await copyTemplateConfig({
       companyId,
       sourceVoucherType: selectedDocType,
       targetVoucherTypes: selectedTargets,
       layoutConfig: config,
+      targetCompanyIds,
     });
 
     if (res.success) {
@@ -368,7 +408,7 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
             return (
               <button
                 key={doc.type}
-                onClick={() => setSelectedDocType(doc.type)}
+                onClick={() => handleSelectDocType(doc.type)}
                 style={{
                   display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                   padding: '10px 16px', border: 'none',
@@ -413,9 +453,12 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
               style={{ width: '15px', height: '15px', accentColor: 'var(--color-primary)', cursor: 'pointer' }}
             />
             <label htmlFor="applyToAllFirms" style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-primary)', cursor: 'pointer' }}>
-              Set this template for all firms (Auto-Ticked)
+              Set this template for all firms
             </label>
           </div>
+          <span style={{ fontSize: '11px', color: '#64748b', paddingLeft: '22px' }}>
+            Applies to Save, Copy To and Reset. Leave unticked to change only the current firm.
+          </span>
 
           {!applyToAllFirms && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '22px', paddingTop: '4px' }}>
@@ -884,25 +927,25 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
                       <div style={{ display: 'flex', flexDirection: 'column', gap: isCompact ? '3px' : '6px', ...(config.header.headerAlignment === 'center' ? { alignItems: 'center', textAlign: 'center' } : {}) }}>
                         {config.header.showCompanyName && (
                           <h1 style={{ fontSize: isCompact ? (isTwinLayout ? '0.95em' : '1.2em') : isTwinLayout ? '1.3em' : '1.7em', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.5px', margin: 0, marginBottom: isCompact ? '3px' : '6px' }}>
-                            {activeCompany?.companyName || 'DIAMO ERP'}
+                            {activeCompany?.companyName || ''}
                           </h1>
                         )}
-                        {config.header.showAddress && (
+                        {config.header.showAddress && (activeCompany?.addressLine1 || activeCompany?.addressLine2 || activeCompany?.city) && (
                           <span style={{ fontSize: isCompact ? '0.68em' : '0.8em', color: '#475569', lineHeight: 1.45 }}>
-                            {activeCompany?.addressLine1 || 'Surat, Gujarat, India'} {activeCompany?.addressLine2 || ''}
+                            {[activeCompany?.addressLine1, activeCompany?.addressLine2, activeCompany?.city, activeCompany?.pincode].filter(Boolean).join(', ')}
                           </span>
                         )}
                         <span style={{ fontSize: isCompact ? '0.68em' : '0.8em', color: '#475569', lineHeight: 1.45 }}>
-                          {config.header.showGstin && `GSTIN: ${activeCompany?.gstinNumber || '24AAAAA0000A1Z0'}`}
-                          {config.header.showGstin && config.header.showPan && ' | '}
-                          {config.header.showPan && `PAN: ${activeCompany?.panNumber || 'AAAAA0000A'}`}
-                          {config.header.showTan && ` | TAN: ${activeCompany?.tanNumber || 'TANSR12345F'}`}
-                          {config.header.showMsme && ` | MSME: ${activeCompany?.udyamMsme || 'UDYAM-GJ-00-12345'}`}
+                          {[
+                            config.header.showGstin && activeCompany?.gstinNumber ? `GSTIN: ${activeCompany.gstinNumber}` : null,
+                            config.header.showPan && activeCompany?.panNumber ? `PAN: ${activeCompany.panNumber}` : null,
+                            config.header.showTan && activeCompany?.tanNumber ? `TAN: ${activeCompany.tanNumber}` : null,
+                            config.header.showMsme && activeCompany?.udyamMsme ? `MSME: ${activeCompany.udyamMsme}` : null,
+                          ].filter(Boolean).join(' | ')}
                         </span>
-                        {config.header.showContact && (
+                        {config.header.showContact && (activeCompany?.mobile || activeCompany?.email) && (
                           <span style={{ fontSize: isCompact ? '0.68em' : '0.8em', color: '#475569', lineHeight: 1.45 }}>
-                            {`Mobile: ${activeCompany?.mobile || '+91 98765 43210'}`}
-                            {` | Email: ${activeCompany?.email || 'info@diamo.com'}`}
+                            {[activeCompany?.mobile ? `Mobile: ${activeCompany.mobile}` : null, activeCompany?.email ? `Email: ${activeCompany.email}` : null].filter(Boolean).join(' | ')}
                           </span>
                         )}
                       </div>
@@ -921,10 +964,10 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
                         <h3 style={{ margin: '0 0 1px', fontSize: isCompact ? '0.7em' : '0.8em', color: '#64748b', textTransform: 'uppercase', fontWeight: 700 }}>
                           {selectedDocType === 'LOAN_VOUCHER' ? 'PARTY / CLIENT' : selectedDocType === 'JOB_EXPENSE' ? 'Issued To (Subcontractor / Manufacturer)' : 'Billed To'}
                         </h3>
-                        <div style={{ fontWeight: 700, fontSize: isCompact ? '0.85em' : '0.95em' }}>Ajay Shah</div>
-                        {config.party.showPartyGstin && <div style={{ fontSize: '0.75em', color: '#334155' }}>GSTIN: 24BBBBB0000B1Z5</div>}
-                        <div style={{ fontSize: '0.75em', color: '#334155' }}>Surat, Gujarat 395003</div>
-                        {config.party.showPartyContact && <div style={{ fontSize: '0.75em', color: '#334155' }}>Mob: +91 98765 43210</div>}
+                        <div style={{ fontWeight: 700, fontSize: isCompact ? '0.85em' : '0.95em' }}>[Party name]</div>
+                        {config.party.showPartyGstin && <div style={{ fontSize: '0.75em', color: '#334155' }}>GSTIN: [party GSTIN]</div>}
+                        <div style={{ fontSize: '0.75em', color: '#334155' }}>[Party address]</div>
+                        {config.party.showPartyContact && <div style={{ fontSize: '0.75em', color: '#334155' }}>Mob: [party mobile]</div>}
                       </div>
                     )}
                     {config.party.showShippingAddress && (
@@ -1165,7 +1208,10 @@ export const PrintTemplateConfig: React.FC<PrintTemplateConfigProps> = ({ compan
                     <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: isCompact ? '2px' : '4px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: isCompact ? '0.65em' : '0.75em', color: '#334155' }}>
                       {config.footer.showBankDetails ? (
                         <div>
-                          <strong>Bank:</strong> {activeCompany?.bankName || 'State Bank of India'} (A/C: {activeCompany?.bankAccountNumber || '1234567890'}, IFSC: {activeCompany?.bankIfsc || 'SBIN0000001'})
+                          <strong>Bank:</strong>{' '}
+                          {activeCompany?.bankName || activeCompany?.bankAccountNumber
+                            ? `${activeCompany?.bankName || ''}${activeCompany?.bankAccountNumber ? ` (A/C: ${activeCompany.bankAccountNumber}${activeCompany?.bankIfsc ? `, IFSC: ${activeCompany.bankIfsc}` : ''})` : ''}`
+                            : '— (no bank details in company settings)'}
                         </div>
                       ) : <div />}
                       {config.footer.showPaymentQr && (

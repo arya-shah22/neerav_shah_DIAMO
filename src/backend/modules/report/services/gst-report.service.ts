@@ -1,236 +1,428 @@
 // ═══════════════════════════════════════════════════════════════
 // DIAMO ERP — GST Report Sub-Service
+//
+// Every GST screen (Dashboard, GSTR-1, GSTR-3B, registers, analytics,
+// GSTR-2B reconciliation) is built from the same normalised documents:
+//  • amounts converted to INR with the document's own exchange rate (GST-01)
+//  • returns / credit notes carry a negative sign (GST-02, GST-08)
+//  • taxable value = net - tax - round-off (GST-04)
+//  • exports and SEZ supplies are zero-rated, never B2C (GST-03)
 // ═══════════════════════════════════════════════════════════════
 
-import { Injectable, Inject } from '@nestjs/common';
+import { Injectable, Inject, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../../database/prisma.service';
+import {
+  POSTED_INVOICE_STATUSES,
+  r2,
+  docRate,
+  saleSign,
+  purchaseSign,
+  docLabel,
+  headerTaxable,
+  lineTaxable,
+  dateKey,
+  dmy,
+  isForeignParty,
+  validGstin,
+} from './report-helpers';
+
+/** B2C Large threshold for inter-state invoices to unregistered buyers (₹1 lakh from 1-Aug-2024). */
+const B2CL_LIMIT = 100000;
+
+interface NormLine {
+  hsn: string;
+  description: string;
+  uqc: string;
+  gstPct: number;
+  carats: number;
+  pieces: number;
+  taxable: number;
+  cgst: number;
+  sgst: number;
+  igst: number;
+  cess: number;
+}
+
+interface NormDoc {
+  id: number;
+  invoiceType: string;
+  docLabel: string;
+  voucherNumber: string;
+  billNumber: string;
+  date: Date;
+  partyId: number;
+  partyName: string;
+  gstin: string;
+  isRegistered: boolean;
+  isForeign: boolean;
+  isExport: boolean;
+  isSez: boolean;
+  pos: string;
+  isInter: boolean;
+  sign: 1 | -1;
+  currency: string;
+  exchangeRate: number;
+  /** INR, unsigned (multiply by sign for book effect). */
+  value: number;
+  taxable: number;
+  cgst: number;
+  sgst: number;
+  igst: number;
+  cess: number;
+  lines: NormLine[];
+  referenceBillNumber: string;
+  referenceDate: Date | null;
+}
 
 @Injectable()
 export class GstReportService {
   @Inject(PrismaService)
   private readonly prisma!: PrismaService;
 
-  async getGstDashboard(companyId: number, startDateStr?: string, endDateStr?: string) {
-    // Default to current financial year if no dates provided
+  // ─── Shared loading / normalisation ───────────────────────────
+
+  private resolvePeriod(startDateStr?: string, endDateStr?: string) {
     const now = new Date();
-    const fyStart = now.getMonth() >= 3
-      ? new Date(now.getFullYear(), 3, 1)
-      : new Date(now.getFullYear() - 1, 3, 1);
+    const fyStartYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    const fyStart = new Date(Date.UTC(fyStartYear, 3, 1));
     const startDate = startDateStr ? new Date(startDateStr) : fyStart;
     const endDate = endDateStr ? new Date(endDateStr) : now;
+    return { startDate, endDate };
+  }
 
-    // ── 1. Sales Aggregation (Output Tax) ──────────────────────
-    const salesInvoices = await (this.prisma as any).saleInvoice.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] as any[] },
-        invoiceDate: { gte: startDate, lte: endDate },
-      },
-      select: {
-        invoiceType: true,
-        invoiceDate: true,
-        totalGrossAmount: true,
-        totalCgst: true,
-        totalSgst: true,
-        totalIgst: true,
-        netAmount: true,
-        items: {
-          select: {
-            gstPct: true,
-            grossAmount: true,
-            netAmount: true,
-          }
-        },
-      },
-    });
+  private async companyContext(companyId: number) {
+    const company: any = await this.prisma.company.findUnique({ where: { id: companyId } });
+    const gstin = validGstin(company?.gstinNumber);
+    const stateCode = String(company?.stateCode || '').trim() || (gstin ? gstin.substring(0, 2) : '');
+    return { company, gstin, stateCode };
+  }
 
-    let totalSalesGross = 0;
-    let totalSalesTaxable = 0;
-    let totalOutputCgst = 0;
-    let totalOutputSgst = 0;
-    let totalOutputIgst = 0;
-    let totalSalesCount = 0;
-    let totalSalesReturns = 0;
+  private async hsnDescriptions(): Promise<Map<string, string>> {
+    const rows: any[] = await (this.prisma as any).hsnCode.findMany({ select: { hsnCode: true, description: true } });
+    return new Map(rows.map((r) => [String(r.hsnCode), String(r.description || '')]));
+  }
 
-    const rateMap: Record<number, { gstRate: number; taxableValue: number; cgst: number; sgst: number; igst: number; totalTax: number }> = {};
+  private normalise(inv: any, side: 'SALE' | 'PURCHASE', companyState: string, hsnDesc: Map<string, string>): NormDoc {
+    const party = side === 'SALE' ? inv.customer : inv.supplier;
+    const rate = docRate(inv);
+    const conv = (v: any) => r2((Number(v) || 0) * rate);
+    const sign = side === 'SALE' ? saleSign(inv.invoiceType) : purchaseSign(inv.invoiceType);
 
-    for (const inv of salesInvoices) {
-      const isReturn = inv.invoiceType === 'SALE_RETURN';
-      const multiplier = isReturn ? -1 : 1;
+    const gstin = validGstin((side === 'SALE' ? inv.customerGstin : inv.supplierGstin) || party?.gstinNumber);
+    const regType = String(party?.gstRegType || '');
+    const isForeign = isForeignParty(party);
+    const isSez = regType === 'SEZ_DEVELOPER' || regType === 'SEZ_UNIT';
+    const isExport = side === 'SALE' && (isForeign || inv.placeOfSupply === '96');
 
-      const cgst = Number(inv.totalCgst || 0) * multiplier;
-      const sgst = Number(inv.totalSgst || 0) * multiplier;
-      const igst = Number(inv.totalIgst || 0) * multiplier;
-      const gross = Number(inv.totalGrossAmount || 0) * multiplier;
+    const cgst = conv(inv.totalCgst);
+    const sgst = conv(inv.totalSgst);
+    const igst = conv(inv.totalIgst);
+    const cess = conv(inv.totalCess);
+    const taxable = r2(headerTaxable(inv) * rate);
+    const value = conv(inv.netAmount);
 
-      totalSalesGross += gross;
-      totalSalesTaxable += gross; // Gross amount equals taxable base in sales
-      totalOutputCgst += cgst;
-      totalOutputSgst += sgst;
-      totalOutputIgst += igst;
+    const partyState =
+      String(inv.placeOfSupply || (side === 'SALE' ? inv.customerStateCode : inv.supplierStateCode) || party?.stateCode || '').trim() ||
+      (gstin ? gstin.substring(0, 2) : '') ||
+      companyState;
+    let pos: string;
+    if (isExport) pos = '96';
+    else if (cgst + sgst !== 0) pos = companyState || partyState; // taxed as intra-state
+    else pos = partyState;
+    const isInter = isExport || isSez || igst !== 0 || (cgst + sgst === 0 && !!companyState && pos !== companyState);
 
-      if (isReturn) totalSalesReturns++;
-      else totalSalesCount++;
-
-      // Aggregate rate-wise breakdown from items
-      if (inv.items && Array.isArray(inv.items)) {
-        for (const item of inv.items) {
-          const rate = Number(item.gstPct || 0);
-          if (!rateMap[rate]) {
-            rateMap[rate] = { gstRate: rate, taxableValue: 0, cgst: 0, sgst: 0, igst: 0, totalTax: 0 };
-          }
-          const itemTaxable = Number(item.grossAmount || 0) * multiplier;
-          rateMap[rate].taxableValue += itemTaxable;
-        }
-      }
-    }
-
-    const totalOutputTax = totalOutputCgst + totalOutputSgst + totalOutputIgst;
-
-    // ── 2. Purchases Aggregation (Input Tax Credit) ─────────────
-    const purchaseInvoices = await (this.prisma as any).purchaseInvoice.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] as any[] },
-        invoiceDate: { gte: startDate, lte: endDate },
-      },
-      select: {
-        invoiceType: true,
-        invoiceDate: true,
-        totalGrossAmount: true,
-        totalCgst: true,
-        totalSgst: true,
-        totalIgst: true,
-        netAmount: true,
-      },
-    });
-
-    let totalPurchaseGross = 0;
-    let totalPurchaseTaxable = 0;
-    let totalInputCgst = 0;
-    let totalInputSgst = 0;
-    let totalInputIgst = 0;
-    let totalPurchaseCount = 0;
-    let totalPurchaseReturns = 0;
-
-    for (const inv of purchaseInvoices) {
-      const isReturn = inv.invoiceType === 'PURCHASE_RETURN';
-      const multiplier = isReturn ? -1 : 1;
-
-      const gross = Number(inv.totalGrossAmount || 0) * multiplier;
-      const cgst = Number(inv.totalCgst || 0) * multiplier;
-      const sgst = Number(inv.totalSgst || 0) * multiplier;
-      const igst = Number(inv.totalIgst || 0) * multiplier;
-
-      totalPurchaseGross += gross;
-      totalPurchaseTaxable += gross;
-      totalInputCgst += cgst;
-      totalInputSgst += sgst;
-      totalInputIgst += igst;
-
-      if (isReturn) totalPurchaseReturns++;
-      else totalPurchaseCount++;
-    }
-
-    const totalInputTax = totalInputCgst + totalInputSgst + totalInputIgst;
-
-    // ── 3. Net GST Liability (Output - Input) ───────────────────
-    const netCgstLiability = totalOutputCgst - totalInputCgst;
-    const netSgstLiability = totalOutputSgst - totalInputSgst;
-    const netIgstLiability = totalOutputIgst - totalInputIgst;
-    const netTotalLiability = totalOutputTax - totalInputTax;
-
-    // ── 4. Monthly Trend Aggregation ────────────────────────────
-    const monthlyMap: Record<string, {
-      month: string;
-      salesTaxable: number;
-      outputTax: number;
-      purchaseTaxable: number;
-      inputTax: number;
-      netTax: number;
-    }> = {};
-
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-    const getMonthKey = (d: Date) => `${months[d.getMonth()]} ${d.getFullYear()}`;
-
-    for (const inv of salesInvoices) {
-      const key = getMonthKey(new Date(inv.invoiceDate));
-      if (!monthlyMap[key]) {
-        monthlyMap[key] = { month: key, salesTaxable: 0, outputTax: 0, purchaseTaxable: 0, inputTax: 0, netTax: 0 };
-      }
-      const isReturn = inv.invoiceType === 'SALE_RETURN';
-      const mult = isReturn ? -1 : 1;
-      const tax = (Number(inv.totalCgst || 0) + Number(inv.totalSgst || 0) + Number(inv.totalIgst || 0)) * mult;
-      monthlyMap[key].salesTaxable += Number(inv.totalGrossAmount || 0) * mult;
-      monthlyMap[key].outputTax += tax;
-      monthlyMap[key].netTax += tax;
-    }
-
-    for (const inv of purchaseInvoices) {
-      const key = getMonthKey(new Date(inv.invoiceDate));
-      if (!monthlyMap[key]) {
-        monthlyMap[key] = { month: key, salesTaxable: 0, outputTax: 0, purchaseTaxable: 0, inputTax: 0, netTax: 0 };
-      }
-      const isReturn = inv.invoiceType === 'PURCHASE_RETURN';
-      const mult = isReturn ? -1 : 1;
-      const tax = (Number(inv.totalCgst || 0) + Number(inv.totalSgst || 0) + Number(inv.totalIgst || 0)) * mult;
-      monthlyMap[key].purchaseTaxable += Number(inv.totalGrossAmount || 0) * mult;
-      monthlyMap[key].inputTax += tax;
-      monthlyMap[key].netTax -= tax;
-    }
-
-    const monthlyTrends = Object.values(monthlyMap);
-    const rateBreakdown = Object.values(rateMap).map(r => {
-      // Compute taxes for this rate based on taxable value proportion
-      const prop = totalSalesTaxable > 0 ? r.taxableValue / totalSalesTaxable : 0;
-      const cgst = Math.round(totalOutputCgst * prop * 100) / 100;
-      const sgst = Math.round(totalOutputSgst * prop * 100) / 100;
-      const igst = Math.round(totalOutputIgst * prop * 100) / 100;
+    const lines: NormLine[] = (inv.items || []).map((it: any) => {
+      const hsn = String(it.hsnNumber || it.quality?.hsnNumber || '').trim();
+      const uqc = it.quality?.uqc === 'PCS' ? 'PCS' : 'CTS';
       return {
-        gstRate: r.gstRate,
-        taxableValue: Math.round(r.taxableValue * 100) / 100,
-        cgst,
-        sgst,
-        igst,
-        totalTax: Math.round((cgst + sgst + igst) * 100) / 100,
+        hsn,
+        description: hsnDesc.get(hsn) || it.quality?.qualityName || '',
+        uqc,
+        gstPct: Number(it.gstPct || 0),
+        carats: Number(it.carats || 0),
+        pieces: Number(it.pieces || 0),
+        taxable: r2(lineTaxable(it) * rate),
+        cgst: conv(it.cgstAmount),
+        sgst: conv(it.sgstAmount),
+        igst: conv(it.igstAmount),
+        cess: conv(it.cessAmount),
       };
     });
 
     return {
-      period: {
-        startDate: startDate.toISOString(),
-        endDate: endDate.toISOString(),
-      },
+      id: inv.id,
+      invoiceType: inv.invoiceType,
+      docLabel: docLabel(inv.invoiceType),
+      voucherNumber: inv.voucherNumber,
+      billNumber: inv.billNumber || inv.voucherNumber,
+      date: inv.invoiceDate,
+      partyId: party?.id,
+      partyName: party?.accountName || '—',
+      gstin,
+      isRegistered: !!gstin,
+      isForeign,
+      isExport,
+      isSez,
+      pos,
+      isInter,
+      sign,
+      currency: inv.transactionCurrency || 'INR',
+      exchangeRate: rate,
+      value,
+      taxable,
+      cgst,
+      sgst,
+      igst,
+      cess,
+      lines,
+      referenceBillNumber: inv.referenceBillNumber || inv.referenceInvoice?.voucherNumber || '',
+      referenceDate: inv.referenceInvoice?.invoiceDate || null,
+    };
+  }
+
+  private async loadDocs(side: 'SALE' | 'PURCHASE', companyId: number, startDate: Date, endDate: Date) {
+    const ctx = await this.companyContext(companyId);
+    const hsnDesc = await this.hsnDescriptions();
+    const where = {
+      companyId,
+      isDeleted: false,
+      status: { in: POSTED_INVOICE_STATUSES as any[] },
+      invoiceDate: { gte: startDate, lte: endDate },
+    };
+    const rows: any[] =
+      side === 'SALE'
+        ? await (this.prisma as any).saleInvoice.findMany({
+            where,
+            include: {
+              customer: true,
+              items: { include: { quality: true } },
+              referenceInvoice: { select: { voucherNumber: true, invoiceDate: true } },
+            },
+            orderBy: [{ invoiceDate: 'asc' }, { id: 'asc' }],
+          })
+        : await (this.prisma as any).purchaseInvoice.findMany({
+            where,
+            include: {
+              supplier: true,
+              items: { include: { quality: true } },
+              referenceInvoice: { select: { voucherNumber: true, invoiceDate: true } },
+            },
+            orderBy: [{ invoiceDate: 'asc' }, { id: 'asc' }],
+          });
+    const docs = rows.map((r) => this.normalise(r, side, ctx.stateCode, hsnDesc));
+    if (side === 'SALE') {
+      // Posted job-work income vouchers are outward supplies of service, SAC 9988 (JW-01).
+      const jobs: any[] = await (this.prisma as any).jobVoucher.findMany({
+        where: {
+          companyId,
+          isDeleted: false,
+          jobType: 'JOB_INCOME',
+          status: 'POSTED',
+          voucherDate: { gte: startDate, lte: endDate },
+        },
+        include: { party: true },
+        orderBy: [{ voucherDate: 'asc' }, { id: 'asc' }],
+      });
+      for (const jv of jobs) docs.push(this.normaliseJob(jv, ctx.stateCode));
+      docs.sort((a, b) => dateKey(a.date).localeCompare(dateKey(b.date)));
+    }
+    return { ctx, docs };
+  }
+
+  private normaliseJob(jv: any, companyState: string): NormDoc {
+    const party = jv.party;
+    const rate = docRate({ transactionCurrency: jv.transactionCurrency, exchangeRate: jv.exchangeRate });
+    const conv = (v: any) => r2((Number(v) || 0) * rate);
+    const gstin = validGstin(party?.gstinNumber);
+    const cgst = conv(jv.cgstAmount);
+    const sgst = conv(jv.sgstAmount);
+    const igst = conv(jv.igstAmount);
+    const taxable = conv(jv.totalAmount);
+    const isForeign = isForeignParty(party);
+    const isSez = party?.gstRegType === 'SEZ_DEVELOPER' || party?.gstRegType === 'SEZ_UNIT';
+    const isExport = isForeign;
+    const partyState = String(party?.stateCode || '').trim() || (gstin ? gstin.substring(0, 2) : '') || companyState;
+    const pos = isExport ? '96' : cgst + sgst !== 0 ? companyState || partyState : partyState;
+    const isInter = isExport || isSez || igst !== 0 || (cgst + sgst === 0 && !!companyState && pos !== companyState);
+    return {
+      id: jv.id,
+      invoiceType: 'JOB_WORK',
+      docLabel: 'Job Work Invoice',
+      voucherNumber: jv.voucherNumber,
+      billNumber: jv.billNumber || jv.voucherNumber,
+      date: jv.voucherDate,
+      partyId: party?.id,
+      partyName: party?.accountName || '—',
+      gstin,
+      isRegistered: !!gstin,
+      isForeign,
+      isExport,
+      isSez,
+      pos,
+      isInter,
+      sign: 1,
+      currency: jv.transactionCurrency || 'INR',
+      exchangeRate: rate,
+      value: r2(taxable + cgst + sgst + igst),
+      taxable,
+      cgst,
+      sgst,
+      igst,
+      cess: 0,
+      lines: [
+        {
+          hsn: '9988',
+          description: 'Job work services',
+          uqc: 'OTH',
+          gstPct: Number(jv.gstRate || 0),
+          carats: Number(jv.totalCarats || 0),
+          pieces: 0,
+          taxable,
+          cgst,
+          sgst,
+          igst,
+          cess: 0,
+        },
+      ],
+      referenceBillNumber: '',
+      referenceDate: null,
+    };
+  }
+
+  /** Lines of a document grouped by GST rate, plus any header remainder (extra charges). */
+  private rateGroups(doc: NormDoc) {
+    const groups = new Map<number, { rt: number; txval: number; iamt: number; camt: number; samt: number; csamt: number }>();
+    for (const l of doc.lines) {
+      const g = groups.get(l.gstPct) || { rt: l.gstPct, txval: 0, iamt: 0, camt: 0, samt: 0, csamt: 0 };
+      g.txval += l.taxable;
+      g.iamt += l.igst;
+      g.camt += l.cgst;
+      g.samt += l.sgst;
+      g.csamt += l.cess;
+      groups.set(l.gstPct, g);
+    }
+    const sumTx = Array.from(groups.values()).reduce((s, g) => s + g.txval, 0);
+    const rest = r2(doc.taxable - sumTx);
+    if (Math.abs(rest) >= 1) {
+      // Untaxed header amounts (extra charges) are reported at the rate they were taxed: nil.
+      const g = groups.get(0) || { rt: 0, txval: 0, iamt: 0, camt: 0, samt: 0, csamt: 0 };
+      g.txval += rest;
+      groups.set(0, g);
+    }
+    return Array.from(groups.values()).map((g) => ({
+      rt: g.rt,
+      txval: r2(g.txval),
+      iamt: r2(g.iamt),
+      camt: r2(g.camt),
+      samt: r2(g.samt),
+      csamt: r2(g.csamt),
+    }));
+  }
+
+  // ─── GST Dashboard ────────────────────────────────────────────
+
+  async getGstDashboard(companyId: number, startDateStr?: string, endDateStr?: string) {
+    const { startDate, endDate } = this.resolvePeriod(startDateStr, endDateStr);
+    const { docs: sales } = await this.loadDocs('SALE', companyId, startDate, endDate);
+    const { docs: purchases } = await this.loadDocs('PURCHASE', companyId, startDate, endDate);
+    const out = this.summariseOutput(sales);
+    const itc = this.summariseItc(purchases);
+
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const monthlyMap = new Map<string, { sortKey: string; month: string; salesTaxable: number; outputTax: number; purchaseTaxable: number; inputTax: number; netTax: number }>();
+    const monthRow = (d: Date) => {
+      const k = dateKey(d).slice(0, 7);
+      if (!monthlyMap.has(k)) {
+        const [y, m] = k.split('-').map(Number);
+        monthlyMap.set(k, { sortKey: k, month: `${months[m - 1]} ${y}`, salesTaxable: 0, outputTax: 0, purchaseTaxable: 0, inputTax: 0, netTax: 0 });
+      }
+      return monthlyMap.get(k)!;
+    };
+    for (const d of sales) {
+      const row = monthRow(d.date);
+      const tax = d.sign * (d.cgst + d.sgst + d.igst + d.cess);
+      row.salesTaxable += d.sign * d.taxable;
+      row.outputTax += tax;
+      row.netTax += tax;
+    }
+    for (const d of purchases) {
+      if (!d.isRegistered && !d.isForeign) continue; // no ITC on unregistered suppliers
+      const row = monthRow(d.date);
+      const tax = d.sign * (d.cgst + d.sgst + d.igst + d.cess);
+      row.purchaseTaxable += d.sign * d.taxable;
+      row.inputTax += tax;
+      row.netTax -= tax;
+    }
+    const monthlyTrends = Array.from(monthlyMap.values())
+      .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+      .map(({ sortKey, ...m }) => ({
+        ...m,
+        salesTaxable: r2(m.salesTaxable),
+        outputTax: r2(m.outputTax),
+        purchaseTaxable: r2(m.purchaseTaxable),
+        inputTax: r2(m.inputTax),
+        netTax: r2(m.netTax),
+      }));
+
+    // Rate-wise output tax from the actual line taxes (not a pro-rata split).
+    const rateMap = new Map<number, { gstRate: number; taxableValue: number; cgst: number; sgst: number; igst: number }>();
+    for (const d of sales) {
+      for (const g of this.rateGroups(d)) {
+        const r = rateMap.get(g.rt) || { gstRate: g.rt, taxableValue: 0, cgst: 0, sgst: 0, igst: 0 };
+        r.taxableValue += d.sign * g.txval;
+        r.cgst += d.sign * g.camt;
+        r.sgst += d.sign * g.samt;
+        r.igst += d.sign * g.iamt;
+        rateMap.set(g.rt, r);
+      }
+    }
+    const rateBreakdown = Array.from(rateMap.values())
+      .sort((a, b) => a.gstRate - b.gstRate)
+      .map((r) => ({
+        gstRate: r.gstRate,
+        taxableValue: r2(r.taxableValue),
+        cgst: r2(r.cgst),
+        sgst: r2(r.sgst),
+        igst: r2(r.igst),
+        totalTax: r2(r.cgst + r.sgst + r.igst),
+      }));
+
+    const outCgst = out.domestic.cgst + out.zeroRated.cgst;
+    const outSgst = out.domestic.sgst + out.zeroRated.sgst;
+    const outIgst = out.domestic.igst + out.zeroRated.igst;
+    const totalOutputTax = outCgst + outSgst + outIgst;
+    const totalInputTax = itc.net.cgst + itc.net.sgst + itc.net.igst;
+    const netTotal = totalOutputTax - totalInputTax;
+
+    return {
+      period: { startDate: startDate.toISOString(), endDate: endDate.toISOString() },
       summary: {
         sales: {
-          invoiceCount: totalSalesCount,
-          returnCount: totalSalesReturns,
-          grossAmount: Math.round(totalSalesGross * 100) / 100,
-          taxableValue: Math.round(totalSalesTaxable * 100) / 100,
-          cgst: Math.round(totalOutputCgst * 100) / 100,
-          sgst: Math.round(totalOutputSgst * 100) / 100,
-          igst: Math.round(totalOutputIgst * 100) / 100,
-          totalOutputTax: Math.round(totalOutputTax * 100) / 100,
+          invoiceCount: sales.filter((d) => d.sign > 0).length,
+          returnCount: sales.filter((d) => d.sign < 0).length,
+          grossAmount: r2(sales.reduce((s, d) => s + d.sign * d.value, 0)),
+          taxableValue: r2(out.domestic.taxable + out.zeroRated.taxable + out.nil.taxable),
+          cgst: r2(outCgst),
+          sgst: r2(outSgst),
+          igst: r2(outIgst),
+          totalOutputTax: r2(totalOutputTax),
         },
         purchases: {
-          invoiceCount: totalPurchaseCount,
-          returnCount: totalPurchaseReturns,
-          grossAmount: Math.round(totalPurchaseGross * 100) / 100,
-          taxableValue: Math.round(totalPurchaseTaxable * 100) / 100,
-          cgst: Math.round(totalInputCgst * 100) / 100,
-          sgst: Math.round(totalInputSgst * 100) / 100,
-          igst: Math.round(totalInputIgst * 100) / 100,
-          totalInputTax: Math.round(totalInputTax * 100) / 100,
+          invoiceCount: purchases.filter((d) => d.invoiceType === 'PURCHASE_INVOICE').length,
+          returnCount: purchases.filter((d) => d.invoiceType !== 'PURCHASE_INVOICE').length,
+          grossAmount: r2(purchases.reduce((s, d) => s + d.sign * d.value, 0)),
+          taxableValue: r2(purchases.reduce((s, d) => s + d.sign * d.taxable, 0)),
+          cgst: r2(itc.net.cgst),
+          sgst: r2(itc.net.sgst),
+          igst: r2(itc.net.igst),
+          totalInputTax: r2(totalInputTax),
         },
         netLiability: {
-          cgst: Math.round(netCgstLiability * 100) / 100,
-          sgst: Math.round(netSgstLiability * 100) / 100,
-          igst: Math.round(netIgstLiability * 100) / 100,
-          total: Math.round(netTotalLiability * 100) / 100,
-          isPayable: netTotalLiability > 0,
+          cgst: r2(outCgst - itc.net.cgst),
+          sgst: r2(outSgst - itc.net.sgst),
+          igst: r2(outIgst - itc.net.igst),
+          total: r2(netTotal),
+          isPayable: netTotal > 0,
         },
       },
       monthlyTrends,
@@ -238,124 +430,174 @@ export class GstReportService {
     };
   }
 
+  /** Output tax split the way GSTR-3B table 3.1 needs it. Signed, INR. */
+  private summariseOutput(sales: NormDoc[]) {
+    const blank = () => ({ taxable: 0, igst: 0, cgst: 0, sgst: 0, cess: 0 });
+    const domestic = blank();
+    const zeroRated = blank();
+    const nil = blank();
+    for (const d of sales) {
+      const tax = d.cgst + d.sgst + d.igst + d.cess;
+      const bucket = d.isExport || d.isSez ? zeroRated : tax === 0 ? nil : domestic;
+      bucket.taxable += d.sign * d.taxable;
+      bucket.igst += d.sign * d.igst;
+      bucket.cgst += d.sign * d.cgst;
+      bucket.sgst += d.sign * d.sgst;
+      bucket.cess += d.sign * d.cess;
+    }
+    return { domestic, zeroRated, nil };
+  }
+
+  /** ITC split for GSTR-3B table 4. Signed, INR. */
+  private summariseItc(purchases: NormDoc[]) {
+    const blank = () => ({ igst: 0, cgst: 0, sgst: 0, cess: 0 });
+    const imports = blank();
+    const others = blank();
+    const ineligible = blank();
+    for (const d of purchases) {
+      // Tax charged by a supplier with no GSTIN can never be claimed (G2B-04).
+      const bucket = d.isForeign ? imports : d.isRegistered ? others : ineligible;
+      bucket.igst += d.sign * d.igst;
+      bucket.cgst += d.sign * d.cgst;
+      bucket.sgst += d.sign * d.sgst;
+      bucket.cess += d.sign * d.cess;
+    }
+    const net = {
+      igst: imports.igst + others.igst,
+      cgst: imports.cgst + others.cgst,
+      sgst: imports.sgst + others.sgst,
+      cess: imports.cess + others.cess,
+    };
+    return { imports, others, ineligible, net };
+  }
+
+  // ─── GSTR-1 ───────────────────────────────────────────────────
+
   async getGstr1Report(companyId: number, startDateStr?: string, endDateStr?: string) {
-    const company = await this.prisma.company.findUnique({ where: { id: companyId } });
-    const companyGstin = (company as any)?.gstin || '';
-    const companyStateCode = companyGstin ? companyGstin.substring(0, 2) : '24'; // Default 24 (Gujarat)
-
-    const now = new Date();
-    const fyStart = now.getMonth() >= 3
-      ? new Date(now.getFullYear(), 3, 1)
-      : new Date(now.getFullYear() - 1, 3, 1);
-    const startDate = startDateStr ? new Date(startDateStr) : fyStart;
-    const endDate = endDateStr ? new Date(endDateStr) : now;
-
-    const invoices = await (this.prisma as any).saleInvoice.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] as any[] },
-        invoiceDate: { gte: startDate, lte: endDate },
-      },
-      include: {
-        customer: true,
-        items: { include: { quality: true } },
-      },
-    });
+    const { startDate, endDate } = this.resolvePeriod(startDateStr, endDateStr);
+    const { ctx, docs } = await this.loadDocs('SALE', companyId, startDate, endDate);
 
     const b2b: any[] = [];
     const b2cl: any[] = [];
     const b2cs: any[] = [];
+    const exp: any[] = [];
     const cdnr: any[] = [];
-    const hsnMap: Record<string, { hsnCode: string; description: string; uqc: string; totalQty: number; totalCarats: number; totalValue: number; taxableValue: number; cgst: number; sgst: number; igst: number }> = {};
+    const cdnur: any[] = [];
+    const hsnMap = new Map<string, any>();
 
-    for (const inv of invoices) {
-      const isCreditDebitNote = inv.invoiceType === 'SALE_DEBIT_NOTE' || inv.invoiceType === 'SALE_RETURN';
-      const customerGstin = inv.customer?.gstinNumber || '';
-      const customerStateCode = customerGstin ? customerGstin.substring(0, 2) : (inv.placeOfSupplyStateCode || companyStateCode);
-      const isInterstate = customerStateCode !== companyStateCode;
-      const netVal = Number(inv.netAmount || 0);
-      const taxableVal = Number(inv.totalTaxableValue || 0);
+    const base = (d: NormDoc) => ({
+      id: d.id,
+      formattedDate: dmy(d.date),
+      placeOfSupply: d.pos,
+      taxableValue: d.taxable,
+      cgst: d.cgst,
+      sgst: d.sgst,
+      igst: d.igst,
+      cess: d.cess,
+      totalTax: r2(d.cgst + d.sgst + d.igst + d.cess),
+      currency: d.currency,
+      exchangeRate: d.exchangeRate,
+      rateGroups: this.rateGroups(d),
+    });
 
-      // Category classification
-      const formattedDate = inv.invoiceDate ? new Date(inv.invoiceDate).toLocaleDateString('en-IN') : '—';
-      const totalTax = Number(inv.totalCgst || 0) + Number(inv.totalSgst || 0) + Number(inv.totalIgst || 0);
+    for (const d of docs) {
+      const isNote = d.invoiceType !== 'SALE_INVOICE' && d.invoiceType !== 'JOB_WORK';
+      const noteType = d.invoiceType === 'SALE_RETURN' ? 'C' : 'D';
+      const zeroTax = d.igst === 0 && d.cgst === 0 && d.sgst === 0;
 
-      if (isCreditDebitNote) {
-        cdnr.push({
-          id: inv.id,
-          gstin: customerGstin || 'URP',
-          partyName: inv.customer?.accountName || 'Consumer',
-          noteType: inv.invoiceType === 'SALE_RETURN' ? 'C' : 'D',
-          noteTypeName: inv.invoiceType === 'SALE_RETURN' ? 'Credit Note (Return)' : 'Debit Note',
-          noteNumber: inv.voucherNumber,
-          noteDate: inv.invoiceDate,
-          formattedDate,
-          originalInvoiceNumber: inv.voucherNumber,
-          originalInvoiceDate: inv.invoiceDate,
-          placeOfSupply: `${customerStateCode}`,
-          noteValue: netVal,
-          taxableValue: taxableVal || netVal - totalTax,
-          cgst: Number(inv.totalCgst || 0),
-          sgst: Number(inv.totalSgst || 0),
-          igst: Number(inv.totalIgst || 0),
-          totalTax,
+      if (isNote) {
+        const note = {
+          ...base(d),
+          gstin: d.gstin || 'URP',
+          partyName: d.partyName,
+          noteType,
+          noteTypeName: noteType === 'C' ? 'Credit Note (Return)' : 'Debit Note',
+          noteNumber: d.voucherNumber,
+          noteDate: d.date,
+          originalInvoiceNumber: d.referenceBillNumber || '—',
+          originalInvoiceDate: d.referenceDate,
+          noteValue: d.value,
+        };
+        if (d.isRegistered && !d.isExport) {
+          cdnr.push({ ...note, table: 'CDNR', invoiceType: d.isSez ? (zeroTax ? 'SEZ without payment' : 'SEZ with payment') : 'Regular' });
+        } else if (d.isExport) {
+          cdnur.push({ ...note, table: 'CDNUR', urType: zeroTax ? 'EXPWOP' : 'EXPWP' });
+        } else if (d.isInter && d.value > B2CL_LIMIT) {
+          cdnur.push({ ...note, table: 'CDNUR', urType: 'B2CL' });
+        } else {
+          // Small B2C notes are netted into B2CS (a credit note reduces it).
+          b2cs.push({
+            ...base(d),
+            type: d.isInter ? 'Interstate' : 'Intrastate',
+            invoiceNumber: d.voucherNumber,
+            invoiceDate: d.date,
+            invoiceValue: r2(d.sign * d.value),
+            taxableValue: r2(d.sign * d.taxable),
+            cgst: r2(d.sign * d.cgst),
+            sgst: r2(d.sign * d.sgst),
+            igst: r2(d.sign * d.igst),
+            cess: r2(d.sign * d.cess),
+            totalTax: r2(d.sign * (d.cgst + d.sgst + d.igst + d.cess)),
+            noteType,
+            rateGroups: this.rateGroups(d).map((g) => ({
+              ...g,
+              txval: r2(d.sign * g.txval),
+              iamt: r2(d.sign * g.iamt),
+              camt: r2(d.sign * g.camt),
+              samt: r2(d.sign * g.samt),
+              csamt: r2(d.sign * g.csamt),
+            })),
+          });
+        }
+      } else if (d.isExport) {
+        exp.push({
+          ...base(d),
+          partyName: d.partyName,
+          invoiceNumber: d.voucherNumber,
+          invoiceDate: d.date,
+          invoiceValue: d.value,
+          exportType: zeroTax ? 'WOPAY' : 'WPAY',
         });
-      } else if (customerGstin && customerGstin.trim().length === 15) {
+      } else if (d.isRegistered) {
         b2b.push({
-          id: inv.id,
-          gstin: customerGstin,
-          partyName: inv.customer?.accountName || 'Customer',
-          invoiceNumber: inv.voucherNumber,
-          invoiceDate: inv.invoiceDate,
-          formattedDate,
-          invoiceValue: netVal,
-          placeOfSupply: `${customerStateCode}`,
+          ...base(d),
+          gstin: d.gstin,
+          partyName: d.partyName,
+          invoiceNumber: d.voucherNumber,
+          invoiceDate: d.date,
+          invoiceValue: d.value,
           reverseCharge: 'N',
-          invoiceType: 'Regular',
-          taxableValue: taxableVal || netVal - totalTax,
-          cgst: Number(inv.totalCgst || 0),
-          sgst: Number(inv.totalSgst || 0),
-          igst: Number(inv.totalIgst || 0),
-          totalTax,
+          invoiceType: d.isSez ? (zeroTax ? 'SEZ without payment' : 'SEZ with payment') : 'Regular',
+          invTypCode: d.isSez ? (zeroTax ? 'SEWOP' : 'SEWP') : 'R',
         });
-      } else if (isInterstate && netVal > 250000) {
+      } else if (d.isInter && d.value > B2CL_LIMIT) {
         b2cl.push({
-          id: inv.id,
-          invoiceNumber: inv.voucherNumber,
-          invoiceDate: inv.invoiceDate,
-          formattedDate,
-          invoiceValue: netVal,
-          placeOfSupply: `${customerStateCode}`,
-          taxableValue: taxableVal || netVal - totalTax,
-          igst: Number(inv.totalIgst || 0),
-          totalTax: Number(inv.totalIgst || 0),
+          ...base(d),
+          partyName: d.partyName,
+          invoiceNumber: d.voucherNumber,
+          invoiceDate: d.date,
+          invoiceValue: d.value,
         });
       } else {
         b2cs.push({
-          id: inv.id,
-          type: isInterstate ? 'Interstate' : 'Intrastate',
-          invoiceNumber: inv.voucherNumber,
-          invoiceDate: inv.invoiceDate,
-          formattedDate,
-          placeOfSupply: `${customerStateCode}`,
-          invoiceValue: netVal,
-          taxableValue: taxableVal || netVal - totalTax,
-          cgst: Number(inv.totalCgst || 0),
-          sgst: Number(inv.totalSgst || 0),
-          igst: Number(inv.totalIgst || 0),
-          totalTax,
+          ...base(d),
+          type: d.isInter ? 'Interstate' : 'Intrastate',
+          invoiceNumber: d.voucherNumber,
+          invoiceDate: d.date,
+          invoiceValue: d.value,
         });
       }
 
-      // HSN compilation
-      for (const item of inv.items) {
-        const hsn = item.hsnCode || '7102'; // Default 7102 for Diamonds
-        if (!hsnMap[hsn]) {
-          hsnMap[hsn] = {
-            hsnCode: hsn,
-            description: item.quality?.qualityName || 'Diamonds & Precious Stones',
-            uqc: 'CTS',
+      // HSN summary: one row per 8-digit HSN and rate; notes signed (GST-05).
+      for (const l of d.lines) {
+        const key = `${l.hsn}|${l.gstPct}`;
+        if (!hsnMap.has(key)) {
+          hsnMap.set(key, {
+            id: `hsn-${key}`,
+            hsnCode: l.hsn || '—',
+            description: l.description,
+            uqc: l.uqc,
+            gstRate: l.gstPct,
             totalQty: 0,
             totalCarats: 0,
             totalValue: 0,
@@ -363,105 +605,256 @@ export class GstReportService {
             cgst: 0,
             sgst: 0,
             igst: 0,
-          };
+            cess: 0,
+          });
         }
-        hsnMap[hsn].totalQty += item.pieceCount || 0;
-        hsnMap[hsn].totalCarats += Number(item.carats || 0);
-        hsnMap[hsn].totalValue += Number(item.netAmount || item.grossAmount || 0);
-        hsnMap[hsn].taxableValue += Number(item.taxableValue || item.grossAmount || 0);
-        hsnMap[hsn].cgst += Number(item.cgstAmount || 0);
-        hsnMap[hsn].sgst += Number(item.sgstAmount || 0);
-        hsnMap[hsn].igst += Number(item.igstAmount || 0);
+        const h = hsnMap.get(key);
+        h.totalQty += d.sign * (l.uqc === 'PCS' ? l.pieces : l.carats);
+        h.totalCarats += d.sign * l.carats;
+        h.taxableValue += d.sign * l.taxable;
+        h.cgst += d.sign * l.cgst;
+        h.sgst += d.sign * l.sgst;
+        h.igst += d.sign * l.igst;
+        h.cess += d.sign * l.cess;
+        h.totalValue += d.sign * (l.taxable + l.cgst + l.sgst + l.igst + l.cess);
       }
     }
 
-    const hsnSummary = Object.values(hsnMap).map((h, idx) => {
-      const cgst = Math.round(h.cgst * 100) / 100;
-      const sgst = Math.round(h.sgst * 100) / 100;
-      const igst = Math.round(h.igst * 100) / 100;
-      return {
-        id: `hsn-${h.hsnCode || idx}`,
+    const hsnSummary = Array.from(hsnMap.values())
+      .sort((a, b) => String(a.hsnCode).localeCompare(String(b.hsnCode)) || a.gstRate - b.gstRate)
+      .map((h) => ({
         ...h,
+        totalQty: Math.round(h.totalQty * 1000) / 1000,
         totalCarats: Math.round(h.totalCarats * 1000) / 1000,
-        totalValue: Math.round(h.totalValue * 100) / 100,
-        taxableValue: Math.round(h.taxableValue * 100) / 100,
-        cgst,
-        sgst,
-        igst,
-        totalTax: Math.round((cgst + sgst + igst) * 100) / 100,
-      };
-    });
+        totalValue: r2(h.totalValue),
+        taxableValue: r2(h.taxableValue),
+        cgst: r2(h.cgst),
+        sgst: r2(h.sgst),
+        igst: r2(h.igst),
+        cess: r2(h.cess),
+        totalTax: r2(h.cgst + h.sgst + h.igst + h.cess),
+      }));
 
-    const voucherNumbers = invoices.map((i: any) => i.voucherNumber).filter(Boolean).sort();
-    const docSummary = {
-      id: 'doc-summary-outward',
-      docType: 'Invoices for Outward Supply',
-      from: voucherNumbers.length > 0 ? voucherNumbers[0] : '—',
-      to: voucherNumbers.length > 0 ? voucherNumbers[voucherNumbers.length - 1] : '—',
-      totalCount: invoices.length,
-      cancelledCount: 0,
-      netIssued: invoices.length,
-    };
+    const docSummary = await this.docIssuedSummary(companyId, startDate, endDate);
+
+    const startKey = startDateStr ? String(startDateStr).slice(0, 7) : dateKey(startDate).slice(0, 7);
+    const endKey = endDateStr ? String(endDateStr).slice(0, 7) : dateKey(endDate).slice(0, 7);
+    const [fpYear, fpMonth] = startKey.split('-');
 
     return {
-      gstin: companyGstin,
-      fp: `${startDate.getMonth() + 1}${startDate.getFullYear()}`,
-      grossTurnover: invoices.reduce((s: any, i: any) => s + Number(i.netAmount || 0), 0),
+      gstin: ctx.gstin,
+      companyName: ctx.company?.companyName || '',
+      // Return period MMYYYY of the selected month (PRN-22).
+      fp: `${fpMonth}${fpYear}`,
+      periodSpansMultipleMonths: startKey !== endKey,
+      grossTurnover: r2(docs.reduce((s, d) => s + d.sign * d.value, 0)),
       b2b,
       b2cl,
       b2cs,
+      exp,
       cdnr,
+      cdnur,
       hsnSummary,
       docSummary,
     };
   }
 
+  /** Documents issued (table 13): one row per document nature and number series. */
+  private async docIssuedSummary(companyId: number, startDate: Date, endDate: Date) {
+    const all: any[] = await (this.prisma as any).saleInvoice.findMany({
+      where: { companyId, invoiceDate: { gte: startDate, lte: endDate } },
+      select: { voucherNumber: true, invoiceType: true, status: true, isDeleted: true },
+    });
+    const natures: Record<string, { docNum: number; docType: string }> = {
+      SALE_INVOICE: { docNum: 1, docType: 'Invoices for outward supply' },
+      SALE_DEBIT_NOTE: { docNum: 4, docType: 'Debit Note' },
+      SALE_RETURN: { docNum: 5, docType: 'Credit Note' },
+    };
+    const groups = new Map<string, { docNum: number; docType: string; series: string; nums: { n: number; v: string }[]; total: number; cancelled: number }>();
+    for (const row of all) {
+      if (row.status === 'DRAFT') continue;
+      const nature = natures[row.invoiceType];
+      if (!nature || !row.voucherNumber) continue;
+      const m = String(row.voucherNumber).match(/^(.*?)(\d+)$/);
+      const series = m ? m[1] : String(row.voucherNumber);
+      const key = `${nature.docNum}|${series}`;
+      if (!groups.has(key)) groups.set(key, { ...nature, series, nums: [], total: 0, cancelled: 0 });
+      const g = groups.get(key)!;
+      g.nums.push({ n: m ? Number(m[2]) : 0, v: row.voucherNumber });
+      g.total += 1;
+      if (row.isDeleted || row.status === 'CANCELLED' || row.status === 'DELETED') g.cancelled += 1;
+    }
+    return Array.from(groups.values())
+      .sort((a, b) => a.docNum - b.docNum || a.series.localeCompare(b.series))
+      .map((g, idx) => {
+        const sorted = g.nums.sort((a, b) => a.n - b.n || a.v.localeCompare(b.v));
+        return {
+          id: `doc-${idx}`,
+          docNum: g.docNum,
+          docType: g.docType,
+          series: g.series,
+          from: sorted[0]?.v || '—',
+          to: sorted[sorted.length - 1]?.v || '—',
+          totalCount: g.total,
+          cancelledCount: g.cancelled,
+          netIssued: g.total - g.cancelled,
+        };
+      });
+  }
+
   async generateGstr1Json(companyId: number, startDateStr?: string, endDateStr?: string) {
     const report = await this.getGstr1Report(companyId, startDateStr, endDateStr);
+    if (!report.gstin) {
+      throw new BadRequestException('The company has no valid GSTIN. Set it in Company settings before exporting GSTR-1.');
+    }
+    if (report.periodSpansMultipleMonths) {
+      throw new BadRequestException('GSTR-1 JSON is filed per month. Select a single return month (first to last day of one month).');
+    }
 
-    const jsonPayload = {
+    const itms = (groups: any[], withCgst: boolean) =>
+      groups.map((g, idx) => ({
+        num: idx + 1,
+        itm_det: withCgst
+          ? { txval: g.txval, rt: g.rt, iamt: g.iamt, camt: g.camt, samt: g.samt, csamt: g.csamt }
+          : { txval: g.txval, rt: g.rt, iamt: g.iamt, csamt: g.csamt },
+      }));
+
+    // B2B grouped by customer GSTIN.
+    const b2bMap = new Map<string, any[]>();
+    for (const row of report.b2b) {
+      if (!b2bMap.has(row.gstin)) b2bMap.set(row.gstin, []);
+      b2bMap.get(row.gstin)!.push({
+        inum: row.invoiceNumber,
+        idt: dmy(row.invoiceDate),
+        val: row.invoiceValue,
+        pos: row.placeOfSupply,
+        rchrg: 'N',
+        inv_typ: row.invTypCode,
+        itms: itms(row.rateGroups, true),
+      });
+    }
+
+    const b2clMap = new Map<string, any[]>();
+    for (const row of report.b2cl) {
+      if (!b2clMap.has(row.placeOfSupply)) b2clMap.set(row.placeOfSupply, []);
+      b2clMap.get(row.placeOfSupply)!.push({
+        inum: row.invoiceNumber,
+        idt: dmy(row.invoiceDate),
+        val: row.invoiceValue,
+        itms: itms(row.rateGroups, false),
+      });
+    }
+
+    // B2CS is reported in aggregate per supply type, POS and rate.
+    const b2csMap = new Map<string, any>();
+    for (const row of report.b2cs) {
+      const splyTy = row.type === 'Interstate' ? 'INTER' : 'INTRA';
+      for (const g of row.rateGroups) {
+        const key = `${splyTy}|${row.placeOfSupply}|${g.rt}`;
+        const agg = b2csMap.get(key) || { sply_ty: splyTy, pos: row.placeOfSupply, typ: 'OE', rt: g.rt, txval: 0, iamt: 0, camt: 0, samt: 0, csamt: 0 };
+        agg.txval += g.txval;
+        agg.iamt += g.iamt;
+        agg.camt += g.camt;
+        agg.samt += g.samt;
+        agg.csamt += g.csamt;
+        b2csMap.set(key, agg);
+      }
+    }
+    const b2cs = Array.from(b2csMap.values()).map((a) => {
+      const base: any = { sply_ty: a.sply_ty, pos: a.pos, typ: a.typ, rt: a.rt, txval: r2(a.txval), csamt: r2(a.csamt) };
+      if (a.sply_ty === 'INTER') base.iamt = r2(a.iamt);
+      else { base.camt = r2(a.camt); base.samt = r2(a.samt); }
+      return base;
+    });
+
+    const expMap = new Map<string, any[]>();
+    for (const row of report.exp) {
+      if (!expMap.has(row.exportType)) expMap.set(row.exportType, []);
+      expMap.get(row.exportType)!.push({
+        inum: row.invoiceNumber,
+        idt: dmy(row.invoiceDate),
+        val: row.invoiceValue,
+        itms: row.rateGroups.map((g: any) => ({ txval: g.txval, rt: g.rt, iamt: g.iamt, csamt: g.csamt })),
+      });
+    }
+
+    const cdnrMap = new Map<string, any[]>();
+    for (const row of report.cdnr) {
+      if (!cdnrMap.has(row.gstin)) cdnrMap.set(row.gstin, []);
+      cdnrMap.get(row.gstin)!.push({
+        ntty: row.noteType,
+        nt_num: row.noteNumber,
+        nt_dt: dmy(row.noteDate),
+        val: row.noteValue,
+        pos: row.placeOfSupply,
+        rchrg: 'N',
+        inv_typ: row.invoiceType === 'Regular' ? 'R' : row.invoiceType === 'SEZ with payment' ? 'SEWP' : 'SEWOP',
+        itms: itms(row.rateGroups, true),
+      });
+    }
+
+    const cdnur = report.cdnur.map((row: any) => {
+      const n: any = {
+        typ: row.urType,
+        ntty: row.noteType,
+        nt_num: row.noteNumber,
+        nt_dt: dmy(row.noteDate),
+        val: row.noteValue,
+        itms: itms(row.rateGroups, false),
+      };
+      if (row.urType === 'B2CL') n.pos = row.placeOfSupply;
+      return n;
+    });
+
+    const jsonPayload: any = {
       gstin: report.gstin,
       fp: report.fp,
-      gt: report.grossTurnover,
-      cur_gt: report.grossTurnover,
-      b2b: report.b2b.map((item) => ({
-        ctin: item.gstin,
-        inv: [{
-          inum: item.invoiceNumber,
-          idt: new Date(item.invoiceDate).toLocaleDateString('en-GB'),
-          val: item.invoiceValue,
-          pos: item.placeOfSupply,
-          rchrg: item.reverseCharge,
-          inv_typ: 'R',
-          itms: [{
-            num: 1,
-            itm_det: {
-              txval: item.taxableValue,
-              rt: item.igst > 0 ? 0.25 : 0.25, // Diamond GST standard 0.25%
-              iamt: item.igst,
-              camt: item.cgst,
-              samt: item.sgst,
-              csamt: 0,
-            },
-          }],
-        }],
-      })),
+      b2b: Array.from(b2bMap.entries()).map(([ctin, inv]) => ({ ctin, inv })),
+      b2cl: Array.from(b2clMap.entries()).map(([pos, inv]) => ({ pos, inv })),
+      b2cs,
+      exp: Array.from(expMap.entries()).map(([exp_typ, inv]) => ({ exp_typ, inv })),
+      cdnr: Array.from(cdnrMap.entries()).map(([ctin, nt]) => ({ ctin, nt })),
+      cdnur,
       hsn: {
-        data: report.hsnSummary.map((h, idx) => ({
-          num: idx + 1,
-          hsn_sc: h.hsnCode,
-          desc: h.description,
-          uqc: h.uqc,
-          qty: h.totalCarats,
-          val: h.totalValue,
-          txval: h.taxableValue,
-          iamt: h.igst,
-          camt: h.cgst,
-          samt: h.sgst,
-          csamt: 0,
-        })),
+        data: report.hsnSummary
+          .filter((h: any) => h.hsnCode && h.hsnCode !== '—')
+          .map((h: any, idx: number) => ({
+            num: idx + 1,
+            hsn_sc: h.hsnCode,
+            desc: h.description,
+            uqc: h.uqc,
+            qty: h.totalQty,
+            rt: h.gstRate,
+            txval: h.taxableValue,
+            iamt: h.igst,
+            camt: h.cgst,
+            samt: h.sgst,
+            csamt: h.cess,
+          })),
+      },
+      doc_issue: {
+        doc_det: Array.from(
+          report.docSummary.reduce((m: Map<number, any[]>, d: any) => {
+            if (!m.has(d.docNum)) m.set(d.docNum, []);
+            m.get(d.docNum)!.push({
+              num: m.get(d.docNum)!.length + 1,
+              from: d.from,
+              to: d.to,
+              totnum: d.totalCount,
+              cancel: d.cancelledCount,
+              net_issue: d.netIssued,
+            });
+            return m;
+          }, new Map<number, any[]>()).entries(),
+        ).map(([doc_num, docs]) => ({ doc_num, docs })),
       },
     };
+    // Drop empty sections; the offline tool rejects empty arrays in some tables.
+    for (const k of ['b2b', 'b2cl', 'b2cs', 'exp', 'cdnr', 'cdnur']) {
+      if (Array.isArray(jsonPayload[k]) && jsonPayload[k].length === 0) delete jsonPayload[k];
+    }
+    if (jsonPayload.hsn.data.length === 0) delete jsonPayload.hsn;
+    if (jsonPayload.doc_issue.doc_det.length === 0) delete jsonPayload.doc_issue;
 
     return {
       filename: `GSTR1_${report.gstin}_${report.fp}.json`,
@@ -469,76 +862,45 @@ export class GstReportService {
     };
   }
 
+  // ─── GST registers (GSTR-2 / output register) ─────────────────
+
+  private registerRow(d: NormDoc) {
+    return {
+      id: d.id,
+      date: dmy(d.date),
+      invoiceDate: dateKey(d.date),
+      voucherNumber: d.billNumber,
+      invoiceNo: d.billNumber,
+      billNo: d.billNumber,
+      ownVoucherNumber: d.voucherNumber,
+      invoiceType: d.invoiceType,
+      docLabel: d.docLabel,
+      sign: d.sign,
+      partyId: d.partyId,
+      partyName: d.partyName,
+      gstin: d.gstin || 'URP',
+      partyGstin: d.gstin || 'URP',
+      isRegistered: d.isRegistered,
+      isForeign: d.isForeign,
+      stateCode: d.pos,
+      currency: d.currency,
+      exchangeRate: d.exchangeRate,
+      // Signed INR: returns and credit notes are negative (GST-02 / GST-08).
+      grossAmount: r2(d.sign * d.value),
+      taxableValue: r2(d.sign * d.taxable),
+      cgst: r2(d.sign * d.cgst),
+      sgst: r2(d.sign * d.sgst),
+      igst: r2(d.sign * d.igst),
+      netAmount: r2(d.sign * d.value),
+    };
+  }
+
   async getGstRegisters(companyId: number, startDateStr?: string, endDateStr?: string) {
-    const now = new Date();
-    const fyStart = now.getMonth() >= 3
-      ? new Date(now.getFullYear(), 3, 1)
-      : new Date(now.getFullYear() - 1, 3, 1);
-    const startDate = startDateStr ? new Date(startDateStr) : fyStart;
-    const endDate = endDateStr ? new Date(endDateStr) : now;
-
-    // Sales Register (Output Tax)
-    const salesInvoices = await (this.prisma as any).saleInvoice.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] as any[] },
-        invoiceDate: { gte: startDate, lte: endDate },
-      },
-      include: { customer: true },
-      orderBy: { invoiceDate: 'asc' },
-    });
-
-    const salesRegister = salesInvoices.map((inv: any) => ({
-      id: inv.id,
-      date: inv.invoiceDate ? new Date(inv.invoiceDate).toLocaleDateString('en-IN') : '—',
-      voucherNumber: inv.voucherNumber,
-      invoiceNo: inv.voucherNumber,
-      billNo: inv.voucherNumber,
-      invoiceType: inv.invoiceType,
-      partyName: inv.customer?.accountName || 'Consumer',
-      gstin: inv.customer?.gstinNumber || 'URP',
-      partyGstin: inv.customer?.gstinNumber || 'URP',
-      stateCode: inv.placeOfSupplyStateCode || '24',
-      grossAmount: Number(inv.totalGrossAmount || 0),
-      taxableValue: Number(inv.totalTaxableValue || inv.totalGrossAmount || 0),
-      cgst: Number(inv.totalCgst || 0),
-      sgst: Number(inv.totalSgst || 0),
-      igst: Number(inv.totalIgst || 0),
-      netAmount: Number(inv.netAmount || 0),
-    }));
-
-    // Purchase Register (Input Tax Credit)
-    const purchaseInvoices = await (this.prisma as any).purchaseInvoice.findMany({
-      where: {
-        companyId,
-        isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] as any[] },
-        invoiceDate: { gte: startDate, lte: endDate },
-      },
-      include: { supplier: true },
-      orderBy: { invoiceDate: 'asc' },
-    });
-
-    const purchaseRegister = purchaseInvoices.map((inv: any) => ({
-      id: inv.id,
-      date: inv.invoiceDate ? new Date(inv.invoiceDate).toLocaleDateString('en-IN') : '—',
-      voucherNumber: inv.billNumber || inv.voucherNumber,
-      invoiceNo: inv.billNumber || inv.voucherNumber,
-      billNo: inv.billNumber || inv.voucherNumber,
-      invoiceType: inv.invoiceType,
-      partyName: inv.supplier?.accountName || 'Vendor',
-      gstin: inv.supplier?.gstinNumber || 'URP',
-      partyGstin: inv.supplier?.gstinNumber || 'URP',
-      stateCode: inv.placeOfSupplyStateCode || '24',
-      grossAmount: Number(inv.totalGrossAmount || 0),
-      taxableValue: Number(inv.totalTaxableValue || inv.totalGrossAmount || 0),
-      cgst: Number(inv.totalCgst || 0),
-      sgst: Number(inv.totalSgst || 0),
-      igst: Number(inv.totalIgst || 0),
-      netAmount: Number(inv.netAmount || 0),
-    }));
-
+    const { startDate, endDate } = this.resolvePeriod(startDateStr, endDateStr);
+    const { docs: sales } = await this.loadDocs('SALE', companyId, startDate, endDate);
+    const { docs: purchases } = await this.loadDocs('PURCHASE', companyId, startDate, endDate);
+    const salesRegister = sales.map((d) => ({ ...this.registerRow(d), voucherNumber: d.voucherNumber, invoiceNo: d.voucherNumber, billNo: d.voucherNumber }));
+    const purchaseRegister = purchases.map((d) => this.registerRow(d));
     return {
       period: { startDate, endDate },
       inputRegister: purchaseRegister,
@@ -548,10 +910,26 @@ export class GstReportService {
     };
   }
 
+  // ─── GSTR-2B reconciliation ───────────────────────────────────
+
   async reconcileItc(companyId: number, gstr2bList: any[], startDateStr?: string, endDateStr?: string) {
     const registers = await this.getGstRegisters(companyId, startDateStr, endDateStr);
-    const purchaseReg = registers.purchaseRegister;
+    // A purchase from a supplier with no GSTIN can never appear in GSTR-2B (G2B-04).
+    const allBooks = registers.purchaseRegister;
+    const purchaseReg = allBooks.filter((p: any) => p.isRegistered && !p.isForeign);
+    const excludedUnregistered = allBooks.length - purchaseReg.length;
 
+    const accounts: any[] = await this.prisma.account.findMany({
+      where: { companyId, isDeleted: false, gstinNumber: { not: null } },
+      select: { id: true, accountName: true, gstinNumber: true },
+    });
+    const accountByGstin = new Map<string, any>();
+    for (const a of accounts) {
+      const g = validGstin(a.gstinNumber);
+      if (g && !accountByGstin.has(g)) accountByGstin.set(g, a);
+    }
+
+    const normNo = (v: any) => String(v || '').replace(/\s+/g, '').toUpperCase();
     const reconciledList: any[] = [];
     const matchedBookIds = new Set<number>();
 
@@ -559,323 +937,295 @@ export class GstReportService {
     let mismatchItc = 0;
     let notInBooksItc = 0;
     let supplierPendingItc = 0;
+    let matchedCount = 0;
+    let mismatchCount = 0;
+    let notInBooksCount = 0;
 
-    for (let idx = 0; idx < gstr2bList.length; idx++) {
-      const item2b = gstr2bList[idx];
-      const gstin = (item2b.partyGstin || item2b.gstin || item2b.ctin || '').trim().toUpperCase();
-      const invNum = (item2b.billNo || item2b.invoiceNumber || item2b.inum || '').trim().toUpperCase();
-      const taxVal = Number(item2b.portalTaxable || item2b.taxableValue || item2b.txval || item2b.val || 0);
-      const taxAmt = Number(item2b.portalTax || item2b.tax || (Number(item2b.igst || item2b.iamt || 0) + Number(item2b.cgst || item2b.camt || 0) + Number(item2b.sgst || item2b.samt || 0)));
+    const list = Array.isArray(gstr2bList) ? gstr2bList : [];
+    for (let idx = 0; idx < list.length; idx++) {
+      const item2b = list[idx] || {};
+      const gstin = validGstin(item2b.partyGstin || item2b.gstin || item2b.ctin);
+      const invNum = normNo(item2b.billNo || item2b.invoiceNumber || item2b.inum);
+      // Values keep their sign: a supplier credit note is negative (G2B-03).
+      const taxVal = r2(Number(item2b.portalTaxable ?? item2b.taxableValue ?? item2b.txval ?? 0));
+      const taxAmt = r2(
+        item2b.portalTax != null
+          ? Number(item2b.portalTax)
+          : Number(item2b.igst ?? item2b.iamt ?? 0) + Number(item2b.cgst ?? item2b.camt ?? 0) + Number(item2b.sgst ?? item2b.samt ?? 0),
+      );
+      const isNote2b = taxVal < 0 || taxAmt < 0 || item2b.docType === 'CN';
 
-      // Search for match in local purchase books
-      const bookMatch = purchaseReg.find((p: any) => {
-        if (matchedBookIds.has(p.id)) return false;
-        const matchGstin = !gstin || !p.gstin || p.gstin === 'URP' || (p.gstin || '').trim().toUpperCase() === gstin;
-        const matchInv = (p.voucherNumber || '').trim().toUpperCase() === invNum;
-        const matchVal = Math.abs(p.taxableValue - taxVal) < 10.0;
-        return (matchGstin && matchInv) || (matchInv && matchVal);
-      });
+      // The supplier GSTIN must always match; a bill number alone is not unique
+      // across suppliers (G2B-02).
+      const candidates = purchaseReg.filter(
+        (p: any) => !matchedBookIds.has(p.id) && p.partyGstin === gstin && normNo(p.billNo) === invNum,
+      );
+      const bookMatch =
+        candidates.find((p: any) => (p.sign < 0) === isNote2b) || candidates[0];
 
-      if (bookMatch) {
+      const knownAccount = gstin ? accountByGstin.get(gstin) : null;
+      if (gstin && invNum && bookMatch) {
         matchedBookIds.add(bookMatch.id);
-        const localTax = bookMatch.cgst + bookMatch.sgst + bookMatch.igst;
-        const isMatchedCleanly = Math.abs(localTax - taxAmt) < 2.0 && Math.abs(bookMatch.taxableValue - taxVal) < 5.0;
-
-        if (isMatchedCleanly) {
-          matchedItc += localTax;
-          reconciledList.push({
-            id: `rec-m-${idx}`,
-            partyGstin: gstin || bookMatch.gstin,
-            billNo: invNum || bookMatch.voucherNumber,
-            partyName: bookMatch.partyName,
-            localTaxable: bookMatch.taxableValue,
-            localTax,
-            portalTaxable: taxVal,
-            portalTax: taxAmt,
-            status: 'MATCHED',
-            purchaseId: bookMatch.id,
-          });
-        } else {
-          mismatchItc += localTax;
-          reconciledList.push({
-            id: `rec-mm-${idx}`,
-            partyGstin: gstin || bookMatch.gstin,
-            billNo: invNum || bookMatch.voucherNumber,
-            partyName: bookMatch.partyName,
-            localTaxable: bookMatch.taxableValue,
-            localTax,
-            portalTaxable: taxVal,
-            portalTax: taxAmt,
-            status: 'MISMATCH',
-            purchaseId: bookMatch.id,
-          });
-        }
+        const localTax = r2(bookMatch.cgst + bookMatch.sgst + bookMatch.igst);
+        const clean = Math.abs(localTax - taxAmt) < 2.0 && Math.abs(bookMatch.taxableValue - taxVal) < 5.0;
+        if (clean) { matchedItc += localTax; matchedCount++; } else { mismatchItc += localTax; mismatchCount++; }
+        reconciledList.push({
+          id: `rec-${clean ? 'm' : 'mm'}-${idx}`,
+          partyGstin: gstin,
+          billNo: bookMatch.billNo,
+          billDate: item2b.invoiceDate || bookMatch.invoiceDate,
+          partyName: bookMatch.partyName,
+          docLabel: bookMatch.docLabel,
+          localTaxable: bookMatch.taxableValue,
+          localTax,
+          portalTaxable: taxVal,
+          portalTax: taxAmt,
+          status: clean ? 'MATCHED' : 'MISMATCH',
+          purchaseId: bookMatch.id,
+        });
       } else {
         notInBooksItc += taxAmt;
+        notInBooksCount++;
         reconciledList.push({
           id: `rec-nib-${idx}`,
-          partyGstin: gstin || 'UNREGISTERED',
-          billNo: invNum || '—',
-          partyName: item2b.partyName || 'External Supplier',
+          partyGstin: gstin || String(item2b.partyGstin || item2b.ctin || '—'),
+          billNo: item2b.billNo || item2b.invoiceNumber || item2b.inum || '—',
+          billDate: item2b.invoiceDate || null,
+          partyName: knownAccount?.accountName || item2b.partyName || item2b.trdnm || 'Supplier not in masters',
+          partyId: knownAccount?.id || null,
+          docLabel: isNote2b ? 'Credit Note' : 'Invoice',
           localTaxable: null,
           localTax: null,
           portalTaxable: taxVal,
           portalTax: taxAmt,
+          portalCgst: Number(item2b.cgst ?? item2b.camt ?? 0),
+          portalSgst: Number(item2b.sgst ?? item2b.samt ?? 0),
+          portalIgst: Number(item2b.igst ?? item2b.iamt ?? 0),
+          isNote: isNote2b,
           status: 'NOT_IN_BOOKS',
         });
       }
     }
 
-    // Identify books purchases missing in GSTR-2B portal
     for (const p of purchaseReg) {
-      if (!matchedBookIds.has(p.id)) {
-        const localTax = p.cgst + p.sgst + p.igst;
-        supplierPendingItc += localTax;
-        reconciledList.push({
-          id: `rec-mip-${p.id}`,
-          partyGstin: p.gstin,
-          billNo: p.voucherNumber,
-          partyName: p.partyName,
-          localTaxable: p.taxableValue,
-          localTax,
-          portalTaxable: null,
-          portalTax: null,
-          status: 'MISSING_IN_PORTAL',
-          purchaseId: p.id,
-        });
-      }
+      if (matchedBookIds.has(p.id)) continue;
+      const localTax = r2(p.cgst + p.sgst + p.igst);
+      supplierPendingItc += localTax;
+      reconciledList.push({
+        id: `rec-mip-${p.id}`,
+        partyGstin: p.partyGstin,
+        billNo: p.billNo,
+        billDate: p.invoiceDate,
+        partyName: p.partyName,
+        docLabel: p.docLabel,
+        localTaxable: p.taxableValue,
+        localTax,
+        portalTaxable: null,
+        portalTax: null,
+        status: 'MISSING_IN_PORTAL',
+        purchaseId: p.id,
+      });
     }
 
     const totalLocalItc = purchaseReg.reduce((sum: number, p: any) => sum + p.cgst + p.sgst + p.igst, 0);
 
     return {
       summary: {
-        matchedItc,
-        mismatchItc,
-        supplierPendingItc,
-        notInBooksItc,
-        totalLocalItc,
+        matchedItc: r2(matchedItc),
+        mismatchItc: r2(mismatchItc),
+        supplierPendingItc: r2(supplierPendingItc),
+        notInBooksItc: r2(notInBooksItc),
+        totalLocalItc: r2(totalLocalItc),
         totalBooksInvoices: purchaseReg.length,
-        totalGstr2bInvoices: gstr2bList.length,
+        totalGstr2bInvoices: list.length,
+        matchedCount,
+        mismatchCount,
+        notInBooksCount,
+        missingInPortalCount: purchaseReg.length - matchedBookIds.size,
+        excludedUnregistered,
       },
       reconciledList,
     };
   }
 
+  /** Stored GSTR-2B uploads live per company and return period (G2B-05). */
+  private gstr2bKey(period: string) {
+    return `gstr2b:${period}`;
+  }
+
+  async getGstr2bUpload(companyId: number, period: string) {
+    if (!/^\d{6}$/.test(String(period || ''))) throw new BadRequestException('Return period must be MMYYYY');
+    const rec: any = await (this.prisma as any).systemSetting.findFirst({
+      where: { companyId, settingKey: this.gstr2bKey(period) },
+    });
+    return rec?.settingValue || null;
+  }
+
+  async saveGstr2bUpload(
+    companyId: number,
+    data: { period: string; fileName?: string; recipientGstin?: string; rows: any[] },
+    userId?: number,
+  ) {
+    const period = String(data?.period || '');
+    if (!/^\d{6}$/.test(period)) throw new BadRequestException('Return period must be MMYYYY');
+    if (!Array.isArray(data?.rows)) throw new BadRequestException('No GSTR-2B rows to save');
+    const { gstin } = await this.companyContext(companyId);
+    const fileGstin = validGstin(data.recipientGstin);
+    if (fileGstin && gstin && fileGstin !== gstin) {
+      throw new BadRequestException(`This GSTR-2B belongs to GSTIN ${fileGstin}, not to this company (${gstin}).`);
+    }
+    const value = {
+      period,
+      fileName: data.fileName || '',
+      recipientGstin: fileGstin,
+      uploadedAt: new Date().toISOString(),
+      rows: data.rows,
+    };
+    await (this.prisma as any).systemSetting.upsert({
+      where: { companyId_settingKey: { companyId, settingKey: this.gstr2bKey(period) } },
+      create: { companyId, settingKey: this.gstr2bKey(period), settingValue: value, category: 'GSTR2B', description: `GSTR-2B ${period}`, updatedBy: userId ?? null },
+      update: { settingValue: value, updatedBy: userId ?? null },
+    });
+    return value;
+  }
+
+  async deleteGstr2bUpload(companyId: number, period: string) {
+    if (!/^\d{6}$/.test(String(period || ''))) throw new BadRequestException('Return period must be MMYYYY');
+    await (this.prisma as any).systemSetting.deleteMany({ where: { companyId, settingKey: this.gstr2bKey(period) } });
+    return { deleted: true };
+  }
+
+  // ─── GSTR-3B ──────────────────────────────────────────────────
+
   async getGstr3bSummary(companyId: number, startDateStr?: string, endDateStr?: string) {
-    const now = new Date();
-    const fyStart = now.getMonth() >= 3
-      ? new Date(now.getFullYear(), 3, 1)
-      : new Date(now.getFullYear() - 1, 3, 1);
-    const startDate = startDateStr ? new Date(startDateStr) : fyStart;
-    const endDate = endDateStr ? new Date(endDateStr) : now;
+    const { startDate, endDate } = this.resolvePeriod(startDateStr, endDateStr);
+    const { ctx, docs: sales } = await this.loadDocs('SALE', companyId, startDate, endDate);
+    const { docs: purchases } = await this.loadDocs('PURCHASE', companyId, startDate, endDate);
+    const out = this.summariseOutput(sales);
+    const itc = this.summariseItc(purchases);
 
-    // Fast direct Prisma database aggregation
-    const salesAgg = await (this.prisma as any).saleInvoice.aggregate({
-      where: {
-        companyId,
-        isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] },
-        invoiceDate: { gte: startDate, lte: endDate },
-      },
-      _sum: {
-        totalGrossAmount: true,
-        totalCgst: true,
-        totalSgst: true,
-        totalIgst: true,
-      },
+    const row31 = (label: string, b: { taxable: number; igst: number; cgst: number; sgst: number; cess: number }) => ({
+      label,
+      taxable: r2(b.taxable),
+      igst: r2(b.igst),
+      cgst: r2(b.cgst),
+      sgst: r2(b.sgst),
+      cess: r2(b.cess),
     });
-
-    const purchaseAgg = await (this.prisma as any).purchaseInvoice.aggregate({
-      where: {
-        companyId,
-        isDeleted: false,
-        status: { in: ['SAVED', 'APPROVED'] },
-        invoiceDate: { gte: startDate, lte: endDate },
-      },
-      _sum: {
-        totalGrossAmount: true,
-        totalCgst: true,
-        totalSgst: true,
-        totalIgst: true,
-      },
+    const row4 = (label: string, b: { igst: number; cgst: number; sgst: number; cess: number }) => ({
+      label,
+      igst: r2(b.igst),
+      cgst: r2(b.cgst),
+      sgst: r2(b.sgst),
+      cess: r2(b.cess),
     });
-
-    const salesTaxable = Number(salesAgg._sum?.totalGrossAmount || 0);
-    const salesIgst = Number(salesAgg._sum?.totalIgst || 0);
-    const salesCgst = Number(salesAgg._sum?.totalCgst || 0);
-    const salesSgst = Number(salesAgg._sum?.totalSgst || 0);
-
-    const purchaseIgst = Number(purchaseAgg._sum?.totalIgst || 0);
-    const purchaseCgst = Number(purchaseAgg._sum?.totalCgst || 0);
-    const purchaseSgst = Number(purchaseAgg._sum?.totalSgst || 0);
+    const zero = { taxable: 0, igst: 0, cgst: 0, sgst: 0, cess: 0 };
+    const outIgst = out.domestic.igst + out.zeroRated.igst;
+    const outCgst = out.domestic.cgst + out.zeroRated.cgst;
+    const outSgst = out.domestic.sgst + out.zeroRated.sgst;
 
     return {
+      company: { companyName: ctx.company?.companyName || '', gstin: ctx.gstin },
+      period: { startDate: dateKey(startDate), endDate: dateKey(endDate) },
       table31: {
-        a: {
-          label: '(a) Outward taxable supplies (other than zero rated, nil rated and exempted)',
-          taxable: Math.round(salesTaxable * 100) / 100,
-          igst: Math.round(salesIgst * 100) / 100,
-          cgst: Math.round(salesCgst * 100) / 100,
-          sgst: Math.round(salesSgst * 100) / 100,
-          cess: 0,
-        },
-        b: {
-          label: '(b) Outward taxable supplies (zero rated)',
-          taxable: 0,
-          igst: 0,
-          cgst: 0,
-          sgst: 0,
-          cess: 0,
-        },
-        c: {
-          label: '(c) Other outward supplies (Nil rated, exempted)',
-          taxable: 0,
-          igst: 0,
-          cgst: 0,
-          sgst: 0,
-          cess: 0,
-        },
-        d: {
-          label: '(d) Inward supplies (liable to reverse charge)',
-          taxable: 0,
-          igst: 0,
-          cgst: 0,
-          sgst: 0,
-          cess: 0,
-        },
-        e: {
-          label: '(e) Non-GST outward supplies',
-          taxable: 0,
-          igst: 0,
-          cgst: 0,
-          sgst: 0,
-          cess: 0,
-        },
+        a: row31('(a) Outward taxable supplies (other than zero rated, nil rated and exempted)', out.domestic),
+        b: row31('(b) Outward taxable supplies (zero rated: exports and SEZ)', out.zeroRated),
+        c: row31('(c) Other outward supplies (Nil rated, exempted)', out.nil),
+        d: row31('(d) Inward supplies (liable to reverse charge)', zero),
+        e: row31('(e) Non-GST outward supplies', zero),
       },
       table4: {
-        a1: {
-          label: '(1) Import of goods',
-          igst: 0,
-          cgst: 0,
-          sgst: 0,
-          cess: 0,
-        },
-        a3: {
-          label: '(3) Inward supplies liable to reverse charge',
-          igst: 0,
-          cgst: 0,
-          sgst: 0,
-          cess: 0,
-        },
-        a5: {
-          label: '(5) All other ITC (Purchases)',
-          igst: Math.round(purchaseIgst * 100) / 100,
-          cgst: Math.round(purchaseCgst * 100) / 100,
-          sgst: Math.round(purchaseSgst * 100) / 100,
-          cess: 0,
-        },
-        b: {
-          label: '(B) ITC Reversed (As per rules 42 & 43)',
-          igst: 0,
-          cgst: 0,
-          sgst: 0,
-          cess: 0,
-        },
-        c: {
-          label: '(C) Net ITC Available (4A - 4B)',
-          igst: Math.round(purchaseIgst * 100) / 100,
-          cgst: Math.round(purchaseCgst * 100) / 100,
-          sgst: Math.round(purchaseSgst * 100) / 100,
-          cess: 0,
-        },
+        a1: row4('(1) Import of goods', itc.imports),
+        a3: row4('(3) Inward supplies liable to reverse charge', { igst: 0, cgst: 0, sgst: 0, cess: 0 }),
+        a5: row4('(5) All other ITC (Purchases, net of returns and credit notes)', itc.others),
+        b: row4('(B) ITC Reversed (As per rules 42 & 43)', { igst: 0, cgst: 0, sgst: 0, cess: 0 }),
+        c: row4('(C) Net ITC Available (4A - 4B)', itc.net),
+        d2: row4('(D)(2) Ineligible ITC: tax charged by unregistered suppliers', itc.ineligible),
       },
-      interestLateFee: {
-        interest: 0,
-        lateFee: 0,
-      },
-      table5: {
-        exemptNilNonGstInward: { interState: 0, intraState: 0 },
-      },
+      interestLateFee: { interest: 0, lateFee: 0 },
+      table5: { exemptNilNonGstInward: { interState: 0, intraState: 0 } },
       table61: {
         taxPayable: {
-          cgst: Math.round((salesCgst - purchaseCgst) * 100) / 100,
-          sgst: Math.round((salesSgst - purchaseSgst) * 100) / 100,
-          igst: Math.round((salesIgst - purchaseIgst) * 100) / 100,
+          cgst: r2(outCgst - itc.net.cgst),
+          sgst: r2(outSgst - itc.net.sgst),
+          igst: r2(outIgst - itc.net.igst),
         },
       },
     };
   }
 
+  // ─── GST analytics ────────────────────────────────────────────
+
   async getGstAnalytics(companyId: number, startDateStr?: string, endDateStr?: string) {
-    const registers = await this.getGstRegisters(companyId, startDateStr, endDateStr);
+    const { startDate, endDate } = this.resolvePeriod(startDateStr, endDateStr);
+    const { docs: sales } = await this.loadDocs('SALE', companyId, startDate, endDate);
+    const { docs: purchases } = await this.loadDocs('PURCHASE', companyId, startDate, endDate);
 
-    const sales = registers.salesRegister;
-    const purchases = registers.purchaseRegister;
-
-    // 1. HSN summary
-    const compileHsnSummary = (items: any[]) => {
-      const map: Record<string, { hsn: string; taxable: number; tax: number; count: number }> = {};
-      for (const item of items) {
-        const code = item.hsnCode || '7102';
-        if (!map[code]) map[code] = { hsn: code, taxable: 0, tax: 0, count: 0 };
-        map[code].taxable += Number(item.taxableValue || 0);
-        map[code].tax += Number(item.cgstAmount || 0) + Number(item.sgstAmount || 0) + Number(item.igstAmount || 0);
-        map[code].count += Number(item.pieceCount || 1);
+    const hsnSummary = (docs: NormDoc[]) => {
+      const map = new Map<string, any>();
+      for (const d of docs) {
+        for (const l of d.lines) {
+          const code = l.hsn || '—';
+          const h = map.get(code) || { hsnCode: code, hsn: code, uqc: l.uqc, carats: 0, pieces: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, tax: 0, count: 0 };
+          h.carats += d.sign * l.carats;
+          h.pieces += d.sign * l.pieces;
+          h.taxable += d.sign * l.taxable;
+          h.cgst += d.sign * l.cgst;
+          h.sgst += d.sign * l.sgst;
+          h.igst += d.sign * l.igst;
+          h.count += 1;
+          map.set(code, h);
+        }
       }
-      return Object.values(map);
+      return Array.from(map.values()).map((h) => ({
+        ...h,
+        carats: Math.round(h.carats * 1000) / 1000,
+        taxable: r2(h.taxable),
+        cgst: r2(h.cgst),
+        sgst: r2(h.sgst),
+        igst: r2(h.igst),
+        tax: r2(h.cgst + h.sgst + h.igst),
+      }));
     };
 
-    // 2. Party-wise summary
-    const compilePartySummary = (list: any[], isSale: boolean) => {
-      const map: Record<string, { partyName: string; gstin: string; taxable: number; tax: number; count: number }> = {};
-      for (const inv of list) {
-        const key = inv.partyName || 'Unknown';
-        if (!map[key]) map[key] = { partyName: key, gstin: inv.gstin, taxable: 0, tax: 0, count: 0 };
-        const mult = (isSale && inv.invoiceType === 'SALE_RETURN') || (!isSale && inv.invoiceType === 'PURCHASE_RETURN') ? -1 : 1;
-        map[key].taxable += inv.taxableValue * mult;
-        map[key].tax += (inv.cgst + inv.sgst + inv.igst) * mult;
-        map[key].count += 1;
+    const partySummary = (docs: NormDoc[]) => {
+      const map = new Map<string, any>();
+      for (const d of docs) {
+        const key = `${d.partyId}`;
+        const p = map.get(key) || { partyName: d.partyName, gstin: d.gstin || 'URP', taxable: 0, cgst: 0, sgst: 0, igst: 0, tax: 0, count: 0 };
+        p.taxable += d.sign * d.taxable;
+        p.cgst += d.sign * d.cgst;
+        p.sgst += d.sign * d.sgst;
+        p.igst += d.sign * d.igst;
+        p.count += 1;
+        map.set(key, p);
       }
-      return Object.values(map).sort((a, b) => b.taxable - a.taxable);
+      return Array.from(map.values())
+        .map((p) => ({ ...p, taxable: r2(p.taxable), cgst: r2(p.cgst), sgst: r2(p.sgst), igst: r2(p.igst), tax: r2(p.cgst + p.sgst + p.igst) }))
+        .sort((a, b) => b.taxable - a.taxable);
     };
 
-    // 3. Rate-wise summary
-    const compileRateSummary = (items: any[]) => {
-      const map: Record<string, { rate: string; taxable: number; tax: number }> = {};
-      for (const item of items) {
-        const rateStr = `${item.gstPct || 0.25}%`;
-        if (!map[rateStr]) map[rateStr] = { rate: rateStr, taxable: 0, tax: 0 };
-        map[rateStr].taxable += Number(item.taxableValue || 0);
-        map[rateStr].tax += Number(item.cgstAmount || 0) + Number(item.sgstAmount || 0) + Number(item.igstAmount || 0);
+    const rateSummary = (docs: NormDoc[]) => {
+      const map = new Map<number, any>();
+      for (const d of docs) {
+        for (const g of this.rateGroups(d)) {
+          const r = map.get(g.rt) || { ratePct: g.rt, rate: `${g.rt}%`, taxable: 0, cgst: 0, sgst: 0, igst: 0, tax: 0 };
+          r.taxable += d.sign * g.txval;
+          r.cgst += d.sign * g.camt;
+          r.sgst += d.sign * g.samt;
+          r.igst += d.sign * g.iamt;
+          map.set(g.rt, r);
+        }
       }
-      return Object.values(map);
+      return Array.from(map.values())
+        .sort((a, b) => a.ratePct - b.ratePct)
+        .map((r) => ({ ...r, taxable: r2(r.taxable), cgst: r2(r.cgst), sgst: r2(r.sgst), igst: r2(r.igst), tax: r2(r.cgst + r.sgst + r.igst) }));
     };
-
-    // Fetch invoice items for HSN & Rate analytics
-    const saleInvoices = await (this.prisma as any).saleInvoice.findMany({
-      where: { companyId, isDeleted: false },
-      include: { items: true },
-    });
-    const purchaseInvoices = await (this.prisma as any).purchaseInvoice.findMany({
-      where: { companyId, isDeleted: false },
-      include: { items: true },
-    });
-
-    const saleItems = saleInvoices.flatMap((s: any) => s.items);
-    const purchaseItems = purchaseInvoices.flatMap((p: any) => p.items);
 
     return {
-      outward: {
-        hsn: compileHsnSummary(saleItems),
-        party: compilePartySummary(sales, true),
-        rate: compileRateSummary(saleItems),
-      },
-      inward: {
-        hsn: compileHsnSummary(purchaseItems),
-        party: compilePartySummary(purchases, false),
-        rate: compileRateSummary(purchaseItems),
-      },
+      outward: { hsn: hsnSummary(sales), party: partySummary(sales), rate: rateSummary(sales) },
+      inward: { hsn: hsnSummary(purchases), party: partySummary(purchases), rate: rateSummary(purchases) },
     };
   }
 }
+

@@ -12,6 +12,18 @@ import { DataGrid, Column } from '../../components/ui/DataGrid';
 import { useCompanyStore, formatFinancialYearLabel } from '../../state/company-store';
 import { getDayBookCSV } from '../../utils/reportExports';
 
+/** Today's date in local time (not UTC), as YYYY-MM-DD. */
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+/** YYYY-MM-DD → DD/MM/YYYY without any time-zone shift. */
+const fmtDay = (s?: string | null) => {
+  const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})/.exec(String(s || ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : (s || '—');
+};
+
 export const DayBookPage: React.FC = () => {
   const { activeCompany, companyId } = useActiveCompany();
   const activeFinancialYear = useCompanyStore((s) => s.activeFinancialYear);
@@ -21,7 +33,7 @@ export const DayBookPage: React.FC = () => {
   const fyStart = now.getMonth() >= 3
     ? `${now.getFullYear()}-04-01`
     : `${now.getFullYear() - 1}-04-01`;
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = localToday();
 
   const [startDate, setStartDate] = useState(fyStart);
   const [endDate, setEndDate] = useState(todayStr);
@@ -30,6 +42,7 @@ export const DayBookPage: React.FC = () => {
   const [activeDate, setActiveDate] = useState<string | null>(null);
   const [showPrintPreview, setShowPrintPreview] = useState(false);
   const [showPrintDialog, setShowPrintDialog] = useState(false);
+  const [showListPrint, setShowListPrint] = useState(false);
 
   // IPC Hooks
   const { data: listData, loading: listLoading, invoke: fetchList } = useIpc<any[]>('report:day-book-list');
@@ -97,6 +110,44 @@ export const DayBookPage: React.FC = () => {
     }, 500);
   };
 
+  // Period summary export (one row per day) for the list view.
+  const handleExportListCSV = () => {
+    if (!listData || listData.length === 0) return;
+    const q = (v: string) => `"${String(v).replace(/"/g, '""')}"`;
+    const n = (v: any) => (Math.round(Number(v || 0) * 100) / 100).toFixed(2);
+    const rows = [
+      ['DATE', 'VOUCHERS', 'OPENING CASH (INR)', 'CLOSING CASH (INR)', 'OPENING BANK (INR)', 'CLOSING BANK (INR)', 'OPENING CASH (USD)', 'CLOSING CASH (USD)', 'OPENING BANK (USD)', 'CLOSING BANK (USD)'].map(q).join(','),
+      ...[...listData].reverse().map((r: any) => [
+        q(fmtDay(r.dateStr)), r.transactionCount,
+        n(r.openingCashInr ?? r.openingCash), n(r.closingCashInr ?? r.closingCash),
+        n(r.openingBankInr ?? r.openingBank), n(r.closingBankInr ?? r.closingBank),
+        n(r.openingCashUsd), n(r.closingCashUsd), n(r.openingBankUsd), n(r.closingBankUsd),
+      ].join(',')),
+    ];
+    const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', `Day_Book_${startDate}_to_${endDate}.csv`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const handleListPDF = async () => {
+    try {
+      const res = await window.api.invoke('system:print-to-pdf', {
+        filename: `Day_Book_${startDate}_to_${endDate}.pdf`
+      }) as any;
+      if (res && !res.success && res.error !== 'Cancelled') {
+        alert(res.error || 'Failed to export PDF');
+      }
+    } catch (err: any) {
+      console.error(err);
+    }
+  };
+
   const renderAmount = (amount: number) => {
     if (amount === undefined || amount === null) return '₹0.00';
     const isNeg = amount < 0;
@@ -106,7 +157,7 @@ export const DayBookPage: React.FC = () => {
 
   // Day list grid columns
   const listColumns: Column<any>[] = [
-    { key: 'dateStr', header: 'DATE', sortable: true, width: '110px' },
+    { key: 'dateStr', header: 'DATE', sortable: true, width: '110px', render: (row) => fmtDay(row.dateStr) },
     { 
       key: 'openingCash', 
       header: 'OPENING CASH (INR / USD)', 
@@ -159,7 +210,7 @@ export const DayBookPage: React.FC = () => {
         </div>
       )
     },
-    { key: 'transactionCount', header: 'TRANSACTIONS', align: 'center' },
+    { key: 'transactionCount', header: 'VOUCHERS', align: 'center' },
     {
       key: 'actions',
       header: 'ACTION',
@@ -175,7 +226,7 @@ export const DayBookPage: React.FC = () => {
   // Day detail grid columns
   const detailColumns: Column<any>[] = [
     { key: 'voucherNumber', header: 'VOUCHER NO', sortable: true, width: '130px' },
-    { key: 'voucherType', header: 'TYPE', sortable: true, width: '100px' },
+    { key: 'voucherType', header: 'TYPE', sortable: true, width: '130px' },
     { key: 'accountName', header: 'PARTICULARS', sortable: true },
     { 
       key: 'originalCurrency', 
@@ -207,7 +258,7 @@ export const DayBookPage: React.FC = () => {
       header: 'EX. RATE',
       align: 'right',
       width: '100px',
-      render: (row) => row.originalCurrency === 'USD' ? `@ ₹${Number(row.exchangeRate || 90).toFixed(2)}` : '1.00'
+      render: (row) => row.originalCurrency === 'USD' ? (row.exchangeRate ? `@ ₹${Number(row.exchangeRate).toFixed(2)}` : '—') : '1.00'
     },
     { 
       key: 'debit', 
@@ -237,9 +288,17 @@ export const DayBookPage: React.FC = () => {
               Chronological daily log and running cash/bank balances.
             </p>
           </div>
-          <Button variant="primary" onClick={loadList} disabled={listLoading} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <RefreshCw size={16} className={listLoading ? 'animate-spin' : ''} /> Refresh List
-          </Button>
+          <div style={{ display: 'flex', gap: '8px' }}>
+            <Button variant="secondary" onClick={handleExportListCSV} disabled={!listData || listData.length === 0} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <Download size={16} /> Export CSV
+            </Button>
+            <Button variant="secondary" onClick={() => setShowListPrint(true)} disabled={!listData || listData.length === 0} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <Printer size={16} /> Print / PDF
+            </Button>
+            <Button variant="primary" onClick={loadList} disabled={listLoading} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <RefreshCw size={16} className={listLoading ? 'animate-spin' : ''} /> Refresh List
+            </Button>
+          </div>
         </div>
       )}
 
@@ -251,9 +310,9 @@ export const DayBookPage: React.FC = () => {
               <ArrowLeft size={20} />
             </Button>
             <div>
-              <h1 style={{ fontSize: '24px', fontWeight: 700, color: 'var(--color-text)' }}>Day Book - {activeDate}</h1>
+              <h1 style={{ fontSize: '24px', fontWeight: 700, color: 'var(--color-text)' }}>Day Book - {fmtDay(activeDate)}</h1>
               <p style={{ fontSize: '13px', color: 'var(--color-text-secondary)', marginTop: '4px' }}>
-                Detailed transactions list and cash vs bank splits for {activeDate}.
+                All vouchers of {fmtDay(activeDate)} with cash and bank balances.
               </p>
             </div>
           </div>
@@ -414,6 +473,64 @@ export const DayBookPage: React.FC = () => {
         </>
       )}
 
+      {/* Period summary print preview (list view) */}
+      {showListPrint && !activeDate && activeCompany && (
+        <div id="print-preview-root" style={{ position: 'fixed', top: 0, left: 0, width: '100vw', height: '100vh', background: '#f8fafc', zIndex: 9999, overflowY: 'auto', padding: '24px' }}>
+          <style dangerouslySetInnerHTML={{ __html: `
+            @media print {
+              @page { size: A4 landscape; margin: 12mm; }
+              body { background: #ffffff !important; }
+              .no-print { display: none !important; }
+              #print-preview-root { position: static !important; background: transparent !important; padding: 0 !important; width: auto !important; height: auto !important; overflow: visible !important; }
+              .print-page { border: none !important; padding: 0 !important; width: 100% !important; }
+            }
+          `}} />
+          <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', maxWidth: '297mm', margin: '0 auto 20px auto', padding: '12px 24px', background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: '8px' }}>
+            <Button variant="ghost" onClick={() => setShowListPrint(false)} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <ArrowLeft size={16} /> Back to Page
+            </Button>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <Button variant="secondary" onClick={handleListPDF} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <FileText size={16} /> Save PDF
+              </Button>
+              <Button variant="primary" onClick={triggerDirectPrint} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <Printer size={16} /> Print
+              </Button>
+            </div>
+          </div>
+          <div className="print-page" style={{ background: '#ffffff', border: '1px solid var(--color-border)', borderRadius: '4px', padding: '14mm', width: '297mm', margin: '0 auto', boxSizing: 'border-box', color: '#1e293b' }}>
+            <h2 style={{ fontSize: '20px', fontWeight: 800, margin: 0, textTransform: 'uppercase', color: '#0f172a' }}>{activeCompany.companyName}</h2>
+            <p style={{ fontSize: '12px', color: '#475569', margin: '4px 0 12px 0' }}>
+              DAY BOOK — {fmtDay(startDate)} to {fmtDay(endDate)}
+            </p>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
+              <thead>
+                <tr style={{ borderBottom: '1.5px solid #0f172a', fontWeight: 600 }}>
+                  <th style={{ textAlign: 'left', padding: '6px' }}>Date</th>
+                  <th style={{ textAlign: 'center', padding: '6px' }}>Vouchers</th>
+                  <th style={{ textAlign: 'right', padding: '6px' }}>Opening Cash</th>
+                  <th style={{ textAlign: 'right', padding: '6px' }}>Closing Cash</th>
+                  <th style={{ textAlign: 'right', padding: '6px' }}>Opening Bank</th>
+                  <th style={{ textAlign: 'right', padding: '6px' }}>Closing Bank</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...(listData || [])].reverse().map((r: any, i: number) => (
+                  <tr key={i} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                    <td style={{ padding: '6px' }}>{fmtDay(r.dateStr)}</td>
+                    <td style={{ padding: '6px', textAlign: 'center' }}>{r.transactionCount}</td>
+                    <td style={{ padding: '6px', textAlign: 'right' }}>{renderAmount(r.openingCashInr ?? r.openingCash)}</td>
+                    <td style={{ padding: '6px', textAlign: 'right' }}>{renderAmount(r.closingCashInr ?? r.closingCash)}</td>
+                    <td style={{ padding: '6px', textAlign: 'right' }}>{renderAmount(r.openingBankInr ?? r.openingBank)}</td>
+                    <td style={{ padding: '6px', textAlign: 'right' }}>{renderAmount(r.closingBankInr ?? r.closingBank)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* Print Preview Overlay */}
       {showPrintPreview && activeCompany && detailData && activeDate && (
         <div id="print-preview-root" style={{
@@ -494,7 +611,7 @@ export const DayBookPage: React.FC = () => {
                 DAY BOOK
               </h3>
               <p style={{ fontSize: '12px', color: '#64748b', margin: '2px 0 0 0' }}>
-                Date: {activeDate}
+                Date: {fmtDay(activeDate)}
               </p>
             </div>
 
@@ -575,7 +692,7 @@ export const DayBookPage: React.FC = () => {
             </div>
 
             <div style={{ marginTop: '40px', display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#64748b' }}>
-              <span>Generated on: {new Date().toLocaleDateString()}</span>
+              <span>Generated on: {new Date().toLocaleDateString('en-IN')}</span>
               <span style={{ borderTop: '1px solid #94a3b8', width: '150px', textAlign: 'center', paddingTop: '4px' }}>Authorised Signatory</span>
             </div>
           </div>

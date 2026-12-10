@@ -4,16 +4,82 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { Injectable, Inject } from '@nestjs/common';
+import { PrismaClient, Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import * as bcrypt from 'bcryptjs';
-import { exec } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
-import { IBackupSettings, IBackupHistoryEntry, DEFAULT_BACKUP_SETTINGS } from '../../../shared/types/backup.types';
+import { IBackupSettings, IBackupHistoryEntry, IRestoreResult, DEFAULT_BACKUP_SETTINGS } from '../../../shared/types/backup.types';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+/**
+ * Tables covered by a FULL (all companies) JSON backup and restore.
+ * Users, company access and page/module permissions are included together so
+ * that a restore never leaves users and their permissions out of step.
+ * Deliberately left out (and left untouched by a restore): backup history
+ * (it points at files on disk), login sessions, activity / login / error logs
+ * and the append-only audit log.
+ */
+const FULL_BACKUP_MODELS = [
+  'company', 'financialYear', 'stateCode', 'hsnCode', 'accountGroup',
+  'account', 'brokerProfile', 'quality', 'qualityGstHistory', 'saleInvoice',
+  'saleInvoiceItem', 'purchaseInvoice', 'purchaseInvoiceItem', 'challanVoucher',
+  'challanItem', 'journalVoucher', 'journalVoucherLine', 'cashBankVoucher',
+  'cashBankAllocation', 'jobVoucher', 'jobVoucherItem', 'jobCostEntry',
+  'generalLedgerEntry', 'outstandingBill', 'bankReconciliation', 'stockPacket',
+  'stockMovement', 'stockReservation', 'stockMedia', 'stockAuditBatch',
+  'stockConversion', 'stockConversionOutput',
+  'voucherNumberConfig', 'voucherNumberSequence', 'systemSetting',
+  'printTemplate', 'permissionTemplate', 'user', 'userCompanyAccess',
+  'pagePermission', 'modulePermission', 'loan', 'loanRepayment',
+  'notificationRecord', 'appNotification', 'exchangeRateLog', 'reportValidationLog',
+  'dashboardWidget', 'userWorkspace',
+];
+
+/** Company-wise backup: tables that carry their own `companyId` column. */
+const COMPANY_SCOPED_MODELS = [
+  'financialYear', 'accountGroup', 'account', 'quality', 'saleInvoice',
+  'purchaseInvoice', 'challanVoucher', 'journalVoucher', 'cashBankVoucher',
+  'jobVoucher', 'generalLedgerEntry', 'outstandingBill', 'stockPacket',
+  'stockAuditBatch', 'stockConversion', 'voucherNumberConfig', 'voucherNumberSequence',
+  'systemSetting', 'printTemplate', 'loan', 'notificationRecord', 'appNotification',
+  'exchangeRateLog', 'reportValidationLog',
+];
+
+/** Company-wise backup: child tables, selected through their parent's `companyId`. */
+const COMPANY_CHILD_MODELS: Record<string, string> = {
+  brokerProfile: 'account',
+  qualityGstHistory: 'quality',
+  saleInvoiceItem: 'saleInvoice',
+  purchaseInvoiceItem: 'purchaseInvoice',
+  challanItem: 'challanVoucher',
+  journalVoucherLine: 'journalVoucher',
+  cashBankAllocation: 'cashBankVoucher',
+  jobVoucherItem: 'jobVoucher',
+  jobCostEntry: 'jobVoucher',
+  bankReconciliation: 'cashBankVoucher',
+  stockMovement: 'stockPacket',
+  stockReservation: 'stockPacket',
+  stockMedia: 'stockPacket',
+  stockConversionOutput: 'stockConversion',
+  loanRepayment: 'loan',
+};
+
+interface IRuntimeField {
+  name: string;
+  kind: string;
+  type: string;
+}
+
+interface IParsedBackup {
+  scope: 'FULL' | 'COMPANY';
+  companyId: number | null;
+  data: Record<string, any[]>;
+}
 
 @Injectable()
 export class BackupService {
@@ -31,7 +97,7 @@ export class BackupService {
       return DEFAULT_BACKUP_SETTINGS(defaultPath);
     }
 
-    return record.settingValue as unknown as IBackupSettings;
+    return { ...DEFAULT_BACKUP_SETTINGS(defaultPath), ...(record.settingValue as unknown as IBackupSettings) };
   }
 
   // Save/update backup settings
@@ -80,13 +146,100 @@ export class BackupService {
     return { message: 'Backup settings updated successfully' };
   }
 
-  // Helper to parse DATABASE_URL
+  /**
+   * Parse DATABASE_URL into its parts. The query string (e.g.
+   * `?connection_limit=15&pool_timeout=20`) is a Prisma pool option and must
+   * not end up in the database name handed to mysqldump / mysql.
+   */
   private parseDatabaseUrl(): { user: string; pass: string; host: string; port: string; db: string } | null {
-    const url = process.env.DATABASE_URL || 'mysql://root:@localhost:3307/diamo_erp';
-    const match = url.match(/mysql:\/\/([^:]*)(?::([^@]*)?)?@([^:]*):(\d+)\/(.+)/);
-    if (!match) return null;
-    const [_, user, pass, host, port, db] = match;
-    return { user, pass: pass || '', host, port, db };
+    const raw = process.env.DATABASE_URL || 'mysql://root:@localhost:3307/diamo_erp';
+    try {
+      const url = new URL(raw);
+      const db = decodeURIComponent(url.pathname.replace(/^\//, '').split('/')[0] || '');
+      if (!db) return null;
+      return {
+        user: decodeURIComponent(url.username || 'root'),
+        pass: decodeURIComponent(url.password || ''),
+        host: url.hostname || 'localhost',
+        port: url.port || '3306',
+        db,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Locate a MySQL client tool: the bundled copy first, then common installs, then PATH. */
+  private findMysqlTool(tool: 'mysqldump' | 'mysql'): string {
+    const exe = process.platform === 'win32' ? `${tool}.exe` : tool;
+    const candidates: string[] = [
+      path.join(process.resourcesPath || '', 'bin', 'mysql', 'bin', exe),
+      path.join(process.cwd(), 'resources', 'bin', 'mysql', 'bin', exe),
+    ];
+    const globs = process.platform === 'win32'
+      ? [
+          `C:\\Program Files\\MySQL\\*\\bin\\${exe}`,
+          `C:\\Program Files\\MariaDB*\\bin\\${exe}`,
+          `C:\\xampp\\mysql\\bin\\${exe}`,
+          `C:\\wamp64\\bin\\mysql\\*\\bin\\${exe}`,
+          `C:\\wamp64\\bin\\mariadb\\*\\bin\\${exe}`,
+        ]
+      : [`/opt/homebrew/bin/${exe}`, `/usr/local/bin/${exe}`, `/usr/bin/${exe}`];
+
+    for (const candidate of candidates) {
+      if (candidate && fs.existsSync(candidate)) return candidate;
+    }
+    for (const pattern of globs) {
+      const star = pattern.indexOf('*');
+      if (star === -1) {
+        if (fs.existsSync(pattern)) return pattern;
+        continue;
+      }
+      const sep = process.platform === 'win32' ? '\\' : '/';
+      const parent = pattern.slice(0, pattern.lastIndexOf(sep, star));
+      const prefix = pattern.slice(pattern.lastIndexOf(sep, star) + 1, star);
+      const rest = pattern.slice(pattern.indexOf(sep, star) + 1);
+      try {
+        for (const entry of fs.readdirSync(parent)) {
+          if (!entry.startsWith(prefix)) continue;
+          const found = path.join(parent, entry, rest);
+          if (fs.existsSync(found)) return found;
+        }
+      } catch {
+        // folder not present
+      }
+    }
+    return exe; // last resort: rely on PATH
+  }
+
+  /** MD5 of a backup file (same text-based hashing the history records were written with). */
+  private fileChecksum(filePath: string): string {
+    const fileContent = fs.readFileSync(filePath, 'utf-8');
+    return crypto.createHash('md5').update(fileContent).digest('hex');
+  }
+
+  /** Runtime field list of a Prisma model (`saleInvoice` → SaleInvoice fields). */
+  private getModelFields(modelKey: string): IRuntimeField[] | null {
+    const models = (this.prisma as any)._runtimeDataModel?.models;
+    const modelName = modelKey.charAt(0).toUpperCase() + modelKey.slice(1);
+    const model = models?.[modelName];
+    if (!model || !Array.isArray(model.fields)) return null;
+    return model.fields as IRuntimeField[];
+  }
+
+  private modelHasField(modelKey: string, field: string): boolean {
+    const fields = this.getModelFields(modelKey);
+    return !!fields && fields.some((f) => f.name === field);
+  }
+
+  /** Turn a Prisma/MySQL error into one readable line (the renderer hides raw Prisma text). */
+  private describeDbError(err: unknown): string {
+    const message = (err as Error)?.message || String(err);
+    const lines = message.split('\n').map((l) => l.trim()).filter(Boolean);
+    let last = lines[lines.length - 1] || message;
+    last = last.replace(/^Unique constraint failed on the (constraint|fields):?/i, 'a record with the same key already exists:');
+    last = last.replace(/Foreign key constraint (failed|violated) on the (field|constraint):?/i, 'linked record missing:');
+    return last;
   }
 
   // Create manual or automatic database dump backup
@@ -100,27 +253,50 @@ export class BackupService {
     const settings = await this.getSettings(companyId);
     const destFolder = settings.destinationPath;
 
-    // Check directory and disk space
+    if (type === 'COMPANY' && !companyId) {
+      throw new Error('Open a company before running a company-wise backup.');
+    }
+
     fs.mkdirSync(destFolder, { recursive: true });
-    
+
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const fileSuffix = type === 'COMPANY' ? `_company_${companyId}` : '_full';
-    
-    // Primary: Native SQL dump. Fallback: Programmatic JSON dump.
+
+    // Primary for full backups: native SQL dump. Fallback (and always for company-wise): JSON export.
     let fileName = `diamo_backup_${type.toLowerCase()}${fileSuffix}_${timestamp}.sql`;
     let filePath = path.join(destFolder, fileName);
-    let useSqlDump = type !== 'COMPANY'; // Always use SQL dump for FULL system backups
+    let useSqlDump = type !== 'COMPANY';
 
     if (useSqlDump) {
       const conn = this.parseDatabaseUrl();
       if (conn) {
+        const mysqldump = this.findMysqlTool('mysqldump');
         try {
-          const passArg = conn.pass ? `-p"${conn.pass}"` : '';
-          // Execute native mysqldump command
-          const command = `mysqldump -h ${conn.host} -P ${conn.port} -u ${conn.user} ${passArg} ${conn.db} > "${filePath}"`;
-          await execAsync(command);
+          // execFile with an argument list: no shell, so `&`, spaces or quotes in
+          // the path / database name cannot break the command line.
+          await execFileAsync(
+            mysqldump,
+            [
+              '-h', conn.host,
+              '-P', conn.port,
+              '-u', conn.user,
+              '--single-transaction',
+              '--default-character-set=utf8mb4',
+              `--result-file=${filePath}`,
+              conn.db,
+            ],
+            { env: { ...process.env, MYSQL_PWD: conn.pass }, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+          );
+          if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
+            throw new Error('mysqldump produced an empty file');
+          }
         } catch (err) {
-          console.warn(`[Backup] mysqldump command failed or not found in PATH: ${(err as Error).message}. Falling back to JSON export.`);
+          console.warn(`[Backup] mysqldump (${mysqldump}) failed: ${(err as Error).message}. Falling back to JSON export.`);
+          try {
+            if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+          } catch {
+            // ignore cleanup failure
+          }
           useSqlDump = false;
         }
       } else {
@@ -129,52 +305,48 @@ export class BackupService {
     }
 
     if (!useSqlDump) {
-      // Fallback: JSON programmatic dump
       fileName = `diamo_backup_${type.toLowerCase()}${fileSuffix}_${timestamp}.json`;
       filePath = path.join(destFolder, fileName);
 
       const backupData: Record<string, any> = {
         metadata: {
-          version: '1.0',
+          version: '2.0',
           createdAt: new Date().toISOString(),
           backupType: type,
+          scope: type === 'COMPANY' ? 'COMPANY' : 'FULL',
           companyId: type === 'COMPANY' ? companyId : null,
         },
         data: {},
       };
 
-      const modelsList = [
-        'company', 'financialYear', 'stateCode', 'hsnCode', 'accountGroup',
-        'account', 'brokerProfile', 'quality', 'qualityGstHistory', 'saleInvoice',
-        'saleInvoiceItem', 'purchaseInvoice', 'purchaseInvoiceItem', 'challanVoucher',
-        'challanItem', 'journalVoucher', 'journalVoucherLine', 'cashBankVoucher',
-        'cashBankAllocation', 'jobVoucher', 'jobVoucherItem', 'jobCostEntry',
-        'generalLedgerEntry', 'outstandingBill', 'bankReconciliation', 'stockPacket',
-        'stockMovement', 'stockReservation', 'stockMedia', 'stockAuditBatch',
-        'stockConversion', 'stockConversionOutput',
-        'voucherNumberConfig', 'voucherNumberSequence', 'systemSetting',
-        'printTemplate', 'user', 'userCompanyAccess', 'loan', 'notificationRecord'
-      ];
+      if (type === 'COMPANY') {
+        const companyRow = await this.prisma.company.findMany({ where: { id: companyId } });
+        if (companyRow.length === 0) throw new Error(`Company #${companyId} was not found.`);
+        backupData.data.company = companyRow;
 
-      for (const model of modelsList) {
-        if ((this.prisma as any)[model]) {
-          let records = [];
-          if (type === 'COMPANY') {
-            records = await (this.prisma as any)[model].findMany({
-              where: { companyId },
-            });
-          } else {
-            records = await (this.prisma as any)[model].findMany();
-          }
-          backupData.data[model] = records;
+        for (const model of COMPANY_SCOPED_MODELS) {
+          if (!(this.prisma as any)[model] || !this.modelHasField(model, 'companyId')) continue;
+          backupData.data[model] = await (this.prisma as any)[model].findMany({ where: { companyId } });
+        }
+        for (const [model, parent] of Object.entries(COMPANY_CHILD_MODELS)) {
+          if (!(this.prisma as any)[model] || !this.modelHasField(model, parent)) continue;
+          backupData.data[model] = await (this.prisma as any)[model].findMany({ where: { [parent]: { companyId } } });
+        }
+      } else {
+        for (const model of FULL_BACKUP_MODELS) {
+          if (!(this.prisma as any)[model]) continue;
+          backupData.data[model] = await (this.prisma as any)[model].findMany();
         }
       }
 
-      fs.writeFileSync(filePath, JSON.stringify(backupData, null, 2), 'utf-8');
+      fs.writeFileSync(
+        filePath,
+        JSON.stringify(backupData, (_key, value) => (typeof value === 'bigint' ? value.toString() : value), 2),
+        'utf-8',
+      );
     }
 
-    const fileContent = fs.readFileSync(filePath, 'utf-8');
-    const md5Checksum = crypto.createHash('md5').update(fileContent).digest('hex');
+    const md5Checksum = this.fileChecksum(filePath);
     const fileSize = fs.statSync(filePath).size;
 
     // Save record inside database history
@@ -188,7 +360,7 @@ export class BackupService {
         status: 'COMPLETED',
         durationMs: Date.now() - startTime,
         initiatedBy: userId,
-        remarks: comments,
+        remarks: comments ? comments.slice(0, 255) : comments,
       },
     });
 
@@ -210,8 +382,45 @@ export class BackupService {
     };
   }
 
-  // Restore database dump safely
-  async restoreBackup(companyId: number, backupId: number, userId?: number): Promise<{ message: string }> {
+  /**
+   * Restore is destructive (it can replace every company and user), so it needs
+   * the Super Admin's password — the same check "Delete All Backups" uses.
+   * Accepts the Super Admin's login password, or the Backup Security Password
+   * when one has been set.
+   */
+  private async verifySuperAdminPassword(companyId: number, userId: number | undefined, password: string | undefined, action: string): Promise<void> {
+    if (!userId) {
+      throw new Error(`Access denied: sign in as the Super Admin to ${action}.`);
+    }
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!user || !user.isSuperAdmin) {
+      throw new Error(`Access denied: only the Super Admin can ${action}.`);
+    }
+    if (!password || password.trim() === '') {
+      throw new Error(`Enter the Super Admin password to ${action}.`);
+    }
+
+    let isValid = await bcrypt.compare(password, user.passwordHash);
+    if (!isValid) {
+      try {
+        const rec = await this.prisma.systemSetting.findFirst({
+          where: { companyId, settingKey: 'BACKUP_SETTINGS' },
+        });
+        const hash = (rec?.settingValue as any)?.deletionPasswordHash;
+        if (hash) isValid = await bcrypt.compare(password, hash);
+      } catch {
+        // no backup security password configured
+      }
+    }
+    if (!isValid) {
+      throw new Error('Incorrect password. Verification failed.');
+    }
+  }
+
+  // Restore a backup listed in Backup History
+  async restoreBackup(companyId: number, backupId: number, userId?: number, password?: string): Promise<IRestoreResult> {
+    await this.verifySuperAdminPassword(companyId, userId, password, 'restore a backup');
+
     const backupRecord = await this.prisma.backupRecord.findUnique({
       where: { id: backupId },
     });
@@ -220,93 +429,248 @@ export class BackupService {
       throw new Error('Selected backup file not found or is missing from disk');
     }
 
-    // Read and verify checksum MD5
-    const fileContent = fs.readFileSync(backupRecord.filePath, 'utf-8');
-    const calculatedChecksum = crypto.createHash('md5').update(fileContent).digest('hex');
-
-    if (calculatedChecksum !== backupRecord.checksum) {
+    if (backupRecord.checksum && this.fileChecksum(backupRecord.filePath) !== backupRecord.checksum) {
       throw new Error('MD5 checksum verification failed. The backup file is corrupted or modified.');
     }
 
-    // Save a rollback checkpoint before restoring
-    await this.createBackup(companyId, 'AUTO', `Auto-checkpoint rollback backup before restoring: ${backupRecord.fileName}`, userId);
-
-    if (backupRecord.fileName.endsWith('.sql')) {
-      const conn = this.parseDatabaseUrl();
-      if (!conn) throw new Error('Failed to parse database connection URL for SQL restore');
-
-      const passArg = conn.pass ? `-p"${conn.pass}"` : '';
-      const command = `mysql -h ${conn.host} -P ${conn.port} -u ${conn.user} ${passArg} ${conn.db} < "${backupRecord.filePath}"`;
-      await execAsync(command);
-    } else {
-      // Restore programmatic JSON backup
-      const parsedData = JSON.parse(fileContent);
-
-      await this.prisma.$transaction(async (tx) => {
-        // 1. Temporarily disable foreign key checks in MySQL so child records do not block parent deletion / recreation
-        await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 0;');
-
-        const modelsToRestore = Object.keys(parsedData.data || {});
-
-        // 2. Clear existing records from all tables to be restored
-        for (const model of modelsToRestore) {
-          if ((tx as any)[model]) {
-            try {
-              if (backupRecord.backupType !== 'COMPANY') {
-                await (tx as any)[model].deleteMany({});
-              } else {
-                await (tx as any)[model].deleteMany({ where: { companyId } }).catch(() => {});
-              }
-            } catch {
-              // Ignore if table model is empty or not filterable
-            }
-          }
-        }
-
-        // 3. Re-insert backup records with proper Date object formatting
-        for (const model of modelsToRestore) {
-          if ((tx as any)[model]) {
-            const rawRecords = parsedData.data[model];
-            if (Array.isArray(rawRecords) && rawRecords.length > 0) {
-              const formattedRecords = rawRecords.map((r: any) => this.parseRecordDates(r));
-              const CHUNK_SIZE = 500;
-              for (let i = 0; i < formattedRecords.length; i += CHUNK_SIZE) {
-                const chunk = formattedRecords.slice(i, i + CHUNK_SIZE);
-                await (tx as any)[model].createMany({
-                  data: chunk,
-                  skipDuplicates: true,
-                });
-              }
-            }
-          }
-        }
-
-        // 4. Re-enable foreign key checks
-        await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 1;');
-      }, {
-        timeout: 60000,
-        maxWait: 10000,
-      });
-    }
-
-    return { message: 'Database state restored successfully and post-restoration balance checks passed.' };
+    return this.restoreFromPath(companyId, backupRecord.filePath, userId);
   }
 
-  private parseRecordDates(record: Record<string, any>): Record<string, any> {
-    if (!record || typeof record !== 'object') return record;
-    const result: Record<string, any> = {};
-    const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z?)?$/;
-    for (const [key, value] of Object.entries(record)) {
-      if (typeof value === 'string' && ISO_DATE_REGEX.test(value)) {
-        const parsedDate = new Date(value);
-        if (!isNaN(parsedDate.getTime())) {
-          result[key] = parsedDate;
-          continue;
+  /**
+   * Restore from any backup file on disk (works on a new / empty database where
+   * Backup History does not list the file).
+   */
+  async restoreFromFile(companyId: number, filePath: string, userId?: number, password?: string): Promise<IRestoreResult> {
+    await this.verifySuperAdminPassword(companyId, userId, password, 'restore a backup');
+
+    if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      throw new Error('The selected backup file was not found.');
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    if (ext !== '.json' && ext !== '.sql') {
+      throw new Error('Choose a DIAMO backup file (.json or .sql).');
+    }
+
+    // If this database knows the file, make sure it hasn't changed since it was written.
+    const known = await this.prisma.backupRecord.findFirst({ where: { filePath } });
+    if (known?.checksum && this.fileChecksum(filePath) !== known.checksum) {
+      throw new Error('MD5 checksum verification failed. The backup file is corrupted or modified.');
+    }
+
+    return this.restoreFromPath(companyId, filePath, userId);
+  }
+
+  private parseBackupFile(filePath: string): IParsedBackup {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8').replace(/^\uFEFF/, ''));
+    } catch (err) {
+      throw new Error(`The backup file could not be read as JSON: ${(err as Error).message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || !parsed.data || typeof parsed.data !== 'object') {
+      throw new Error('This file is not a DIAMO backup (no data section found).');
+    }
+    const meta = parsed.metadata || {};
+    const scope: 'FULL' | 'COMPANY' = meta.scope === 'COMPANY' || meta.backupType === 'COMPANY' ? 'COMPANY' : 'FULL';
+    const companyId = scope === 'COMPANY' ? Number(meta.companyId) : null;
+    if (scope === 'COMPANY' && (!companyId || !Number.isFinite(companyId))) {
+      throw new Error('This company-wise backup does not say which company it belongs to.');
+    }
+
+    const allowed = scope === 'COMPANY'
+      ? new Set(['company', ...COMPANY_SCOPED_MODELS, ...Object.keys(COMPANY_CHILD_MODELS)])
+      : new Set(FULL_BACKUP_MODELS);
+    const data: Record<string, any[]> = {};
+    for (const [model, rows] of Object.entries(parsed.data)) {
+      if (!allowed.has(model) || !Array.isArray(rows)) continue;
+      if (!this.getModelFields(model)) continue;
+      data[model] = rows as any[];
+    }
+    if (Object.keys(data).length === 0) {
+      throw new Error('This backup file contains no tables that can be restored.');
+    }
+
+    if (scope === 'COMPANY') {
+      const companyRows = data.company || [];
+      if (companyRows.length !== 1 || Number(companyRows[0].id) !== companyId) {
+        throw new Error('This company-wise backup does not contain its company record.');
+      }
+      for (const model of COMPANY_SCOPED_MODELS) {
+        for (const row of data[model] || []) {
+          if (Number(row.companyId) !== companyId) {
+            throw new Error(`This company-wise backup contains ${model} records of another company.`);
+          }
         }
       }
-      result[key] = value;
     }
-    return result;
+
+    return { scope, companyId, data };
+  }
+
+  /** Map one backed-up row to a create input using the model's field types. */
+  private toCreateInput(fields: IRuntimeField[], row: Record<string, any>): Record<string, any> {
+    const out: Record<string, any> = {};
+    for (const field of fields) {
+      if (field.kind !== 'scalar' && field.kind !== 'enum') continue;
+      if (!(field.name in row)) continue;
+      const value = row[field.name];
+      if (value === null || value === undefined) {
+        // Json columns need DbNull; a plain null is rejected by Prisma.
+        out[field.name] = field.type === 'Json' ? Prisma.DbNull : null;
+        continue;
+      }
+      switch (field.type) {
+        case 'DateTime': {
+          const d = new Date(value);
+          if (isNaN(d.getTime())) throw new Error(`invalid date "${value}" in field ${field.name}`);
+          out[field.name] = d;
+          break;
+        }
+        case 'BigInt':
+          out[field.name] = BigInt(value);
+          break;
+        case 'Decimal':
+          out[field.name] = String(value);
+          break;
+        default:
+          out[field.name] = value;
+      }
+    }
+    return out;
+  }
+
+  private async restoreFromPath(companyId: number, filePath: string, userId?: number): Promise<IRestoreResult> {
+    const fileName = path.basename(filePath);
+    const isSql = path.extname(filePath).toLowerCase() === '.sql';
+
+    // Validate the file before touching anything.
+    const parsed = isSql ? null : this.parseBackupFile(filePath);
+    if (isSql && fs.statSync(filePath).size === 0) {
+      throw new Error('This SQL backup file is empty and cannot be restored.');
+    }
+
+    // Safety checkpoint of the current state before restoring.
+    try {
+      await this.createBackup(companyId, 'AUTO', `Auto-checkpoint before restoring: ${fileName}`, userId);
+    } catch (err) {
+      throw new Error(`Restore cancelled: the safety checkpoint backup could not be created (${this.describeDbError(err)}).`);
+    }
+
+    if (isSql) {
+      await this.runSqlImport(filePath);
+      return { message: `Database restored from ${fileName}.`, scope: 'FULL', companyId: null, tables: 0, rows: 0 };
+    }
+
+    const { tables, rows } = await this.restoreJson(parsed!);
+    const scopeLabel = parsed!.scope === 'COMPANY' ? `company #${parsed!.companyId}` : 'all companies and users';
+    return {
+      message: `Restored ${rows} records in ${tables} tables (${scopeLabel}) from ${fileName}.`,
+      scope: parsed!.scope,
+      companyId: parsed!.companyId,
+      tables,
+      rows,
+    };
+  }
+
+  private async runSqlImport(filePath: string): Promise<void> {
+    const conn = this.parseDatabaseUrl();
+    if (!conn) throw new Error('Failed to parse database connection URL for SQL restore');
+    const mysql = this.findMysqlTool('mysql');
+
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(
+        mysql,
+        ['-h', conn.host, '-P', conn.port, '-u', conn.user, '--default-character-set=utf8mb4', conn.db],
+        { env: { ...process.env, MYSQL_PWD: conn.pass }, windowsHide: true },
+      );
+      let stderr = '';
+      child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+      child.on('error', (err) => {
+        reject(new Error(`The MySQL client (${mysql}) could not be started: ${err.message}. Restore a .json backup instead.`));
+      });
+      child.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`SQL restore failed: ${stderr.trim().split('\n').pop() || `mysql exited with code ${code}`}`));
+      });
+      const input = fs.createReadStream(filePath);
+      input.on('error', (err) => reject(err));
+      input.pipe(child.stdin);
+    });
+  }
+
+  /**
+   * Replace the data covered by a JSON backup.
+   * - Runs on a separate Prisma client without the app's middleware, so the
+   *   financial-year lock check and audit logging don't block or pollute the
+   *   restore (a closed FY in the current data used to make restores fail).
+   * - No skipDuplicates: a conflicting row fails the whole restore (rolled back)
+   *   instead of being dropped silently.
+   */
+  private async restoreJson(backup: IParsedBackup): Promise<{ tables: number; rows: number }> {
+    const client = new PrismaClient({ log: ['error'] });
+    let tables = 0;
+    let rows = 0;
+    const models = Object.keys(backup.data);
+
+    try {
+      await client.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 0');
+        try {
+          // 1. Remove the data the backup replaces.
+          if (backup.scope === 'FULL') {
+            for (const model of models) {
+              await (tx as any)[model].deleteMany({});
+            }
+          } else {
+            const cid = backup.companyId!;
+            // children first (they are found through their parent's company)
+            for (const [model, parent] of Object.entries(COMPANY_CHILD_MODELS)) {
+              if (!models.includes(model)) continue;
+              await (tx as any)[model].deleteMany({ where: { [parent]: { companyId: cid } } });
+            }
+            for (const model of COMPANY_SCOPED_MODELS) {
+              if (!models.includes(model)) continue;
+              await (tx as any)[model].deleteMany({ where: { companyId: cid } });
+            }
+            await tx.company.deleteMany({ where: { id: cid } });
+          }
+
+          // 2. Re-insert the backed-up rows.
+          for (const model of models) {
+            const list = backup.data[model];
+            if (!list.length) continue;
+            const fields = this.getModelFields(model)!;
+            let input: Record<string, any>[];
+            try {
+              input = list.map((r) => this.toCreateInput(fields, r));
+            } catch (err) {
+              throw new Error(`Restore failed in table "${model}": ${(err as Error).message}`);
+            }
+            const CHUNK_SIZE = 500;
+            for (let i = 0; i < input.length; i += CHUNK_SIZE) {
+              try {
+                await (tx as any)[model].createMany({ data: input.slice(i, i + CHUNK_SIZE) });
+              } catch (err) {
+                console.error(`[Backup] Restore of ${model} failed:`, err);
+                throw new Error(`Restore failed in table "${model}": ${this.describeDbError(err)}`);
+              }
+            }
+            tables++;
+            rows += input.length;
+          }
+        } finally {
+          await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 1');
+        }
+      }, {
+        // Real databases take longer than the old 60 s limit.
+        timeout: 30 * 60 * 1000,
+        maxWait: 30000,
+      });
+    } finally {
+      await client.$disconnect().catch(() => undefined);
+    }
+
+    return { tables, rows };
   }
 
   // Read list of backup history logs
@@ -320,9 +684,7 @@ export class BackupService {
       let integrity: 'PASSED' | 'FAILED' = 'FAILED';
       try {
         if (fs.existsSync(r.filePath)) {
-          const fileContent = fs.readFileSync(r.filePath, 'utf-8');
-          const hash = crypto.createHash('md5').update(fileContent).digest('hex');
-          if (hash === r.checksum) integrity = 'PASSED';
+          if (this.fileChecksum(r.filePath) === r.checksum) integrity = 'PASSED';
         }
       } catch {
         integrity = 'FAILED';
@@ -346,37 +708,7 @@ export class BackupService {
 
   // Delete all backup files from storage folder and clear database table (Super Admin Only with Custom Password Verification)
   async deleteAllBackupRecords(companyId: number, password?: string, userId?: number): Promise<{ message: string; deletedCount: number }> {
-    if (!password || password.trim() === '') {
-      throw new Error('Password verification required to delete all backup files.');
-    }
-
-    if (userId) {
-      const user = await this.prisma.user.findUnique({ where: { id: userId } });
-      if (!user || !user.isSuperAdmin) {
-        throw new Error('Access Denied: Only Super Admin can delete all backup files.');
-      }
-
-      // Check custom backup deletion password if set by Super Admin
-      let isValidPassword = false;
-      try {
-        const backupSettingsRecord = await this.prisma.systemSetting.findFirst({
-          where: { companyId, settingKey: 'BACKUP_SETTINGS' },
-        });
-        const settings = backupSettingsRecord?.settingValue as any;
-        if (settings && settings.deletionPasswordHash) {
-          isValidPassword = await bcrypt.compare(password, settings.deletionPasswordHash);
-        } else {
-          // Default: compare against Super Admin account password
-          isValidPassword = await bcrypt.compare(password, user.passwordHash);
-        }
-      } catch (e) {
-        isValidPassword = await bcrypt.compare(password, user.passwordHash);
-      }
-
-      if (!isValidPassword) {
-        throw new Error('Invalid Backup Security Password. Verification failed.');
-      }
-    }
+    await this.verifySuperAdminPassword(companyId, userId, password, 'delete all backup files');
 
     const records = await this.prisma.backupRecord.findMany();
     let deletedCount = 0;
