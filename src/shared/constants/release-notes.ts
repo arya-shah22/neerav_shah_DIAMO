@@ -16,6 +16,12 @@ export interface IReleaseNote {
 
 export const RELEASE_NOTES: IReleaseNote[] = [
   {
+    version: 'v1.0.14',
+    date: '2026-12-11',
+    description:
+      'Super Admin Password Recovery: A forgotten Super Admin password can now be reset on the main (Host) PC with developer assistance, from the "Forgot Super Admin password?" link on the login screen. The reset also unlocks the account and signs out its open sessions, and is recorded in the activity log. Not available on LAN client PCs. Operator passwords are still reset by the Super Admin in the Admin Console.',
+  },
+  {
     version: 'v1.0.13',
     date: '2026-12-11',
     description:

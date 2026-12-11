@@ -38,6 +38,7 @@ import { loadDatabaseConfig, saveDatabaseConfig, IDatabaseConfig, getDatabaseCon
 import { discoverHostsOnLan, getLastDiscoveredHosts } from './lan-discovery';
 import { IpcAccessGuard } from './ipc-access-guard';
 import { getLanCredentials } from './db-bootstrap';
+import { registerDeveloperResetIpc } from './developer-reset';
 import {
   approveExportFolder,
   canOpenExportedFile,
@@ -307,6 +308,9 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
     if (!user?.isSuperAdmin) return { success: false, error: 'Only the super admin can view the LAN login.' };
     return { success: true, data: getLanCredentials() };
   });
+
+  // Developer tools: reset a Super Admin password (Host PC + developer key).
+  registerDeveloperResetIpc(ipcMain, prismaService);
 
   // ─── LAN update distribution (HOST publishes, CLIENTs pull) ──
   ipcMain.handle('update:lan-status', async () => {

@@ -46,6 +46,8 @@ import { DatabaseConfigPage } from './features/settings/DatabaseConfigPage';
 import { AdminConsolePage } from './features/admin/AdminConsolePage';
 import { AccessDeniedPage } from './components/feedback/AccessDeniedPage';
 import { InitialSetupWizard } from './components/InitialSetupWizard';
+import { DeveloperResetPage } from './features/developer/DeveloperResetPage';
+import { DeveloperShortcut } from './components/DeveloperShortcut';
 import { useAuthStore } from './state/auth-store';
 import { usePagePermissions } from './hooks/usePagePermissions';
 
@@ -132,7 +134,10 @@ const App: React.FC = () => {
       <ToastProvider>
         <InitialSetupWizard isOpen={showWizard} onComplete={() => setShowWizard(false)} />
         <HashRouter>
+          <DeveloperShortcut />
           <Routes>
+            <Route path="/developer/reset-superadmin" element={<DeveloperResetPage />} />
+
             <Route element={<GuestRoutes />}>
               <Route path="/login" element={<LoginPage />} />
             </Route>

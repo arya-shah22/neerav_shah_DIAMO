@@ -925,6 +925,26 @@ export const LoginPage: React.FC = () => {
                   {errors.password.message}
                 </span>
               )}
+              {dbConfig.role === 'HOST' && (
+                <div style={{ textAlign: 'right', marginTop: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/developer/reset-superadmin')}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      fontSize: 12,
+                      color: G.textSub,
+                      cursor: 'pointer',
+                      fontFamily: font,
+                      textDecoration: 'underline',
+                    }}
+                  >
+                    Forgot Super Admin password?
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Submit Button */}
