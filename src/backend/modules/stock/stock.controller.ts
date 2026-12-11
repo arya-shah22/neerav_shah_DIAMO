@@ -160,15 +160,16 @@ export class StockController {
   async handleImportCsv(payload: {
     companyId: number;
     qualityId: number;
+    exchangeRate?: number;
     rows: any[];
     userId?: number;
-    exchangeRate?: number;
   }): Promise<IApiResponse> {
     try {
       const result = await this.service.importCsv(
         payload.companyId,
         payload.qualityId,
         payload.rows,
+        payload.exchangeRate,
         payload.userId,
         payload.exchangeRate != null && Number(payload.exchangeRate) > 0 ? Number(payload.exchangeRate) : undefined,
       );

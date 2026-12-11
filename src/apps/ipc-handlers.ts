@@ -394,14 +394,20 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
     }
   });
 
-  ipcMain.handle('system:print-to-pdf', async (event, payload: { filename: string }) => {
+  ipcMain.handle('system:print-to-pdf', async (event, payload: {
+    filename: string;
+    pageSize?: string;
+    landscape?: boolean;
+    margins?: { top?: number; bottom?: number; left?: number; right?: number };
+    preferCSSPageSize?: boolean;
+  }) => {
     const refused = await guardDirectCall('system:print-to-pdf', event, payload);
     if (refused) return refused;
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win) return { success: false, error: 'No active window found' };
 
     const { filePath } = await dialog.showSaveDialog(win, {
-      title: 'Export Report as PDF',
+      title: 'Export Document as PDF',
       defaultPath: payload.filename,
       filters: [{ name: 'PDF Files', extensions: ['pdf'] }]
     });
@@ -412,23 +418,48 @@ export function registerIpcHandlers(ipcMain: IpcMain, nestApp: INestApplicationC
 
     try {
       const data = await event.sender.printToPDF({
-        margins: {
+        margins: payload.margins || {
           top: 0.4,
           bottom: 0.4,
           left: 0.4,
           right: 0.4
         },
-        pageSize: 'A4',
+        pageSize: (payload.pageSize as any) || 'A4',
         printBackground: true,
-        landscape: false,
+        landscape: payload.landscape ?? false,
+        preferCSSPageSize: payload.preferCSSPageSize ?? true,
       });
 
       const fs = require('fs');
       fs.writeFileSync(filePath, data);
-      return { success: true };
+      return { success: true, filePath };
     } catch (err: any) {
       return { success: false, error: err.message || 'Failed to generate PDF' };
     }
+  });
+
+  ipcMain.handle('system:print-document', async (event, payload?: { pageSize?: string; landscape?: boolean; silent?: boolean }) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win) return { success: false, error: 'No active window found' };
+
+    return new Promise((resolve) => {
+      win.webContents.print(
+        {
+          silent: payload?.silent ?? false,
+          printBackground: true,
+          pageSize: (payload?.pageSize as any) || 'A4',
+          landscape: payload?.landscape ?? false,
+          margins: { marginType: 'none' },
+        },
+        (success, failureReason) => {
+          if (!success && failureReason !== 'cancelled') {
+            resolve({ success: false, error: failureReason });
+          } else {
+            resolve({ success, cancelled: failureReason === 'cancelled' });
+          }
+        }
+      );
+    });
   });
 
   // Stock export (DIAMO / RapNet / VDB / Nivoda): proper Save dialog with the real

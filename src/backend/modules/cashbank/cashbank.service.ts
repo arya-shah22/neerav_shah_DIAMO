@@ -66,6 +66,7 @@ export class CashBankService {
     return account;
   }
 
+
   /**
    * List recent Cash & Bank vouchers
    */
@@ -163,6 +164,7 @@ export class CashBankService {
 
     const jobVouchers = await this.prisma.jobVoucher.findMany({
       where: whereCondition,
+      include: { additionalCharges: true },
       orderBy: { voucherDate: 'asc' },
     });
 
@@ -170,21 +172,55 @@ export class CashBankService {
     for (const jv of jobVouchers) {
       const voucherNum = jv.voucherNumber || jv.billNumber;
 
-      const settlements = await this.prisma.cashBankVoucher.findMany({
+      // Check if an OutstandingBill exists for this job voucher
+      const ob = await this.prisma.outstandingBill.findFirst({
         where: {
           companyId,
-          partyId,
-          referenceBillNo: voucherNum,
-          isDeleted: false,
+          sourceVoucherId: jv.id,
+          sourceVoucherType: isReceipt ? 'JOB_INCOME' : 'JOB_EXPENSE',
         },
       });
 
-      const totalPaid = settlements.reduce((sum, s) => sum + Number(s.amount), 0);
-      const originalAmount = isReceipt
-        ? Number(jv.netAmount || jv.totalAmount)
-        : Number(jv.contractorExpenseTotal);
+      let originalAmount = 0;
+      let totalPaid = 0;
+      let outstandingAmount = 0;
 
-      const outstandingAmount = Math.max(0, originalAmount - totalPaid);
+      if (ob) {
+        originalAmount = Number(ob.originalAmount);
+        totalPaid = Number(ob.allocatedAmount || 0);
+        outstandingAmount = Number(ob.outstandingAmount);
+      } else {
+        const settlements = await this.prisma.cashBankVoucher.findMany({
+          where: {
+            companyId,
+            partyId,
+            OR: [
+              { referenceBillNo: voucherNum },
+              { referenceBillNo: `JW-EXP-${voucherNum}` },
+            ],
+            isDeleted: false,
+          },
+        });
+        totalPaid = settlements.reduce((sum, s) => sum + Number(s.amount), 0);
+
+        if (isReceipt) {
+          originalAmount = Number(jv.netAmount || jv.totalAmount);
+        } else {
+          // Vendor side: base + additional charges + vendor GST
+          const baseContractor = (Number(jv.inwardRoughCarats || 0) * Number(jv.contractorExpenseRate || 0)) || Number(jv.contractorExpenseTotal);
+          const vendorExtras = ((jv as any).additionalCharges || []).filter((c: any) => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH');
+          const addlVendorTotal = vendorExtras.reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+          let addlVendorGst = 0;
+          for (const c of vendorExtras) {
+            if (c.applyGst !== false) {
+              const r = Number(c.gstPct ?? jv.gstRate ?? 0);
+              if (r > 0) addlVendorGst += (Number(c.amount || 0) * r) / 100;
+            }
+          }
+          originalAmount = Math.round(baseContractor + addlVendorTotal + addlVendorGst);
+        }
+        outstandingAmount = Math.max(0, originalAmount - totalPaid);
+      }
 
       if (outstandingAmount > 0) {
         list.push({
@@ -454,6 +490,15 @@ export class CashBankService {
     const adjustedNoteAmount = data.adjustedNoteAmount ? round2(Number(data.adjustedNoteAmount)) : 0;
     const isCreditAdjustment = data.isCreditAdjustment === true;
 
+    // TDS deduction parameters (e.g., Sec 194C / 194Q / 194H / 194J)
+    const tdsApplicable = data.tdsApplicable === true || Boolean(data.tdsSection && Number(data.tdsAmount) > 0);
+    const tdsSection = data.tdsSection ? String(data.tdsSection).trim() : null;
+    const tdsRate = data.tdsRate !== undefined && data.tdsRate !== null ? Number(data.tdsRate) : null;
+    const tdsAmount = tdsApplicable && data.tdsAmount !== undefined && data.tdsAmount !== null ? Number(data.tdsAmount) : 0;
+    const grossSettlementAmount = data.grossSettlementAmount !== undefined && data.grossSettlementAmount !== null
+      ? Number(data.grossSettlementAmount)
+      : (tdsAmount > 0 ? amount + tdsAmount : null);
+
     if (!partyId || !cashBankAccountId) {
       throw new BadRequestException('Party account and Cash/Bank ledger must be selected');
     }
@@ -518,8 +563,10 @@ export class CashBankService {
 
     // FX-01: the party is settled at the bill's rate; the difference to the rate
     // actually received/paid goes to the Forex Gain/Loss ledger.
-    const partyAmountInr = billRate !== null ? round2(amount * billRate) : amountAlt;
-    const forexDiff = round2(amountAlt - partyAmountInr);
+    // TDS deducted by the payer is settled against the party along with the cash.
+    const glTds = round2(tdsAmount * exchangeRate);
+    const partyAmountInr = billRate !== null ? round2((amount + tdsAmount) * billRate) : round2(amountAlt + glTds);
+    const forexDiff = round2(amountAlt + glTds - partyAmountInr);
     const forexLedgerId = Math.abs(forexDiff) >= 0.01
       ? await getOrCreateDefaultAccount(this.prisma, companyId, FOREX_GAIN_LOSS_LEDGER.name, FOREX_GAIN_LOSS_LEDGER.group)
       : null;
@@ -546,11 +593,15 @@ export class CashBankService {
       if (adjustedNoteAmount > 0) {
         parsedNarration.push(`Applied Notes adjustment: ₹${adjustedNoteAmount} (${isCreditAdjustment ? 'Credit' : 'Debit'} Note Offset)`);
       }
+      if (tdsAmount > 0) {
+        parsedNarration.push(`Deducted TDS Sec ${tdsSection || '194C'}${tdsRate ? ` @ ${tdsRate}%` : ''}: ₹${tdsAmount}`);
+      }
 
       // Gross amount settled against the bill: cash + credit offset, or cash − debit addition
+      const baseSettlement = round2(grossSettlementAmount || (amount + tdsAmount));
       const totalSettlementApplied = round2(isCreditAdjustment
-        ? amount + adjustedNoteAmount
-        : amount - adjustedNoteAmount);
+        ? baseSettlement + adjustedNoteAmount
+        : baseSettlement - adjustedNoteAmount);
 
       // Update source invoice outstanding amount (if linked)
       let billSettled = 0;
@@ -625,7 +676,7 @@ export class CashBankService {
           status: VoucherStatus.POSTED,
           partyId,
           cashBankAccountId,
-          amount, // This is the net cash physically paid / collected
+          amount, // Net cash physically paid / collected
           narration: JSON.stringify(parsedNarration),
           referenceBillNo,
           transactionCurrency,
@@ -636,6 +687,11 @@ export class CashBankService {
           chequeDate,
           utrNumber,
           transactionRef,
+          tdsApplicable,
+          tdsSection,
+          tdsRate,
+          tdsAmount,
+          grossSettlementAmount,
         }
       });
 
@@ -719,7 +775,29 @@ export class CashBankService {
         }
       });
 
-      // 2. Party ledger (at the bill's rate when settling a USD bill)
+      // 1b. TDS deducted by the payer (cash is net of TDS; party is settled gross)
+      if (tdsAmount > 0) {
+        const tdsLedgerName = `TDS Payable - Sec ${tdsSection || '194C'}`;
+        const tdsLedgerId = await getOrCreateDefaultAccount(tx as any, companyId, tdsLedgerName, 'Duties & Taxes', 'LIABILITY');
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: tdsLedgerId,
+            voucherDate,
+            debitCreditType: isPurchase ? DebitCreditType.CREDIT : DebitCreditType.DEBIT,
+            amount: glTds,
+            originalCurrency: transactionCurrency || 'INR',
+            originalAmount: tdsAmount,
+            exchangeRate: exchangeRate || 1.0,
+            sourceVoucherType: vType,
+            sourceVoucherId: voucher.id,
+            sourceBillNumber: voucherNumber,
+            narration: `TDS deducted under Sec ${tdsSection || '194C'}${tdsRate ? ` @ ${tdsRate}%` : ''} on ${voucherNumber}`,
+          }
+        });
+      }
+
+      // 2. Party ledger (gross of TDS; at the bill's rate when settling a USD bill)
       await tx.generalLedgerEntry.create({
         data: {
           companyId,
@@ -728,14 +806,14 @@ export class CashBankService {
           debitCreditType: isReceipt ? DebitCreditType.CREDIT : DebitCreditType.DEBIT,
           amount: partyAmountInr,
           originalCurrency: transactionCurrency,
-          originalAmount: amount,
+          originalAmount: round2(amount + tdsAmount),
           exchangeRate: billRate ?? exchangeRate,
           sourceVoucherType: vType,
           sourceVoucherId: voucher.id,
           sourceBillNumber: voucherNumber,
           narration: adjustedNoteAmount > 0
             ? `${transactionType} party posting ${voucherNumber} (note offset ₹${adjustedNoteAmount} knocked off bill-wise)`
-            : `${transactionType} party posting ${voucherNumber}`,
+            : `${transactionType} party posting ${voucherNumber}${tdsAmount > 0 ? ` (TDS deducted ₹${tdsAmount})` : ""}`,
         }
       });
 
@@ -820,9 +898,10 @@ export class CashBankService {
     return this.prisma.$transaction(async (tx) => {
       // Revert source invoice outstanding amount (if linked)
       if (referenceBillNo) {
+        const baseSettlement = Number(voucher.grossSettlementAmount) || (amount + Number(voucher.tdsAmount || 0));
         const totalSettlementApplied = loggedBillSettlement ?? round2(isCreditAdjustment
-          ? amount + adjustedNoteAmount
-          : amount - adjustedNoteAmount);
+          ? baseSettlement + adjustedNoteAmount
+          : baseSettlement - adjustedNoteAmount);
 
         if (isPurchase) {
           const inv = await tx.purchaseInvoice.findFirst({

@@ -96,7 +96,14 @@ export const InvoiceViewPage: React.FC<ViewPageProps> = ({ type }) => {
   const storedIgst = Number(invoice.totalIgst) || 0;
   const storedRoundOff = Number(invoice.roundOff) || 0;
   const storedNet = Number(invoice.netAmount) || 0;
-  const storedTaxable = round2(storedNet - storedCgst - storedSgst - storedIgst - storedRoundOff);
+  const storedTds = Number(invoice.totalTds) || 0;
+  const storedTcs = Number(invoice.totalTcs) || 0;
+  const storedTaxable = round2(storedNet - storedCgst - storedSgst - storedIgst - storedRoundOff + storedTds - storedTcs);
+  const uniqueGstRates = Array.from(
+    new Set((invoice.items || []).map((it: any) => Number(it.gstPct || 0)).filter((r: number) => r > 0)),
+  ) as number[];
+  const gstLabel = uniqueGstRates.length === 1 ? `${uniqueGstRates[0]}%` : uniqueGstRates.length > 1 ? 'Mixed' : '';
+  const halfGstLabel = uniqueGstRates.length === 1 ? `${Math.round((uniqueGstRates[0] / 2) * 100) / 100}%` : uniqueGstRates.length > 1 ? 'Mixed' : '';
   const breakdown = computeInvoiceTotals(
     (invoice.items || []).map((it) => ({
       carats: it.carats,
@@ -296,17 +303,29 @@ export const InvoiceViewPage: React.FC<ViewPageProps> = ({ type }) => {
             <span style={{ fontWeight: 600 }}>{money(storedTaxable)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
-            <span>CGST:</span>
+            <span>CGST{halfGstLabel ? ` (${halfGstLabel})` : ''}:</span>
             <span>{money(storedCgst)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px' }}>
-            <span>SGST:</span>
+            <span>SGST{halfGstLabel ? ` (${halfGstLabel})` : ''}:</span>
             <span>{money(storedSgst)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
-            <span>IGST:</span>
+            <span>IGST{gstLabel ? ` (${gstLabel})` : ''}:</span>
             <span>{money(storedIgst)}</span>
           </div>
+          {Number(invoice.totalTds || 0) > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-danger)' }}>
+              <span>Less: TDS (Sec {invoice.tdsSection || '194Q'}{invoice.tdsRate ? ` @ ${invoice.tdsRate}%` : ''}):</span>
+              <span style={{ fontWeight: 600 }}>-{money(invoice.totalTds)}</span>
+            </div>
+          )}
+          {Number(invoice.totalTcs || 0) > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-success)' }}>
+              <span>Add: TCS (Sec {invoice.tcsSection || '206C(1H)'}{invoice.tcsRate ? ` @ ${invoice.tcsRate}%` : ''}):</span>
+              <span style={{ fontWeight: 600 }}>+{money(invoice.totalTcs)}</span>
+            </div>
+          )}
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-text-secondary)' }}>
             <span>Round Off:</span>
             <span>{storedRoundOff >= 0 ? '+' : ''}{money(storedRoundOff)}</span>

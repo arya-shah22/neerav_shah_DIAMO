@@ -144,6 +144,12 @@ export const invoiceSchema = z.object({
   narration: z.string().optional().or(z.literal('')),
   transactionCurrency: z.enum(['USD', 'INR']).default('INR'),
   exchangeRate: z.number().positive().default(1),
+  tdsApplicable: z.boolean().optional().default(false),
+  tdsSection: z.string().optional().default('194Q'),
+  tdsRate: z.preprocess((val) => (val === '' || val === null || val === undefined || (typeof val === 'number' && Number.isNaN(val)) ? 0 : Number(val)), z.number().min(0).max(100).optional().default(0)),
+  tcsApplicable: z.boolean().optional().default(false),
+  tcsSection: z.string().optional().default('206C(1H)'),
+  tcsRate: z.preprocess((val) => (val === '' || val === null || val === undefined || (typeof val === 'number' && Number.isNaN(val)) ? 0 : Number(val)), z.number().min(0).max(100).optional().default(0)),
   items: z.array(invoiceItemSchema).min(1, 'At least one item must be added'),
   extraCharges: z.array(extraChargeSchema).optional().default([]),
 });

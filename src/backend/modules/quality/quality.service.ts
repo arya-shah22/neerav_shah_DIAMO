@@ -49,12 +49,28 @@ export class QualityService {
       create: { hsnCode: JOB_WORK_SAC.code, description: JOB_WORK_SAC.description, gstPct: JOB_WORK_SAC.gstPct },
     }).catch(() => {});
 
-    for (const s of JOB_WORK_SERVICE_QUALITIES) {
-      const existing = await this.prisma.quality.findFirst({
-        where: { companyId, qualityName: s.name, isDeleted: false }
-      });
-      if (!existing) {
+    // Only auto-seed default service qualities if the company has zero
+    // non-deleted qualities AND no existing rows with the same names.
+    const activeCount = await this.prisma.quality.count({
+      where: { companyId, isDeleted: false },
+    });
+    if (activeCount === 0) {
+      for (const s of JOB_WORK_SERVICE_QUALITIES) {
         try {
+          // Check if a row with this name already exists (including soft-deleted)
+          const existing = await this.prisma.quality.findFirst({
+            where: { companyId, qualityName: s.name },
+          });
+          if (existing) {
+            // If it was soft-deleted, restore it
+            if (existing.isDeleted) {
+              await this.prisma.quality.update({
+                where: { id: existing.id },
+                data: { isDeleted: false, status: AccountStatus.ACTIVE },
+              });
+            }
+            continue;
+          }
           await this.prisma.$transaction(async (tx) => {
             const q = await tx.quality.create({
               data: {
@@ -75,22 +91,29 @@ export class QualityService {
               }
             });
           });
-        } catch (e) {
-          // Ignore unique constraint issues if another thread creates it concurrently
+        } catch {
+          // Ignore any remaining edge cases
         }
-      } else if (existing.isService && existing.hsnNumber === LEGACY_JOB_WORK_SAC) {
-        // Correct the earlier seed (SAC 9986 @ 18%). The 1.5% rate is added as a
-        // new history entry from today, so invoices already issued keep the rate
-        // they were billed at.
-        try {
-          await this.prisma.$transaction(async (tx) => {
-            await tx.quality.update({ where: { id: existing.id }, data: { hsnNumber: s.hsn } });
-            await tx.qualityGstHistory.create({
-              data: { qualityId: existing.id, applyDate: new Date(), gstPct: s.gstPct, cessPct: 0, remarks: `SAC corrected ${LEGACY_JOB_WORK_SAC} -> ${s.hsn}` },
+      }
+    } else {
+      for (const s of JOB_WORK_SERVICE_QUALITIES) {
+        const existing = await this.prisma.quality.findFirst({
+          where: { companyId, qualityName: s.name, isDeleted: false },
+        });
+        if (existing && existing.isService && existing.hsnNumber === LEGACY_JOB_WORK_SAC) {
+          // Correct the earlier seed (SAC 9986 @ 18%). The 1.5% rate is added as a
+          // new history entry from today, so invoices already issued keep the rate
+          // they were billed at.
+          try {
+            await this.prisma.$transaction(async (tx) => {
+              await tx.quality.update({ where: { id: existing.id }, data: { hsnNumber: s.hsn } });
+              await tx.qualityGstHistory.create({
+                data: { qualityId: existing.id, applyDate: new Date(), gstPct: s.gstPct, cessPct: 0, remarks: `SAC corrected ${LEGACY_JOB_WORK_SAC} -> ${s.hsn}` },
+              });
             });
-          });
-        } catch (e) {
-          // Another request may have corrected it concurrently
+          } catch {
+            // Another request may have corrected it concurrently
+          }
         }
       }
     }
@@ -423,14 +446,23 @@ export class QualityService {
         await tx.stockPacket.deleteMany({ where: { id: { in: packetIds } } });
       }
 
-      // 2. Delete quality conversions
+      // Ensure all packets of this quality are removed
+      await tx.stockPacket.deleteMany({ where: { qualityId: id } });
+
+      // 2. Remove transaction line items directly referencing this quality
+      await tx.saleInvoiceItem.deleteMany({ where: { qualityId: id } });
+      await tx.purchaseInvoiceItem.deleteMany({ where: { qualityId: id } });
+      await tx.challanItem.deleteMany({ where: { qualityId: id } });
+      await tx.jobVoucherItem.deleteMany({ where: { qualityId: id } });
+
+      // 3. Delete quality conversions
       await tx.stockConversionOutput.deleteMany({ where: { outputQualityId: id } });
       await tx.stockConversion.deleteMany({ where: { sourceQualityId: id } });
 
-      // 3. Delete quality GST history
+      // 4. Delete quality GST history
       await tx.qualityGstHistory.deleteMany({ where: { qualityId: id } });
 
-      // 4. Delete the quality record
+      // 5. Delete the quality record
       return tx.quality.delete({ where: { id } });
     });
   }

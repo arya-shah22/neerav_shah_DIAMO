@@ -220,10 +220,28 @@ export class GstReportService {
           status: 'POSTED',
           voucherDate: { gte: startDate, lte: endDate },
         },
-        include: { party: true },
+        include: { party: true, additionalCharges: true },
         orderBy: [{ voucherDate: 'asc' }, { id: 'asc' }],
       });
       for (const jv of jobs) docs.push(this.normaliseJob(jv, ctx.stateCode));
+      docs.sort((a, b) => dateKey(a.date).localeCompare(dateKey(b.date)));
+    } else {
+      // GST charged by the subcontractor on job-work extra charges is input tax credit.
+      const jobs: any[] = await (this.prisma as any).jobVoucher.findMany({
+        where: {
+          companyId,
+          isDeleted: false,
+          status: 'POSTED',
+          voucherDate: { gte: startDate, lte: endDate },
+          additionalCharges: { some: { chargeTarget: { in: ['VENDOR', 'BOTH'] } } },
+        },
+        include: { subcontractorParty: true, additionalCharges: true },
+        orderBy: [{ voucherDate: 'asc' }, { id: 'asc' }],
+      });
+      for (const jv of jobs) {
+        const doc = this.normaliseJobVendorExtras(jv, ctx.stateCode);
+        if (doc) docs.push(doc);
+      }
       docs.sort((a, b) => dateKey(a.date).localeCompare(dateKey(b.date)));
     }
     return { ctx, docs };
@@ -237,7 +255,19 @@ export class GstReportService {
     const cgst = conv(jv.cgstAmount);
     const sgst = conv(jv.sgstAmount);
     const igst = conv(jv.igstAmount);
-    const taxable = conv(jv.totalAmount);
+    const mainRate = Number(jv.gstRate || 0);
+    // Client-side extra charges are billed on the same job-work invoice.
+    const clientExtras = (jv.additionalCharges || []).filter(
+      (c: any) => c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH',
+    );
+    const extraByRate = new Map<number, number>();
+    for (const c of clientExtras) {
+      const cRate = c.applyGst !== false ? Number(c.gstPct ?? mainRate) : 0;
+      extraByRate.set(cRate, (extraByRate.get(cRate) || 0) + (Number(c.amount) || 0));
+    }
+    const mainTaxable = conv(jv.totalAmount);
+    const extrasTaxable = r2([...extraByRate.values()].reduce((t, v) => t + conv(v), 0));
+    const taxable = r2(mainTaxable + extrasTaxable);
     const isForeign = isForeignParty(party);
     const isSez = party?.gstRegType === 'SEZ_DEVELOPER' || party?.gstRegType === 'SEZ_UNIT';
     const isExport = isForeign;
@@ -269,21 +299,116 @@ export class GstReportService {
       sgst,
       igst,
       cess: 0,
-      lines: [
-        {
+      lines: this.jobLines(mainRate, mainTaxable, Number(jv.totalCarats || 0), extraByRate, conv, { cgst, sgst, igst }),
+      referenceBillNumber: '',
+      referenceDate: null,
+    };
+  }
+
+  /**
+   * SAC 9988 lines of a job-work document: the main job line plus one line per extra-charge
+   * GST rate. The posted tax is split across the lines in proportion to each line's own tax.
+   */
+  private jobLines(
+    mainRate: number,
+    mainTaxable: number,
+    carats: number,
+    extraByRate: Map<number, number>,
+    conv: (v: any) => number,
+    posted: { cgst: number; sgst: number; igst: number },
+  ) {
+    const raw: Array<{ rate: number; taxable: number; carats: number; desc: string }> = [
+      { rate: mainRate, taxable: mainTaxable, carats, desc: 'Job work services' },
+    ];
+    for (const [rate, amount] of extraByRate) {
+      raw.push({ rate, taxable: conv(amount), carats: 0, desc: 'Job work extra charges' });
+    }
+    const weights = raw.map((l) => (l.taxable * l.rate) / 100);
+    const totalWeight = weights.reduce((t, w) => t + w, 0);
+    return raw
+      .filter((l) => l.taxable !== 0)
+      .map((l) => {
+        const share = totalWeight > 0 ? (l.taxable * l.rate) / 100 / totalWeight : 0;
+        return {
           hsn: '9988',
-          description: 'Job work services',
+          description: l.desc,
           uqc: 'OTH',
-          gstPct: Number(jv.gstRate || 0),
-          carats: Number(jv.totalCarats || 0),
+          gstPct: l.rate,
+          carats: l.carats,
+          pieces: 0,
+          taxable: l.taxable,
+          cgst: r2(posted.cgst * share),
+          sgst: r2(posted.sgst * share),
+          igst: r2(posted.igst * share),
+          cess: 0,
+        };
+      });
+  }
+
+  /** Inward-supply document for the GST a subcontractor charged on job-work extra charges. */
+  private normaliseJobVendorExtras(jv: any, companyState: string): NormDoc | null {
+    const party = jv.subcontractorParty;
+    const rate = docRate({ transactionCurrency: jv.transactionCurrency, exchangeRate: jv.exchangeRate });
+    const conv = (v: any) => r2((Number(v) || 0) * rate);
+    const mainRate = Number(jv.gstRate || 0);
+    const byRate = new Map<number, number>();
+    for (const c of jv.additionalCharges || []) {
+      if (c.chargeTarget !== 'VENDOR' && c.chargeTarget !== 'BOTH') continue;
+      const cRate = c.applyGst !== false ? Number(c.gstPct ?? mainRate) : 0;
+      byRate.set(cRate, (byRate.get(cRate) || 0) + (Number(c.amount) || 0));
+    }
+    const gstin = validGstin(party?.gstinNumber);
+    const partyState = String(party?.stateCode || '').trim() || (gstin ? gstin.substring(0, 2) : '') || companyState;
+    const isInter = !!companyState && partyState !== companyState;
+    const lines = [...byRate.entries()]
+      .map(([r, amount]) => {
+        const taxable = conv(amount);
+        const tax = r2((taxable * r) / 100);
+        const half = r2(tax / 2);
+        return {
+          hsn: '9988',
+          description: 'Job work extra charges (subcontractor)',
+          uqc: 'OTH',
+          gstPct: r,
+          carats: 0,
           pieces: 0,
           taxable,
-          cgst,
-          sgst,
-          igst,
+          cgst: isInter ? 0 : half,
+          sgst: isInter ? 0 : r2(tax - half),
+          igst: isInter ? tax : 0,
           cess: 0,
-        },
-      ],
+        };
+      })
+      .filter((l) => l.taxable !== 0);
+    const sum = (k: 'taxable' | 'cgst' | 'sgst' | 'igst') => r2(lines.reduce((t, l) => t + l[k], 0));
+    if (sum('cgst') + sum('sgst') + sum('igst') === 0) return null;
+    const taxable = sum('taxable');
+    return {
+      id: jv.id,
+      invoiceType: 'JOB_WORK',
+      docLabel: 'Job Work Charges (Subcontractor)',
+      voucherNumber: jv.voucherNumber,
+      billNumber: jv.billNumber || jv.voucherNumber,
+      date: jv.voucherDate,
+      partyId: party?.id,
+      partyName: party?.accountName || '—',
+      gstin,
+      isRegistered: !!gstin,
+      isForeign: false,
+      isExport: false,
+      isSez: false,
+      pos: partyState,
+      isInter,
+      sign: 1,
+      currency: jv.transactionCurrency || 'INR',
+      exchangeRate: rate,
+      value: r2(taxable + sum('cgst') + sum('sgst') + sum('igst')),
+      taxable,
+      cgst: sum('cgst'),
+      sgst: sum('sgst'),
+      igst: sum('igst'),
+      cess: 0,
+      lines,
       referenceBillNumber: '',
       referenceDate: null,
     };
@@ -931,7 +1056,7 @@ export class GstReportService {
 
     const normNo = (v: any) => String(v || '').replace(/\s+/g, '').toUpperCase();
     const reconciledList: any[] = [];
-    const matchedBookIds = new Set<number>();
+    const matchedBookIds = new Set<string | number>();
 
     let matchedItc = 0;
     let mismatchItc = 0;

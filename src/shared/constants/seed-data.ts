@@ -51,6 +51,8 @@ export const STATE_CODES = [
   { code: '36', name: 'Telangana' },
   { code: '37', name: 'Andhra Pradesh' },
   { code: '38', name: 'Ladakh' },
+  { code: '96', name: 'Foreign Country' },
+  { code: '97', name: 'Other Territory' },
 ];
 
 // ─── Common Diamond HSN Codes ─────────────────────────────────

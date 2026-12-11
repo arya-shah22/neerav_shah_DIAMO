@@ -9,6 +9,7 @@ import { IStockPacket } from './stock.types';
 
 export type ExportPreset = 'DIAMO' | 'RAPNET' | 'VDB' | 'NIVODA';
 export type FileType = 'CSV' | 'XLSX';
+export type ExportCurrency = 'USD' | 'INR';
 
 /**
  * Format helper for numbers / decimals. Returns a real number (rounded) so the
@@ -57,16 +58,20 @@ function consistentCost(p: IStockPacket): { perCarat: number; total: number; per
   return { perCarat, total, perCaratInr, totalInr: carats > 0 ? round2(perCaratInr * carats) : round2(total * rate) };
 }
 
-/** Marketplace asking price in USD; an INR target is converted, never relabelled as $. */
-function targetUsdPerCarat(p: IStockPacket, usdRate?: number): number | '' {
+/**
+ * Marketplace asking price per carat in the chosen export currency. A target in
+ * the other currency is converted at the packet's rate (or the fallback rate),
+ * never relabelled; no target -> blank (cost is never published as a price).
+ */
+function targetPerCarat(p: IStockPacket, currency: ExportCurrency, fallbackRate?: number): number | '' {
   if (p.targetSaleRate == null || p.targetSaleRate === ('' as any)) return '';
   const rate = Number(p.targetSaleRate);
   if (!Number.isFinite(rate)) return '';
-  if (p.targetSaleRateCurrency === 'INR') {
-    const fx = Number(p.costExchangeRate) > 1 ? Number(p.costExchangeRate) : (usdRate && usdRate > 1 ? usdRate : 0);
-    return fx > 0 ? round2(rate / fx) : '';
-  }
-  return round2(rate);
+  const src: ExportCurrency = p.targetSaleRateCurrency === 'INR' ? 'INR' : 'USD';
+  if (src === currency) return round2(rate);
+  const fx = Number(p.costExchangeRate) > 1 ? Number(p.costExchangeRate) : (fallbackRate && fallbackRate > 1 ? fallbackRate : 0);
+  if (fx <= 0) return '';
+  return round2(src === 'INR' ? rate / fx : rate * fx);
 }
 
 /** Marketplace availability text: HOLD stays HOLD, everything listed is otherwise available. */
@@ -232,21 +237,25 @@ function mapDiamoRow(p: IStockPacket): Record<string, unknown> {
 }
 
 // ── RAPNET HEADERS & MAPPINGS ─────────────────────────────────────
-const RAPNET_HEADERS = [
-  'Stock #', 'Availability', 'Shape', 'Weight', 'Color', 'Clarity', 'Price/ct $', 'Total $',
-  'Cut Grade', 'Polish', 'Symmetry', 'Fluorescence Intensity', 'Fluorescence Color', 'Measurements',
-  'Lab', 'Certificate #', 'Treatment', 'Depth %', 'Table %', 'Girdle Thin', 'Girdle Thick',
-  'Girdle %', 'Girdle Condition', 'Culet Size', 'Culet Condition', 'Crown Height', 'Crown Angle',
-  'Pavilion Depth', 'Pavilion Angle', 'Laser Inscription', 'Cert comment', 'Key to symbols',
-  'Member Comment', 'Star Length', 'Shade', 'White Inclusion', 'Black Inclusion', 'Open Inclusion',
-  'Milky', 'Fancy Color', 'Fancy Color Intensity', 'Fancy Color Overtone', 'Country', 'State', 'City',
-  'Brand', 'Seller Spec', 'Report Filename', 'Diamond Image', 'Video Link', 'Sarine Loupe',
-  'Trade Show', 'Report Issue Date', 'Report Type', 'Lab Location', 'Pair Stock #',
-  'Is Matched Pair Separable', 'Allow RapLink Feed', 'Parcel Stones', 'BGM', 'Type'
-];
+function getRapnetHeaders(currency: ExportCurrency): string[] {
+  const sym = currency === 'INR' ? '₹' : '$';
+  return [
+    'Stock #', 'Availability', 'Shape', 'Weight', 'Color', 'Clarity', `Price/ct ${sym}`, `Total ${sym}`,
+    'Cut Grade', 'Polish', 'Symmetry', 'Fluorescence Intensity', 'Fluorescence Color', 'Measurements',
+    'Lab', 'Certificate #', 'Treatment', 'Depth %', 'Table %', 'Girdle Thin', 'Girdle Thick',
+    'Girdle %', 'Girdle Condition', 'Culet Size', 'Culet Condition', 'Crown Height', 'Crown Angle',
+    'Pavilion Depth', 'Pavilion Angle', 'Laser Inscription', 'Cert comment', 'Key to symbols',
+    'Member Comment', 'Star Length', 'Shade', 'White Inclusion', 'Black Inclusion', 'Open Inclusion',
+    'Milky', 'Fancy Color', 'Fancy Color Intensity', 'Fancy Color Overtone', 'Country', 'State', 'City',
+    'Brand', 'Seller Spec', 'Report Filename', 'Diamond Image', 'Video Link', 'Sarine Loupe',
+    'Trade Show', 'Report Issue Date', 'Report Type', 'Lab Location', 'Pair Stock #',
+    'Is Matched Pair Separable', 'Allow RapLink Feed', 'Parcel Stones', 'BGM', 'Type'
+  ];
+}
 
-function mapRapnetRow(p: IStockPacket, usdRate?: number): Record<string, unknown> {
-  const priceUsd = targetUsdPerCarat(p, usdRate);
+function mapRapnetRow(p: IStockPacket, currency: ExportCurrency, fallbackRate: number): Record<string, unknown> {
+  const sym = currency === 'INR' ? '₹' : '$';
+  const priceT = targetPerCarat(p, currency, fallbackRate);
   return {
     'Stock #': fmtStr(p.stockIdNumber),
     'Availability': marketplaceAvailability(p),
@@ -254,8 +263,8 @@ function mapRapnetRow(p: IStockPacket, usdRate?: number): Record<string, unknown
     'Weight': fmtNum(p.caratWeight, 3),
     'Color': fmtStr(p.color),
     'Clarity': fmtStr(p.clarity),
-    'Price/ct $': priceUsd,
-    'Total $': priceUsd !== '' && p.caratWeight ? fmtNum(priceUsd * Number(p.caratWeight), 2) : '',
+    [`Price/ct ${sym}`]: priceT,
+    [`Total ${sym}`]: priceT !== '' && p.caratWeight ? fmtNum(priceT * Number(p.caratWeight), 2) : '',
     'Cut Grade': fmtStr(p.cut),
     'Polish': fmtStr(p.polish),
     'Symmetry': fmtStr(p.symmetry),
@@ -313,19 +322,23 @@ function mapRapnetRow(p: IStockPacket, usdRate?: number): Record<string, unknown
 }
 
 // ── VDB HEADERS & MAPPINGS ────────────────────────────────────────
-const VDB_HEADERS = [
-  'Stock Id', 'Availability', 'Shape', 'Carat', 'Color', 'Clarity', '$/ct', 'Total price',
-  'Cut', 'Pol', 'Sym', 'Certificate #', 'Measurements Length', 'Measurements Width',
-  'Measurements Depth', 'Depth%', 'Table%', 'Girdle%', 'Culet Size', 'Girdle Condition',
-  'Pavilion Depth', 'Crown Height', 'Crown Angle', 'Pavilion Angle', 'Certificate Url',
-  'Image Link', 'Video Link', 'Fluorescence Intensity', 'Fluorescence Color', 'Milky',
-  'BGM', 'Lab', 'Cert Comment', 'Laser Inscription', 'Member Comments', 'H&A', 'Country',
-  'Eye Clean', 'Table Open', 'Crown Open', 'Girdle Open', 'Type', 'Tinge', 'Luster',
-  'Black Inclusion', 'Table Inclusion', 'Growth Type', 'Treatment'
-];
+function getVdbHeaders(currency: ExportCurrency): string[] {
+  const rateHeader = currency === 'INR' ? '₹/ct' : '$/ct';
+  return [
+    'Stock Id', 'Availability', 'Shape', 'Carat', 'Color', 'Clarity', rateHeader, 'Total price',
+    'Cut', 'Pol', 'Sym', 'Certificate #', 'Measurements Length', 'Measurements Width',
+    'Measurements Depth', 'Depth%', 'Table%', 'Girdle%', 'Culet Size', 'Girdle Condition',
+    'Pavilion Depth', 'Crown Height', 'Crown Angle', 'Pavilion Angle', 'Certificate Url',
+    'Image Link', 'Video Link', 'Fluorescence Intensity', 'Fluorescence Color', 'Milky',
+    'BGM', 'Lab', 'Cert Comment', 'Laser Inscription', 'Member Comments', 'H&A', 'Country',
+    'Eye Clean', 'Table Open', 'Crown Open', 'Girdle Open', 'Type', 'Tinge', 'Luster',
+    'Black Inclusion', 'Table Inclusion', 'Growth Type', 'Treatment'
+  ];
+}
 
-function mapVdbRow(p: IStockPacket, usdRate?: number): Record<string, unknown> {
-  const priceUsd = targetUsdPerCarat(p, usdRate);
+function mapVdbRow(p: IStockPacket, currency: ExportCurrency, fallbackRate: number): Record<string, unknown> {
+  const rateHeader = currency === 'INR' ? '₹/ct' : '$/ct';
+  const priceT = targetPerCarat(p, currency, fallbackRate);
   return {
     'Stock Id': fmtStr(p.stockIdNumber),
     'Availability': marketplaceAvailability(p),
@@ -333,8 +346,8 @@ function mapVdbRow(p: IStockPacket, usdRate?: number): Record<string, unknown> {
     'Carat': fmtNum(p.caratWeight, 3),
     'Color': fmtStr(p.color),
     'Clarity': fmtStr(p.clarity),
-    '$/ct': priceUsd,
-    'Total price': priceUsd !== '' && p.caratWeight ? fmtNum(priceUsd * Number(p.caratWeight), 2) : '',
+    [rateHeader]: priceT,
+    'Total price': priceT !== '' && p.caratWeight ? fmtNum(priceT * Number(p.caratWeight), 2) : '',
     'Cut': fmtStr(p.cut),
     'Pol': fmtStr(p.polish),
     'Sym': fmtStr(p.symmetry),
@@ -379,18 +392,22 @@ function mapVdbRow(p: IStockPacket, usdRate?: number): Record<string, unknown> {
 }
 
 // ── NIVODA HEADERS & MAPPINGS ─────────────────────────────────────
-const NIVODA_HEADERS = [
-  'Stock Id', 'Availability', 'Shape', 'Carat', 'Color', 'Clarity', '$/ct', 'Total price',
-  'Cut', 'Pol', 'Sym', 'Certificate #', 'Measurements Length', 'Measurements Width',
-  'Measurements Depth', 'Depth%', 'Table%', 'Girdle%', 'Culet Size', 'Girdle Condition',
-  'Pavilion Depth', 'Crown Height', 'Crown Angle', 'Pavilion Angle', 'Certificate Url',
-  'Image', 'Weburl', 'VIDEO', 'Fluorescence Intensity', 'Fluorescence Color', 'Type',
-  'Milky', 'Eye Clean', 'Inscription', 'Lab', 'Treatment', 'Location', 'State', 'City',
-  'Cert comment', 'COP'
-];
+function getNivodaHeaders(currency: ExportCurrency): string[] {
+  const rateHeader = currency === 'INR' ? '₹/ct' : '$/ct';
+  return [
+    'Stock Id', 'Availability', 'Shape', 'Carat', 'Color', 'Clarity', rateHeader, 'Total price',
+    'Cut', 'Pol', 'Sym', 'Certificate #', 'Measurements Length', 'Measurements Width',
+    'Measurements Depth', 'Depth%', 'Table%', 'Girdle%', 'Culet Size', 'Girdle Condition',
+    'Pavilion Depth', 'Crown Height', 'Crown Angle', 'Pavilion Angle', 'Certificate Url',
+    'Image', 'Weburl', 'VIDEO', 'Fluorescence Intensity', 'Fluorescence Color', 'Type',
+    'Milky', 'Eye Clean', 'Inscription', 'Lab', 'Treatment', 'Location', 'State', 'City',
+    'Cert comment', 'COP'
+  ];
+}
 
-function mapNivodaRow(p: IStockPacket, usdRate?: number): Record<string, unknown> {
-  const priceUsd = targetUsdPerCarat(p, usdRate);
+function mapNivodaRow(p: IStockPacket, currency: ExportCurrency, fallbackRate: number): Record<string, unknown> {
+  const rateHeader = currency === 'INR' ? '₹/ct' : '$/ct';
+  const priceT = targetPerCarat(p, currency, fallbackRate);
   return {
     'Stock Id': fmtStr(p.stockIdNumber),
     'Availability': marketplaceAvailability(p),
@@ -398,8 +415,8 @@ function mapNivodaRow(p: IStockPacket, usdRate?: number): Record<string, unknown
     'Carat': fmtNum(p.caratWeight, 3),
     'Color': fmtStr(p.color),
     'Clarity': fmtStr(p.clarity),
-    '$/ct': priceUsd,
-    'Total price': priceUsd !== '' && p.caratWeight ? fmtNum(priceUsd * Number(p.caratWeight), 2) : '',
+    [rateHeader]: priceT,
+    'Total price': priceT !== '' && p.caratWeight ? fmtNum(priceT * Number(p.caratWeight), 2) : '',
     'Cut': fmtStr(p.cut),
     'Pol': fmtStr(p.polish),
     'Sym': fmtStr(p.symmetry),
@@ -485,40 +502,42 @@ export async function exportStockPackets(
   packets: IStockPacket[],
   preset: ExportPreset,
   fileType: FileType,
+  currency: ExportCurrency = 'USD',
+  fallbackRate: number = 0,
   companyName?: string,
-  usdRate?: number,
 ): Promise<number | null> {
   let headers: string[] = [];
-  let rowMapper: (p: IStockPacket, usdRate?: number) => Record<string, unknown>;
+  let rowMapper: (p: IStockPacket) => Record<string, unknown>;
   let presetName = 'DIAMO';
 
   switch (preset) {
     case 'RAPNET':
-      headers = RAPNET_HEADERS;
-      rowMapper = mapRapnetRow;
+      headers = getRapnetHeaders(currency);
+      rowMapper = (p) => mapRapnetRow(p, currency, fallbackRate);
       presetName = 'RapNet';
       break;
     case 'VDB':
-      headers = VDB_HEADERS;
-      rowMapper = mapVdbRow;
+      headers = getVdbHeaders(currency);
+      rowMapper = (p) => mapVdbRow(p, currency, fallbackRate);
       presetName = 'VDB';
       break;
     case 'NIVODA':
-      headers = NIVODA_HEADERS;
-      rowMapper = mapNivodaRow;
+      headers = getNivodaHeaders(currency);
+      rowMapper = (p) => mapNivodaRow(p, currency, fallbackRate);
       presetName = 'Nivoda';
       break;
     case 'DIAMO':
     default:
+      // DIAMO Standard keeps both the packet's own currency and INR columns.
       headers = DIAMO_HEADERS;
-      rowMapper = mapDiamoRow;
+      rowMapper = (p) => mapDiamoRow(p);
       presetName = 'DIAMO_Standard';
       break;
   }
 
   const { packets: toExport } = prepareStockExport(packets, preset);
-  const mappedRows = toExport.map((p) => rowMapper(p, usdRate));
-  const fileName = `${companyName ? companyName.replace(/[^a-zA-Z0-9]/g, '_') + '_' : ''}Stock_${presetName}_${localDateStamp()}`;
+  const mappedRows = toExport.map(rowMapper);
+  const fileName = `${companyName ? companyName.replace(/[^a-zA-Z0-9]/g, '_') + '_' : ''}Stock_${presetName}_${currency}_${localDateStamp()}`;
 
   if (fileType === 'XLSX') {
     const worksheet = XLSX.utils.json_to_sheet(mappedRows, { header: headers });

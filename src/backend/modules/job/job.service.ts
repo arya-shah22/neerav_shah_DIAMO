@@ -87,7 +87,8 @@ export class JobService {
         subcontractorParty: { select: PARTY_PRINT_SELECT },
         items: {
           include: { quality: true }
-        }
+        },
+        additionalCharges: true,
       }
     });
   }
@@ -109,7 +110,8 @@ export class JobService {
         },
         costEntries: {
           include: { stockPacket: true }
-        }
+        },
+        additionalCharges: true,
       }
     });
 
@@ -525,6 +527,10 @@ export class JobService {
         clientBilledRate,
         contractorExpenseRate,
         contractorExpenseTotal,
+        contractorTdsApplicable: Boolean(data.contractorTdsApplicable),
+        contractorTdsSection: data.contractorTdsSection || '194C',
+        contractorTdsRate: Number(data.contractorTdsRate) || 0,
+        contractorTdsAmount: Number(data.contractorTdsAmount) || 0,
         gstRate,
         transactionCurrency: transactionCurrency as any,
         exchangeRate: exchangeRate || 1,
@@ -537,58 +543,585 @@ export class JobService {
   }
 
   /**
-   * Update Stage 1 Unified Job Work Ticket
+   * Update Unified Job Work Ticket (Stage 1 or Stage 2 Completed)
+   * If the ticket is completed/posted, this automatically updates:
+   * - Job Voucher header, outward yield, taxes & round-off
+   * - Itemized Additional Charges
+   * - Balanced General Ledger entries (Re-posts Customer, Income, Taxes, Round Off, Expense & Subcontractor)
+   * - Customer & Subcontractor Payment Due (Outstanding Bills)
    */
   async updateUnifiedJobWork(companyId: number, voucherId: number, data: Record<string, any>) {
     await assertExistingVoucherOpen(this.prisma, companyId, 'job', voucherId, data.voucherDate); // FY-02
     const voucher = await this.prisma.jobVoucher.findFirst({
       where: { id: voucherId, companyId, isDeleted: false },
+      include: { party: true, subcontractorParty: true, additionalCharges: true },
     });
     if (!voucher) throw new BadRequestException('Jobwork ticket not found');
 
-    if (voucher.status === VoucherStatus.POSTED) {
-      throw new BadRequestException('Cannot edit a completed/posted jobwork ticket. Cancel it first to reverse postings.');
-    }
+    const company = await this.prisma.company.findUnique({ where: { id: companyId } });
+    if (!company) throw new BadRequestException('Company not found');
+
+    const isPosted = voucher.status === VoucherStatus.POSTED;
 
     const partyId = Number(data.partyId || data.customerId || voucher.partyId);
-    const subcontractorPartyId = Number(data.subcontractorPartyId || data.subcontractorId || voucher.subcontractorPartyId);
-    const inwardRoughCarats = Number(data.inwardRoughCarats || voucher.inwardRoughCarats);
-    const inwardPieceCount = Number(data.inwardPieceCount || voucher.inwardPieceCount);
-    const clientBilledRate = Number(data.clientBilledRate || voucher.clientBilledRate);
-    const contractorExpenseRate = Number(data.contractorExpenseRate || voucher.contractorExpenseRate);
-    const gstRate = Number(data.gstRate ?? voucher.gstRate);
+    const subcontractorPartyId = data.subcontractorPartyId !== undefined
+      ? (data.subcontractorPartyId ? Number(data.subcontractorPartyId) : null)
+      : voucher.subcontractorPartyId;
+    const voucherDate = data.voucherDate ? new Date(data.voucherDate) : voucher.voucherDate;
+    const serviceType = data.serviceType || voucher.serviceType;
+
+    const inwardRoughCarats = Number(data.inwardRoughCarats ?? voucher.inwardRoughCarats ?? 0);
+    const inwardPieceCount = Number(data.inwardPieceCount ?? voucher.inwardPieceCount ?? 1);
+    const clientBilledRate = Number(data.clientBilledRate ?? voucher.clientBilledRate ?? 0);
+    const contractorExpenseRate = Number(data.contractorExpenseRate ?? voucher.contractorExpenseRate ?? 0);
+    const gstRate = Number(data.gstRate ?? voucher.gstRate ?? 0);
 
     const transactionCurrency = (data.transactionCurrency || voucher.transactionCurrency || 'INR') as 'INR' | 'USD';
-    const exchangeRate = Number(data.exchangeRate || voucher.exchangeRate) || 0;
-    if (transactionCurrency === 'USD' && !(exchangeRate > 0)) {
+    const rawExchangeRate = Number(data.exchangeRate ?? voucher.exchangeRate) || 0;
+    if (transactionCurrency === 'USD' && !(rawExchangeRate > 0)) {
       throw new BadRequestException('Exchange rate is required for a USD job-work ticket');
     }
+    const exchangeRate = rawExchangeRate || 1;
 
     const clientBilledTotal = round2(inwardRoughCarats * clientBilledRate);
     const contractorExpenseTotal = round2(inwardRoughCarats * contractorExpenseRate);
     const totalAmountAlt = transactionCurrency === 'USD'
       ? round2(clientBilledTotal * exchangeRate)
       : (exchangeRate > 1 ? round2(clientBilledTotal / exchangeRate) : 0);
+    const narration = data.narration !== undefined ? data.narration : voucher.narration;
 
-    return this.prisma.jobVoucher.update({
-      where: { id: voucherId },
-      data: {
-        partyId,
-        subcontractorPartyId,
-        serviceType: data.serviceType || voucher.serviceType,
-        inwardRoughCarats,
-        inwardPieceCount,
-        clientBilledRate,
-        contractorExpenseRate,
-        contractorExpenseTotal,
-        gstRate,
-        transactionCurrency: transactionCurrency as any,
-        exchangeRate: exchangeRate || 1,
-        totalAmountAlt,
-        totalCarats: inwardRoughCarats,
-        totalAmount: clientBilledTotal,
-        narration: data.narration || voucher.narration,
+    // ── CASE 1: Ticket is in DRAFT / IN_PROCESS (Stage 2 not yet billed) ──
+    if (!isPosted) {
+      return this.prisma.jobVoucher.update({
+        where: { id: voucherId },
+        data: {
+          partyId,
+          subcontractorPartyId,
+          voucherDate,
+          serviceType,
+          inwardRoughCarats,
+          inwardPieceCount,
+          clientBilledRate,
+          contractorExpenseRate,
+          contractorExpenseTotal,
+          gstRate,
+          transactionCurrency: transactionCurrency as any,
+          exchangeRate,
+          totalAmountAlt,
+          totalCarats: inwardRoughCarats,
+          totalAmount: clientBilledTotal,
+          narration,
+        },
+      });
+    }
+
+    // ── CASE 2: Ticket is POSTED / COMPLETED (Full Accounting & Payment Due Sync) ──
+    const outwardPolishedCarats = Number(data.outwardPolishedCarats ?? voucher.outwardPolishedCarats ?? 0);
+    const outwardPieceCount = Number(data.outwardPieceCount ?? voucher.outwardPieceCount ?? 1);
+
+    // Parse Additional Charges
+    const additionalCosts: Array<{
+      target: 'CLIENT' | 'VENDOR' | 'BOTH';
+      amount: number | string;
+      remarks?: string;
+      applyGst?: boolean;
+      gstPct?: number | string;
+    }> = Array.isArray(data.additionalCosts)
+      ? data.additionalCosts
+      : ((voucher as any).additionalCharges || []).map((c: any) => ({
+          target: c.chargeTarget as any,
+          amount: Number(c.amount),
+          remarks: c.remarks || '',
+          applyGst: c.applyGst,
+          gstPct: Number(c.gstPct),
+        }));
+
+    const clientExtras = additionalCosts.filter(c => c.target === 'CLIENT' || c.target === 'BOTH');
+    const vendorExtras = additionalCosts.filter(c => c.target === 'VENDOR' || c.target === 'BOTH');
+
+    const additionalClientTotal = clientExtras.reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+    const additionalVendorTotal = vendorExtras.reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+
+    // GST Calculations
+    const party = await this.prisma.account.findUnique({ where: { id: partyId } });
+    // Place of supply: party's state; a party without a state code is treated as intra-state.
+    const partyState = party?.stateCode || company.stateCode;
+    const isSameState = !company.stateCode || company.stateCode === partyState;
+
+    let mainGstAmount = 0;
+    if (gstRate > 0) {
+      mainGstAmount = (clientBilledTotal * gstRate) / 100;
+    }
+
+    let additionalGstAmount = 0;
+    for (const charge of clientExtras) {
+      if (charge.applyGst !== false) {
+        const chargeGstPct = Number(charge.gstPct ?? gstRate);
+        if (chargeGstPct > 0) {
+          additionalGstAmount += (Number(charge.amount || 0) * chargeGstPct) / 100;
+        }
+      }
+    }
+
+    let additionalVendorGst = 0;
+    for (const charge of vendorExtras) {
+      if (charge.applyGst !== false) {
+        const chargeGstPct = Number(charge.gstPct ?? gstRate);
+        if (chargeGstPct > 0) {
+          additionalVendorGst += (Number(charge.amount || 0) * chargeGstPct) / 100;
+        }
+      }
+    }
+
+    const totalGstAmount = mainGstAmount + additionalGstAmount;
+    let cgst = 0;
+    let sgst = 0;
+    let igst = 0;
+
+    if (totalGstAmount > 0) {
+      if (isSameState) {
+        cgst = Math.round((totalGstAmount / 2) * 100) / 100;
+        sgst = Math.round((totalGstAmount / 2) * 100) / 100;
+      } else {
+        igst = Math.round(totalGstAmount * 100) / 100;
+      }
+    }
+
+    const adjustedClientTotal = clientBilledTotal + additionalClientTotal;
+    const rawNetClientTotal = adjustedClientTotal + cgst + sgst + igst;
+    const netClientTotal = Math.round(rawNetClientTotal);
+    const clientRoundOff = Math.round((netClientTotal - rawNetClientTotal) * 100) / 100;
+
+    const rawContractorTotal = contractorExpenseTotal + additionalVendorTotal + additionalVendorGst;
+    // Contractor TDS Calculation (Sec 194C)
+    const contractorTdsApplicable = Boolean(data.contractorTdsApplicable ?? voucher.contractorTdsApplicable ?? false);
+    const contractorTdsSection = data.contractorTdsSection || voucher.contractorTdsSection || '194C';
+    const contractorTdsRate = data.contractorTdsRate !== undefined && data.contractorTdsRate !== ''
+      ? Number(data.contractorTdsRate)
+      : (voucher.contractorTdsRate !== null && voucher.contractorTdsRate !== undefined ? Number(voucher.contractorTdsRate) : 0);
+
+    const contractorBaseTaxable = contractorExpenseTotal + additionalVendorTotal;
+    let contractorTdsAmount = 0;
+    if (contractorTdsApplicable) {
+      if (data.contractorTdsAmount !== undefined && Number(data.contractorTdsAmount) > 0) {
+        contractorTdsAmount = Math.round(Number(data.contractorTdsAmount) * 100) / 100;
+      } else if (contractorTdsRate > 0) {
+        contractorTdsAmount = Math.round(((contractorBaseTaxable * contractorTdsRate) / 100) * 100) / 100;
+      }
+    }
+
+    const netContractorPayable = Math.round(rawContractorTotal - contractorTdsAmount);
+    const vendorRoundOff = Math.round((netContractorPayable - (rawContractorTotal - contractorTdsAmount)) * 100) / 100;
+
+    // Safety checks against previously allocated payments in Cash/Bank
+    const existingCustBill = await this.prisma.outstandingBill.findFirst({
+      where: {
+        companyId,
+        sourceVoucherId: voucherId,
+        sourceVoucherType: 'JOB_INCOME' as any,
       },
+    });
+    if (existingCustBill) {
+      const allocated = Number(existingCustBill.allocatedAmount || 0);
+      if (netClientTotal < allocated) {
+        throw new BadRequestException(
+          `Cannot reduce client invoice total (${netClientTotal}) below the already received payment amount (${allocated}). Please adjust or reverse payment allocations first.`
+        );
+      }
+    }
+
+    const existingVendorBill = await this.prisma.outstandingBill.findFirst({
+      where: {
+        companyId,
+        sourceVoucherId: voucherId,
+        sourceVoucherType: 'JOB_EXPENSE' as any,
+      },
+    });
+    if (existingVendorBill) {
+      const allocated = Number(existingVendorBill.allocatedAmount || 0);
+      if (netContractorPayable < allocated) {
+        throw new BadRequestException(
+          `Cannot reduce contractor payable total (${netContractorPayable}) below the already paid amount (${allocated}). Please adjust or reverse payment allocations first.`
+        );
+      }
+    }
+
+    // Ledger accounts
+    const incomeLedgerId = await this.resolveJobLedger(companyId, 'INCOME');
+    const expenseLedgerId = await this.resolveJobLedger(companyId, 'EXPENSE');
+    const cgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'CGST Input/Output', 'Duties & Taxes');
+    const sgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'SGST Input/Output', 'Duties & Taxes');
+    const igstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'IGST Input/Output', 'Duties & Taxes');
+    const roundOffLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'Round Off', 'Indirect Expenses', 'EXPENSE');
+
+    return this.prisma.$transaction(async (tx) => {
+      // 1. Update Job Voucher Header & Details
+      const updated = await tx.jobVoucher.update({
+        where: { id: voucherId },
+        data: {
+          partyId,
+          subcontractorPartyId,
+          voucherDate,
+          serviceType,
+          inwardRoughCarats,
+          inwardPieceCount,
+          outwardPolishedCarats,
+          outwardPieceCount,
+          totalOutwardCarats: outwardPolishedCarats,
+          totalOutwardPieces: outwardPieceCount,
+          totalCarats: inwardRoughCarats,
+          clientBilledRate,
+          contractorExpenseRate,
+          contractorExpenseTotal: netContractorPayable,
+          contractorTdsApplicable,
+          contractorTdsSection,
+          contractorTdsRate,
+          contractorTdsAmount,
+          totalAmount: clientBilledTotal,
+          totalAmountAlt,
+          gstRate,
+          transactionCurrency: transactionCurrency as any,
+          exchangeRate,
+          cgstAmount: cgst,
+          sgstAmount: sgst,
+          igstAmount: igst,
+          roundOff: clientRoundOff,
+          netAmount: netClientTotal,
+          narration,
+        },
+      });
+
+      // 2. Recreate Additional Charges
+      await tx.jobAdditionalCharge.deleteMany({ where: { jobVoucherId: voucherId } });
+      if (additionalCosts.length > 0) {
+        for (const charge of additionalCosts) {
+          const amt = Number(charge.amount);
+          if (amt > 0) {
+            await tx.jobAdditionalCharge.create({
+              data: {
+                jobVoucherId: voucherId,
+                chargeTarget: charge.target,
+                amount: amt,
+                remarks: charge.remarks ? charge.remarks.trim() : null,
+                applyGst: charge.applyGst !== false,
+                gstPct: charge.applyGst !== false ? Number(charge.gstPct ?? gstRate) : 0,
+              },
+            });
+          }
+        }
+      }
+
+      // 3. Recreate 4-Way General Ledger Entries
+      await tx.generalLedgerEntry.deleteMany({
+        where: {
+          companyId,
+          sourceVoucherId: voucherId,
+          sourceVoucherType: { in: ['JOB_INCOME', 'JOB_EXPENSE'] as any[] },
+        },
+      });
+
+      const isUsd = transactionCurrency === 'USD';
+      const mult = isUsd ? exchangeRate : 1.0;
+
+      const glNetClientTotal = Math.round(netClientTotal * mult * 100) / 100;
+      const glClientTotal = Math.round(adjustedClientTotal * mult * 100) / 100;
+      const glCgst = Math.round(cgst * mult * 100) / 100;
+      const glSgst = Math.round(sgst * mult * 100) / 100;
+      const glIgst = Math.round(igst * mult * 100) / 100;
+      const glRawContractorTotal = Math.round(rawContractorTotal * mult * 100) / 100;
+
+      // A. Customer Account (Party): Debit Customer Receivable
+      await tx.generalLedgerEntry.create({
+        data: {
+          companyId,
+          accountId: partyId,
+          voucherDate,
+          debitCreditType: 'DEBIT',
+          amount: glNetClientTotal,
+          originalCurrency: transactionCurrency,
+          originalAmount: netClientTotal,
+          exchangeRate,
+          sourceVoucherType: 'JOB_INCOME' as any,
+          sourceVoucherId: voucher.id,
+          sourceBillNumber: voucher.billNumber,
+          narration: `Jobwork Customer Invoice ${voucher.billNumber}${additionalClientTotal > 0 ? ` (incl. extra charges ₹${additionalClientTotal})` : ''}`,
+        },
+      });
+
+      // B. Job Work Income Account: Credit Operating Revenue
+      await tx.generalLedgerEntry.create({
+        data: {
+          companyId,
+          accountId: incomeLedgerId,
+          voucherDate,
+          debitCreditType: 'CREDIT',
+          amount: glClientTotal,
+          originalCurrency: transactionCurrency,
+          originalAmount: adjustedClientTotal,
+          exchangeRate,
+          sourceVoucherType: 'JOB_INCOME' as any,
+          sourceVoucherId: voucher.id,
+          sourceBillNumber: voucher.billNumber,
+          narration: `Jobwork Revenue Billed for ${voucher.billNumber}${additionalClientTotal > 0 ? ` (incl. extra charges ₹${additionalClientTotal})` : ''}`,
+        },
+      });
+
+      // GST Output Postings
+      if (cgst > 0) {
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: cgstLedgerId,
+            voucherDate,
+            debitCreditType: 'CREDIT',
+            amount: glCgst,
+            originalCurrency: transactionCurrency,
+            originalAmount: cgst,
+            exchangeRate,
+            sourceVoucherType: 'JOB_INCOME' as any,
+            sourceVoucherId: voucher.id,
+            sourceBillNumber: voucher.billNumber,
+            narration: `CGST Output for ${voucher.billNumber}`,
+          },
+        });
+      }
+      if (sgst > 0) {
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: sgstLedgerId,
+            voucherDate,
+            debitCreditType: 'CREDIT',
+            amount: glSgst,
+            originalCurrency: transactionCurrency,
+            originalAmount: sgst,
+            exchangeRate,
+            sourceVoucherType: 'JOB_INCOME' as any,
+            sourceVoucherId: voucher.id,
+            sourceBillNumber: voucher.billNumber,
+            narration: `SGST Output for ${voucher.billNumber}`,
+          },
+        });
+      }
+      if (igst > 0) {
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: igstLedgerId,
+            voucherDate,
+            debitCreditType: 'CREDIT',
+            amount: glIgst,
+            originalCurrency: transactionCurrency,
+            originalAmount: igst,
+            exchangeRate,
+            sourceVoucherType: 'JOB_INCOME' as any,
+            sourceVoucherId: voucher.id,
+            sourceBillNumber: voucher.billNumber,
+            narration: `IGST Output for ${voucher.billNumber}`,
+          },
+        });
+      }
+
+      // Client Round Off Posting
+      if (Math.abs(clientRoundOff) > 0.001) {
+        const glRoundOff = Math.round(clientRoundOff * mult * 100) / 100;
+        const roundOffDc = clientRoundOff < 0 ? 'DEBIT' : 'CREDIT';
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: roundOffLedgerId,
+            voucherDate,
+            debitCreditType: roundOffDc,
+            amount: Math.abs(glRoundOff),
+            originalCurrency: transactionCurrency,
+            originalAmount: Math.abs(clientRoundOff),
+            exchangeRate,
+            sourceVoucherType: 'JOB_INCOME' as any,
+            sourceVoucherId: voucher.id,
+            sourceBillNumber: voucher.billNumber,
+            narration: `Round Off for ${voucher.billNumber}`,
+          },
+        });
+      }
+
+      // C. Job Work Expense Account: Debit Operating Expense
+      await tx.generalLedgerEntry.create({
+        data: {
+          companyId,
+          accountId: expenseLedgerId,
+          voucherDate,
+          debitCreditType: 'DEBIT',
+          amount: glRawContractorTotal,
+          originalCurrency: transactionCurrency,
+          originalAmount: rawContractorTotal,
+          exchangeRate,
+          sourceVoucherType: 'JOB_EXPENSE' as any,
+          sourceVoucherId: voucher.id,
+          sourceBillNumber: voucher.billNumber,
+          narration: `Jobwork Contractor Cost for ${voucher.billNumber}${additionalVendorTotal > 0 ? ` (incl. extra charges ₹${additionalVendorTotal})` : ''}`,
+        },
+      });
+
+      // D. Subcontractor Account: Credit Subcontractor Payable (net of TDS)
+      if (subcontractorPartyId) {
+        const glNetContractorPayable = Math.round(netContractorPayable * mult * 100) / 100;
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: subcontractorPartyId,
+            voucherDate,
+            debitCreditType: 'CREDIT',
+            amount: glNetContractorPayable,
+            originalCurrency: transactionCurrency,
+            originalAmount: netContractorPayable,
+            exchangeRate,
+            sourceVoucherType: 'JOB_EXPENSE' as any,
+            sourceVoucherId: voucher.id,
+            sourceBillNumber: voucher.billNumber,
+            narration: `Jobwork Contractor Payable for ${voucher.billNumber}${contractorTdsAmount > 0 ? ` (net of TDS ₹${contractorTdsAmount})` : ''}`,
+          },
+        });
+
+        // E. TDS Payable - Sec 194C
+        if (contractorTdsAmount > 0) {
+          const tdsAccountName = `TDS Payable - Sec ${contractorTdsSection}`;
+          const tdsLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, tdsAccountName, 'Duties & Taxes', 'LIABILITY');
+          const glTds = Math.round(contractorTdsAmount * mult * 100) / 100;
+          await tx.generalLedgerEntry.create({
+            data: {
+              companyId,
+              accountId: tdsLedgerId,
+              voucherDate,
+              debitCreditType: 'CREDIT',
+              amount: glTds,
+              originalCurrency: transactionCurrency,
+              originalAmount: contractorTdsAmount,
+              exchangeRate,
+              sourceVoucherType: 'JOB_EXPENSE' as any,
+              sourceVoucherId: voucher.id,
+              sourceBillNumber: voucher.billNumber,
+              narration: `TDS Sec ${contractorTdsSection} on Jobwork for ${voucher.billNumber}`,
+            },
+          });
+        }
+
+        // Vendor Round Off Posting
+        if (Math.abs(vendorRoundOff) > 0.001) {
+          const glVendorRoundOff = Math.round(vendorRoundOff * mult * 100) / 100;
+          const roundOffDc = vendorRoundOff < 0 ? 'CREDIT' : 'DEBIT';
+          await tx.generalLedgerEntry.create({
+            data: {
+              companyId,
+              accountId: roundOffLedgerId,
+              voucherDate,
+              debitCreditType: roundOffDc,
+              amount: Math.abs(glVendorRoundOff),
+              originalCurrency: transactionCurrency,
+              originalAmount: Math.abs(vendorRoundOff),
+              exchangeRate,
+              sourceVoucherType: 'JOB_EXPENSE' as any,
+              sourceVoucherId: voucher.id,
+              sourceBillNumber: voucher.billNumber,
+              narration: `Round Off for Contractor ${voucher.billNumber}`,
+            },
+          });
+        }
+      }
+
+      // 4. Update Outstanding Bills (Payment Due)
+      // Customer Receivable Bill
+      if (existingCustBill) {
+        const allocated = Number(existingCustBill.allocatedAmount || 0);
+        const newOutstanding = Math.max(0, netClientTotal - allocated);
+        const newStatus = (allocated === 0 || newOutstanding === netClientTotal)
+          ? 'UNPAID'
+          : (newOutstanding <= 0 ? 'PAID' : 'PARTIAL');
+
+        await tx.outstandingBill.update({
+          where: { id: existingCustBill.id },
+          data: {
+            accountId: partyId,
+            billDate: voucherDate,
+            dueDate: new Date(voucherDate.getTime() + 30 * 24 * 60 * 60 * 1000),
+            originalAmount: netClientTotal,
+            outstandingAmount: newOutstanding,
+            status: newStatus as any,
+            transactionCurrency: transactionCurrency as any,
+            exchangeRate,
+            originalAmountAlt: transactionCurrency === 'USD' ? netClientTotal * exchangeRate : netClientTotal / (exchangeRate || 1),
+          },
+        });
+      } else {
+        await tx.outstandingBill.create({
+          data: {
+            companyId,
+            accountId: partyId,
+            billNumber: voucher.billNumber,
+            billDate: voucherDate,
+            dueDate: new Date(voucherDate.getTime() + 30 * 24 * 60 * 60 * 1000),
+            billType: 'DEBIT',
+            originalAmount: netClientTotal,
+            allocatedAmount: 0,
+            outstandingAmount: netClientTotal,
+            status: 'UNPAID',
+            sourceVoucherType: 'JOB_INCOME' as any,
+            sourceVoucherId: voucher.id,
+            transactionCurrency: transactionCurrency as any,
+            exchangeRate,
+            originalAmountAlt: transactionCurrency === 'USD' ? netClientTotal * exchangeRate : netClientTotal / (exchangeRate || 1),
+          },
+        });
+      }
+
+      // Subcontractor Payable Bill
+      if (subcontractorPartyId) {
+        if (existingVendorBill) {
+          const allocated = Number(existingVendorBill.allocatedAmount || 0);
+          const newOutstanding = Math.max(0, netContractorPayable - allocated);
+          const newStatus = (allocated === 0 || newOutstanding === netContractorPayable)
+            ? 'UNPAID'
+            : (newOutstanding <= 0 ? 'PAID' : 'PARTIAL');
+
+          await tx.outstandingBill.update({
+            where: { id: existingVendorBill.id },
+            data: {
+              accountId: subcontractorPartyId,
+              billDate: voucherDate,
+              dueDate: new Date(voucherDate.getTime() + 30 * 24 * 60 * 60 * 1000),
+              originalAmount: netContractorPayable,
+              outstandingAmount: newOutstanding,
+              status: newStatus as any,
+              transactionCurrency: transactionCurrency as any,
+              exchangeRate,
+              originalAmountAlt: transactionCurrency === 'USD' ? netContractorPayable * exchangeRate : netContractorPayable / (exchangeRate || 1),
+            },
+          });
+        } else {
+          await tx.outstandingBill.create({
+            data: {
+              companyId,
+              accountId: subcontractorPartyId,
+              billNumber: `JW-EXP-${voucher.billNumber}`,
+              billDate: voucherDate,
+              dueDate: new Date(voucherDate.getTime() + 30 * 24 * 60 * 60 * 1000),
+              billType: 'CREDIT',
+              originalAmount: netContractorPayable,
+              allocatedAmount: 0,
+              outstandingAmount: netContractorPayable,
+              status: 'UNPAID',
+              sourceVoucherType: 'JOB_EXPENSE' as any,
+              sourceVoucherId: voucher.id,
+              transactionCurrency: transactionCurrency as any,
+              exchangeRate,
+              originalAmountAlt: transactionCurrency === 'USD' ? netContractorPayable * exchangeRate : netContractorPayable / (exchangeRate || 1),
+            },
+          });
+        }
+      } else if (existingVendorBill) {
+        await tx.outstandingBill.delete({ where: { id: existingVendorBill.id } });
+      }
+
+      return updated;
     });
   }
 
@@ -619,33 +1152,103 @@ export class JobService {
     const cumulativeOutwardPieces = Number(voucher.totalOutwardPieces || 0) + outwardPieceCount;
     const isFullyCompleted = !isPartial || cumulativeOutwardCarats >= Number(voucher.inwardRoughCarats);
 
-    const clientTotal = Number(voucher.totalAmount) || Number(voucher.inwardRoughCarats) * Number(voucher.clientBilledRate);
-    const contractorTotal = Number(voucher.contractorExpenseTotal) || Number(voucher.inwardRoughCarats) * Number(voucher.contractorExpenseRate);
+    const clientTotal = (Number(voucher.inwardRoughCarats) * Number(voucher.clientBilledRate)) || Number(voucher.totalAmount);
+    const contractorTotal = (Number(voucher.inwardRoughCarats) * Number(voucher.contractorExpenseRate)) || Number(voucher.contractorExpenseTotal);
+
+    // Additional Costs: Array of { target: 'CLIENT' | 'VENDOR' | 'BOTH', amount, remarks, applyGst, gstPct }
+    const additionalCosts: Array<{
+      target: 'CLIENT' | 'VENDOR' | 'BOTH';
+      amount: number | string;
+      remarks?: string;
+      applyGst?: boolean;
+      gstPct?: number | string;
+    }> = Array.isArray(data.additionalCosts) ? data.additionalCosts : [];
+
+    const clientExtras = additionalCosts.filter(c => c.target === 'CLIENT' || c.target === 'BOTH');
+    const vendorExtras = additionalCosts.filter(c => c.target === 'VENDOR' || c.target === 'BOTH');
+
+    const additionalClientTotal = clientExtras.reduce((s, c) => s + Number(c.amount || 0), 0);
+    const additionalVendorTotal = vendorExtras.reduce((s, c) => s + Number(c.amount || 0), 0);
 
     // Multi-currency calculation
     const currency = voucher.transactionCurrency || 'INR';
     const exRate = Number(voucher.exchangeRate) || 1.0;
 
     // GST Calculation
+    // Primary voucher GST applies ONLY to clientTotal (main price)
     const gstPct = Number(voucher.gstRate || data.gstRate || 0);
+    // Place of supply: party's state; a party without a state code is treated as intra-state.
+    const partyState = voucher.party?.stateCode || company.stateCode;
+    const isSameState = !company.stateCode || company.stateCode === partyState;
+
+    // 1. Main price GST (uses voucher's primary gstPct strictly on clientTotal)
+    let mainGstAmount = 0;
+    if (gstPct > 0) {
+      mainGstAmount = (clientTotal * gstPct) / 100;
+    }
+
+    // 2. Additional charges GST (calculated per charge using each charge's individual gstPct)
+    let additionalGstAmount = 0;
+    for (const charge of clientExtras) {
+      if (charge.applyGst !== false) {
+        const chargeGstPct = Number(charge.gstPct ?? gstPct);
+        if (chargeGstPct > 0) {
+          additionalGstAmount += (Number(charge.amount || 0) * chargeGstPct) / 100;
+        }
+      }
+    }
+
+    // 3. Subcontractor / Vendor additional charges GST
+    let additionalVendorGst = 0;
+    for (const charge of vendorExtras) {
+      if (charge.applyGst !== false) {
+        const chargeGstPct = Number(charge.gstPct ?? gstPct);
+        if (chargeGstPct > 0) {
+          additionalVendorGst += (Number(charge.amount || 0) * chargeGstPct) / 100;
+        }
+      }
+    }
+
+    const totalGstAmount = mainGstAmount + additionalGstAmount;
     let cgst = 0;
     let sgst = 0;
     let igst = 0;
 
-    // Place of supply: the party's state. A party without a state code is treated as
-    // intra-state (company's own state) rather than guessing another state.
-    const partyState = voucher.party?.stateCode || company.stateCode;
-    const isSameState = !company.stateCode || company.stateCode === partyState;
-
-    if (gstPct > 0) {
+    if (totalGstAmount > 0) {
       if (isSameState) {
-        cgst = round2((clientTotal * (gstPct / 2)) / 100);
-        sgst = round2((clientTotal * (gstPct / 2)) / 100);
+        cgst = Math.round((totalGstAmount / 2) * 100) / 100;
+        sgst = Math.round((totalGstAmount / 2) * 100) / 100;
       } else {
-        igst = round2((clientTotal * gstPct) / 100);
+        igst = Math.round(totalGstAmount * 100) / 100;
       }
     }
-    const netClientTotal = round2(clientTotal + cgst + sgst + igst);
+
+    const adjustedClientTotal = clientTotal + additionalClientTotal;
+    const rawNetClientTotal = adjustedClientTotal + cgst + sgst + igst;
+    const netClientTotal = Math.round(rawNetClientTotal);
+    const clientRoundOff = Math.round((netClientTotal - rawNetClientTotal) * 100) / 100;
+
+    const rawContractorTotal = contractorTotal + additionalVendorTotal + additionalVendorGst;
+
+    // Contractor TDS Calculation (Sec 194C)
+    const contractorTdsApplicable = Boolean(data.contractorTdsApplicable ?? voucher.contractorTdsApplicable ?? false);
+    const contractorTdsSection = data.contractorTdsSection || voucher.contractorTdsSection || '194C';
+    const contractorTdsRate = data.contractorTdsRate !== undefined && data.contractorTdsRate !== ''
+      ? Number(data.contractorTdsRate)
+      : (voucher.contractorTdsRate !== null && voucher.contractorTdsRate !== undefined ? Number(voucher.contractorTdsRate) : 0);
+
+    const contractorBaseTaxable = contractorTotal + additionalVendorTotal;
+    let contractorTdsAmount = 0;
+    if (contractorTdsApplicable) {
+      if (data.contractorTdsAmount !== undefined && Number(data.contractorTdsAmount) > 0) {
+        contractorTdsAmount = Math.round(Number(data.contractorTdsAmount) * 100) / 100;
+      } else if (contractorTdsRate > 0) {
+        contractorTdsAmount = Math.round(((contractorBaseTaxable * contractorTdsRate) / 100) * 100) / 100;
+      }
+    }
+
+    const netContractorPayable = Math.round(rawContractorTotal - contractorTdsAmount);
+    const vendorRoundOff = Math.round((netContractorPayable - (rawContractorTotal - contractorTdsAmount)) * 100) / 100;
 
     // Ledger account lookup (existing Job Work heads, no duplicate groups)
     const incomeLedgerId = await this.resolveJobLedger(companyId, 'INCOME');
@@ -665,12 +1268,37 @@ export class JobService {
           totalOutwardPieces: cumulativeOutwardPieces,
           isFullyCompleted,
           status: isFullyCompleted ? VoucherStatus.POSTED : VoucherStatus.DRAFT,
+          contractorExpenseTotal: netContractorPayable,
+          contractorTdsApplicable,
+          contractorTdsSection,
+          contractorTdsRate,
+          contractorTdsAmount,
           cgstAmount: cgst,
           sgstAmount: sgst,
           igstAmount: igst,
+          roundOff: clientRoundOff,
           netAmount: netClientTotal,
         },
       });
+
+      // Save additional charges
+      if (additionalCosts.length > 0) {
+        for (const charge of additionalCosts) {
+          const amt = Number(charge.amount);
+          if (amt > 0) {
+            await tx.jobAdditionalCharge.create({
+              data: {
+                jobVoucherId: voucher.id,
+                chargeTarget: charge.target,
+                amount: amt,
+                remarks: charge.remarks || null,
+                applyGst: charge.applyGst !== false,
+                gstPct: charge.applyGst !== false ? Number(charge.gstPct ?? gstPct) : 0,
+              },
+            });
+          }
+        }
+      }
 
       // Bill exactly once, when the ticket becomes fully completed. Earlier partial
       // receipts only record the accumulated outward quantities above; posting the
@@ -685,13 +1313,12 @@ export class JobService {
       const mult = isUsd ? exRate : 1.0;
 
       const glNetClientTotal = Math.round(netClientTotal * mult * 100) / 100;
-      const glClientTotal = Math.round(clientTotal * mult * 100) / 100;
+      const glClientTotal = Math.round(adjustedClientTotal * mult * 100) / 100;
       const glCgst = Math.round(cgst * mult * 100) / 100;
       const glSgst = Math.round(sgst * mult * 100) / 100;
       const glIgst = Math.round(igst * mult * 100) / 100;
-      const glContractorTotal = Math.round(contractorTotal * mult * 100) / 100;
 
-      // A. Customer Account (Party): Debit Customer Receivable (Net Total including Tax)
+      // A. Customer Account (Party): Debit Customer Receivable (Net Total including Tax & extras)
       await tx.generalLedgerEntry.create({
         data: {
           companyId,
@@ -705,11 +1332,11 @@ export class JobService {
           sourceVoucherType: 'JOB_INCOME' as any,
           sourceVoucherId: voucher.id,
           sourceBillNumber: voucher.billNumber,
-          narration: `Jobwork Customer Invoice ${voucher.billNumber}`,
+          narration: `Jobwork Customer Invoice ${voucher.billNumber}${additionalClientTotal > 0 ? ` (incl. extra charges ₹${additionalClientTotal})` : ''}`,
         },
       });
 
-      // B. Job Work Income Account: Credit Operating Revenue
+      // B. Job Work Income Account: Credit Operating Revenue (includes client & both extras)
       await tx.generalLedgerEntry.create({
         data: {
           companyId,
@@ -718,12 +1345,12 @@ export class JobService {
           debitCreditType: 'CREDIT',
           amount: glClientTotal,
           originalCurrency: currency,
-          originalAmount: clientTotal,
+          originalAmount: adjustedClientTotal,
           exchangeRate: exRate,
           sourceVoucherType: 'JOB_INCOME' as any,
           sourceVoucherId: voucher.id,
           sourceBillNumber: voucher.billNumber,
-          narration: `Jobwork Revenue Billed for ${voucher.billNumber}`,
+          narration: `Jobwork Revenue Billed for ${voucher.billNumber}${additionalClientTotal > 0 ? ` (incl. extra charges ₹${additionalClientTotal})` : ''}`,
         },
       });
 
@@ -783,42 +1410,125 @@ export class JobService {
         });
       }
 
-      // C. Job Work Expense Account: Debit Operating Expense
+      // Client Round Off Entry
+      if (Math.abs(clientRoundOff) > 0.001) {
+        const roundOffLedgerId = await getOrCreateDefaultAccount(
+          this.prisma,
+          companyId,
+          'Round Off',
+          'Indirect Expenses',
+          'EXPENSE',
+        );
+        const glRoundOff = Math.round(clientRoundOff * mult * 100) / 100;
+        const roundOffDc = clientRoundOff < 0 ? 'DEBIT' : 'CREDIT';
+        await tx.generalLedgerEntry.create({
+          data: {
+            companyId,
+            accountId: roundOffLedgerId,
+            voucherDate: voucher.voucherDate,
+            debitCreditType: roundOffDc,
+            amount: Math.abs(glRoundOff),
+            originalCurrency: currency,
+            originalAmount: Math.abs(clientRoundOff),
+            exchangeRate: exRate,
+            sourceVoucherType: 'JOB_INCOME' as any,
+            sourceVoucherId: voucher.id,
+            sourceBillNumber: voucher.billNumber,
+            narration: `Round Off for ${voucher.billNumber}`,
+          },
+        });
+      }
+
+      // C. Job Work Expense Account: Debit Operating Expense (includes vendor & both extras)
+      const glRawContractorTotal = Math.round(rawContractorTotal * mult * 100) / 100;
       await tx.generalLedgerEntry.create({
         data: {
           companyId,
           accountId: expenseLedgerId,
           voucherDate: voucher.voucherDate,
           debitCreditType: 'DEBIT',
-          amount: glContractorTotal,
+          amount: glRawContractorTotal,
           originalCurrency: currency,
-          originalAmount: contractorTotal,
+          originalAmount: rawContractorTotal,
           exchangeRate: exRate,
           sourceVoucherType: 'JOB_EXPENSE' as any,
           sourceVoucherId: voucher.id,
           sourceBillNumber: voucher.billNumber,
-          narration: `Jobwork Contractor Cost for ${voucher.billNumber}`,
+          narration: `Jobwork Contractor Cost for ${voucher.billNumber}${additionalVendorTotal > 0 ? ` (incl. extra charges ₹${additionalVendorTotal})` : ''}`,
         },
       });
 
-      // D. Subcontractor Account (Factory Vendor): Credit Subcontractor Payable
+      // D. Subcontractor Account (Factory Vendor): Credit Subcontractor Payable (net of TDS)
       if (voucher.subcontractorPartyId) {
+        const glNetContractorPayable = Math.round(netContractorPayable * mult * 100) / 100;
         await tx.generalLedgerEntry.create({
           data: {
             companyId,
             accountId: voucher.subcontractorPartyId,
             voucherDate: voucher.voucherDate,
             debitCreditType: 'CREDIT',
-            amount: glContractorTotal,
+            amount: glNetContractorPayable,
             originalCurrency: currency,
-            originalAmount: contractorTotal,
+            originalAmount: netContractorPayable,
             exchangeRate: exRate,
             sourceVoucherType: 'JOB_EXPENSE' as any,
             sourceVoucherId: voucher.id,
             sourceBillNumber: voucher.billNumber,
-            narration: `Jobwork Contractor Payable for ${voucher.billNumber}`,
+            narration: `Jobwork Contractor Payable for ${voucher.billNumber}${contractorTdsAmount > 0 ? ` (net of TDS ₹${contractorTdsAmount})` : ''}`,
           },
         });
+
+        // E. TDS Payable - Sec 194C
+        if (contractorTdsAmount > 0) {
+          const tdsAccountName = `TDS Payable - Sec ${contractorTdsSection}`;
+          const tdsLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, tdsAccountName, 'Duties & Taxes', 'LIABILITY');
+          const glTds = Math.round(contractorTdsAmount * mult * 100) / 100;
+          await tx.generalLedgerEntry.create({
+            data: {
+              companyId,
+              accountId: tdsLedgerId,
+              voucherDate: voucher.voucherDate,
+              debitCreditType: 'CREDIT',
+              amount: glTds,
+              originalCurrency: currency,
+              originalAmount: contractorTdsAmount,
+              exchangeRate: exRate,
+              sourceVoucherType: 'JOB_EXPENSE' as any,
+              sourceVoucherId: voucher.id,
+              sourceBillNumber: voucher.billNumber,
+              narration: `TDS Sec ${contractorTdsSection} on Jobwork for ${voucher.billNumber}`,
+            },
+          });
+        }
+
+        // Vendor Round Off Entry
+        if (Math.abs(vendorRoundOff) > 0.001) {
+          const roundOffLedgerId = await getOrCreateDefaultAccount(
+            this.prisma,
+            companyId,
+            'Round Off',
+            'Indirect Expenses',
+            'EXPENSE',
+          );
+          const glVendorRoundOff = Math.round(vendorRoundOff * mult * 100) / 100;
+          const roundOffDc = vendorRoundOff < 0 ? 'CREDIT' : 'DEBIT';
+          await tx.generalLedgerEntry.create({
+            data: {
+              companyId,
+              accountId: roundOffLedgerId,
+              voucherDate: voucher.voucherDate,
+              debitCreditType: roundOffDc,
+              amount: Math.abs(glVendorRoundOff),
+              originalCurrency: currency,
+              originalAmount: Math.abs(vendorRoundOff),
+              exchangeRate: exRate,
+              sourceVoucherType: 'JOB_EXPENSE' as any,
+              sourceVoucherId: voucher.id,
+              sourceBillNumber: voucher.billNumber,
+              narration: `Round Off for Contractor ${voucher.billNumber}`,
+            },
+          });
+        }
       }
 
       // 3. Create Outstanding Bills (Receivable & Payable)
@@ -853,15 +1563,15 @@ export class JobService {
             billDate: voucher.voucherDate,
             dueDate: new Date(voucher.voucherDate.getTime() + 30 * 24 * 60 * 60 * 1000),
             billType: 'CREDIT',
-            originalAmount: contractorTotal,
+            originalAmount: netContractorPayable,
             allocatedAmount: 0,
-            outstandingAmount: contractorTotal,
+            outstandingAmount: netContractorPayable,
             status: 'UNPAID',
             sourceVoucherType: 'JOB_EXPENSE' as any,
             sourceVoucherId: voucher.id,
             transactionCurrency: currency as any,
             exchangeRate: exRate,
-            originalAmountAlt: currency === 'USD' ? round2(contractorTotal * exRate) : (exRate > 1 ? round2(contractorTotal / exRate) : 0),
+            originalAmountAlt: currency === 'USD' ? round2(netContractorPayable * exRate) : (exRate > 1 ? round2(netContractorPayable / exRate) : 0),
           },
         });
       }
@@ -899,6 +1609,11 @@ export class JobService {
         },
       });
 
+      // 2b. Delete associated Additional Charges
+      await tx.jobAdditionalCharge.deleteMany({
+        where: { jobVoucherId: voucherId },
+      });
+
       // 3. Mark Voucher as CANCELLED & DRAFT (or Soft Deleted)
       const updated = await tx.jobVoucher.update({
         where: { id: voucherId },
@@ -926,7 +1641,7 @@ export class JobService {
   async generateJobWorkPdf(companyId: number, voucherId: number, mode: 'CLIENT' | 'SUBCONTRACTOR' = 'CLIENT'): Promise<Buffer> {
     const voucher = await this.prisma.jobVoucher.findFirst({
       where: { id: voucherId, companyId, isDeleted: false },
-      include: { party: true, subcontractorParty: true },
+      include: { party: true, subcontractorParty: true, additionalCharges: true },
     });
     if (!voucher) throw new BadRequestException('Jobwork ticket not found');
 
@@ -1014,18 +1729,70 @@ export class JobService {
       doc.text(rate.toFixed(2), 380, rowTop, { width: 70, align: 'right' });
       doc.text(lineTotal.toFixed(2), 460, rowTop, { width: 85, align: 'right' });
 
+      // Additional Charges rows
+      const relevantCharges = ((voucher as any).additionalCharges || []).filter((c: any) =>
+        isClientMode
+          ? (c.chargeTarget === 'CLIENT' || c.chargeTarget === 'BOTH')
+          : (c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH'),
+      );
+
+      let lastRowY = rowTop;
+      let totalAddlGst = 0;
+      for (const charge of relevantCharges) {
+        lastRowY += 16;
+        doc.fillColor(secondaryColor).fontSize(8.5).font('Helvetica');
+        const chgAmt = Number(charge.amount || 0);
+        const applyGst = charge.applyGst !== false;
+        const chgGstPct = applyGst ? Number(charge.gstPct ?? voucher.gstRate ?? 0) : 0;
+        const chgGstAmt = chgGstPct > 0 ? (chgAmt * chgGstPct) / 100 : 0;
+        totalAddlGst += chgGstAmt;
+        const chgTotal = chgAmt + chgGstAmt;
+
+        const gstNote = (applyGst && chgGstPct > 0)
+          ? ` (Base: ₹${chgAmt.toFixed(2)} | GST ${chgGstPct}%: +₹${chgGstAmt.toFixed(2)} | Total: ₹${chgTotal.toFixed(2)})`
+          : ` (Base: ₹${chgAmt.toFixed(2)} | GST Exempt)`;
+
+        const label = `Additional Charge: ${charge.remarks || 'Extra Cost'}${gstNote}`;
+        doc.text(label, 48, lastRowY, { width: 330 });
+        doc.text(chgAmt.toFixed(2), 380, lastRowY, { width: 70, align: 'right' });
+        doc.text(chgAmt.toFixed(2), 460, lastRowY, { width: 85, align: 'right' });
+      }
+
+      const additionalTotal = relevantCharges.reduce((s: number, c: any) => s + Number(c.amount || 0), 0);
+      const grossAmount = lineTotal + additionalTotal;
+
       // Financial Summary
-      const summaryTop = rowTop + 40;
+      const summaryTop = lastRowY + 25;
       doc.strokeColor(lightBorder).lineWidth(1).moveTo(40, summaryTop).lineTo(555, summaryTop).stroke();
 
-      const cgst = isClientMode ? Number(voucher.cgstAmount || 0) : 0;
-      const sgst = isClientMode ? Number(voucher.sgstAmount || 0) : 0;
-      const igst = isClientMode ? Number(voucher.igstAmount || 0) : 0;
-      const netTotal = isClientMode ? Number(voucher.netAmount || lineTotal) : lineTotal;
+      let cgst = 0;
+      let sgst = 0;
+      let igst = 0;
+      let roundOff = 0;
+      let netTotal = grossAmount;
+
+      if (isClientMode) {
+        cgst = Number(voucher.cgstAmount || 0);
+        sgst = Number(voucher.sgstAmount || 0);
+        igst = Number(voucher.igstAmount || 0);
+        const rawNet = grossAmount + cgst + sgst + igst;
+        netTotal = Math.round(Number(voucher.netAmount || rawNet));
+        roundOff = Number(voucher.roundOff ?? (netTotal - rawNet));
+      } else {
+        // Vendor / Subcontractor Copy
+        if (totalAddlGst > 0) {
+          cgst = Math.round((totalAddlGst / 2) * 100) / 100;
+          sgst = Math.round((totalAddlGst / 2) * 100) / 100;
+        }
+        const contractorTds = Number(voucher.contractorTdsAmount || 0);
+        const rawNet = grossAmount + cgst + sgst - contractorTds;
+        netTotal = Math.round(rawNet);
+        roundOff = Math.round((netTotal - rawNet) * 100) / 100;
+      }
 
       let currentY = summaryTop + 10;
       doc.fillColor(secondaryColor).fontSize(9).font('Helvetica').text('Gross Amount:', 350, currentY, { width: 110, align: 'right' });
-      doc.text(`${currSymbol} ${lineTotal.toFixed(2)}`, 460, currentY, { width: 85, align: 'right' });
+      doc.text(`${currSymbol} ${grossAmount.toFixed(2)}`, 460, currentY, { width: 85, align: 'right' });
 
       if (cgst > 0) {
         currentY += 14;
@@ -1043,8 +1810,22 @@ export class JobService {
         doc.text(`${currSymbol} ${igst.toFixed(2)}`, 460, currentY, { width: 85, align: 'right' });
       }
 
+      if (!isClientMode && Number(voucher.contractorTdsAmount || 0) > 0) {
+        currentY += 14;
+        doc.fillColor('#dc2626').text(`Less: TDS Sec ${voucher.contractorTdsSection || '194C'}${voucher.contractorTdsRate ? ` (${voucher.contractorTdsRate}%)` : ''}:`, 270, currentY, { width: 190, align: 'right' });
+        doc.text(`-${currSymbol} ${Number(voucher.contractorTdsAmount).toFixed(2)}`, 460, currentY, { width: 85, align: 'right' });
+        doc.fillColor(secondaryColor);
+      }
+
+      if (Math.abs(roundOff) > 0.001) {
+        currentY += 14;
+        doc.text('Round Off:', 350, currentY, { width: 110, align: 'right' });
+        const sign = roundOff >= 0 ? '+' : '-';
+        doc.text(`${sign}${currSymbol} ${Math.abs(roundOff).toFixed(2)}`, 460, currentY, { width: 85, align: 'right' });
+      }
+
       currentY += 16;
-      doc.fillColor(primaryColor).fontSize(11).font('Helvetica-Bold').text(isClientMode ? 'NET CLIENT RECEIVABLE:' : 'NET CONTRACTOR PAYABLE:', 310, currentY, { width: 150, align: 'right' });
+      doc.fillColor(primaryColor).fontSize(11).font('Helvetica-Bold').text(isClientMode ? 'NET CLIENT RECEIVABLE:' : 'NET CONTRACTOR PAYABLE:', 300, currentY, { width: 160, align: 'right' });
       doc.text(`${currSymbol} ${netTotal.toFixed(2)}`, 460, currentY, { width: 85, align: 'right' });
 
       // Yield Metrics & Footer

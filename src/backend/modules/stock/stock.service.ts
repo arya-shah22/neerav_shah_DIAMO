@@ -76,7 +76,7 @@ export class StockService {
     });
 
     const packetIds = packets.map((p) => p.id);
-    if (packetIds.length === 0) return packets;
+    if (packetIds.length === 0) return packets.map((p) => mapPacketWithMediaLinks(p));
 
     const purchaseItems = await this.prisma.purchaseInvoiceItem.findMany({
       where: { stockPacketId: { in: packetIds } },
@@ -119,8 +119,9 @@ export class StockService {
       const currency = ((pkt as any).costCurrency as 'USD' | 'INR')
         || originCurrencyMap.get(pkt.id)
         || 'INR';
+      const withMedia = mapPacketWithMediaLinks(pkt);
       return {
-        ...pkt,
+        ...withMedia,
         originalCurrency: currency,
         transactionCurrency: currency,
         originalCaratWeight: originalCaratMap.get(pkt.id) ?? null,
@@ -1068,6 +1069,7 @@ export class StockService {
     companyId: number,
     qualityId: number,
     rows: any[],
+    exchangeRate?: number,
     userId?: number,
     defaultExchangeRate?: number,
   ) {
@@ -1310,6 +1312,21 @@ export class StockService {
         console.error('[stock.importCsv] row', rowNum, raw);
         skip(reason);
       }
+    }
+
+    if (Number(exchangeRate) > 0 && imported.length > 0) {
+      await this.prisma.exchangeRateLog.create({
+        data: {
+          companyId,
+          rateDate: new Date(),
+          exchangeRate: Number(exchangeRate),
+          fromCurrency: 'USD',
+          toCurrency: 'INR',
+          source: 'CSV_IMPORT',
+          remarks: `Exchange rate applied during CSV Stock Import (${imported.length} packets)`,
+          createdBy: userId,
+        },
+      }).catch(() => {});
     }
 
     return {

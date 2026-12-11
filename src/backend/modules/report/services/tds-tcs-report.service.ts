@@ -57,7 +57,7 @@ export class TdsTcsReportService {
 
     return invoices
       // 194Q applies to purchases from resident sellers only.
-      .filter((inv: any) => !isForeignParty(inv.supplier))
+      .filter((inv: any) => !isForeignParty(inv.supplier) && (Number(inv.totalTds || 0) > 0 || inv.tdsApplicable))
       .map((inv: any) => {
         const sign = purchaseSign(inv.invoiceType);
         const rate = docRate(inv);
@@ -70,6 +70,7 @@ export class TdsTcsReportService {
         return {
           id: `PI-${inv.id}`,
           source: 'PURCHASE',
+          sourceType: 'PURCHASE',
           voucherNumber: inv.voucherNumber || inv.billNumber || '—',
           billNumber: inv.billNumber || inv.voucherNumber || '—',
           date: inv.invoiceDate,
@@ -145,6 +146,9 @@ export class TdsTcsReportService {
         let section = '—';
         let pct = 0;
         let voucherNumber = entries[0].sourceBillNumber || '—';
+        // Cash/Bank and Job Work TDS are listed from their own vouchers (see cashBankTdsRows / jobWorkTdsRows).
+        if (srcType.startsWith('CASH_') || srcType.startsWith('BANK_') || srcType.startsWith('JOB_')) continue;
+
 
         if (srcType === 'JOURNAL_VOUCHER') {
           coveredJvIds.add(srcId);
@@ -167,15 +171,6 @@ export class TdsTcsReportService {
             deductible = expenseDebits > 0 ? r2(expenseDebits) : pct > 0 ? r2((tdsAmt * 100) / pct) : null;
           } else if (jv?.isDeleted) {
             continue;
-          }
-        } else if (srcType.startsWith('CASH_') || srcType.startsWith('BANK_')) {
-          const cb: any = await this.prisma.cashBankVoucher.findUnique({ where: { id: srcId } });
-          if (cb && cb.isDeleted) continue;
-          if (cb) {
-            voucherNumber = cb.voucherNumber;
-            partyId = cb.partyId;
-            deductible = r2(Number(cb.amount || 0) * docRate(cb) + tdsAmt);
-            pct = Number(accById.get(cb.partyId)?.tdsPct || 0);
           }
         }
 
@@ -251,12 +246,94 @@ export class TdsTcsReportService {
     return rows;
   }
 
+  /** Job Work vouchers with contractor TDS (Sec 194C). */
+  private async jobWorkTdsRows(companyId: number, startDate?: string, endDate?: string) {
+    const where: any = { companyId, isDeleted: false, contractorTdsAmount: { gt: 0 } };
+    const df = this.dateFilter(startDate, endDate);
+    if (df) where.voucherDate = df;
+    const jobVouchers: any[] = await (this.prisma as any).jobVoucher.findMany({
+      where,
+      include: { subcontractorParty: true },
+      orderBy: { voucherDate: 'asc' },
+    });
+    return jobVouchers.map((jv: any) => {
+      const taxable = r2((Number(jv.inwardRoughCarats || 0) * Number(jv.contractorExpenseRate || 0)) || Number(jv.contractorExpenseTotal || 0));
+      const tdsRate = Number(jv.contractorTdsRate || 1);
+      const tdsAmt = r2(Number(jv.contractorTdsAmount || 0));
+      const panVal = jv.subcontractorParty?.panNumber || '—';
+      return {
+        id: `JW-${jv.id}`,
+        source: 'JOB_WORK',
+        sourceType: 'JOB_WORK',
+        voucherNumber: jv.voucherNumber || '—',
+        billNumber: jv.voucherNumber || '—',
+        date: jv.voucherDate,
+        invoiceDate: jv.voucherDate,
+        partyName: jv.subcontractorParty?.accountName || '—',
+        supplierName: jv.subcontractorParty?.accountName || '—',
+        pan: panVal,
+        panNumber: panVal,
+        tdsSection: jv.contractorTdsSection || '194C',
+        tdsPct: tdsRate,
+        tdsRate,
+        taxableValue: taxable,
+        deductibleValue: taxable,
+        tdsDeducted: tdsAmt,
+        tdsAmount: tdsAmt,
+        netAmount: Math.max(0, r2(taxable - tdsAmt)),
+        netPayment: Math.max(0, r2(taxable - tdsAmt)),
+      };
+    });
+  }
+
+  /** Cash & Bank vouchers that deducted TDS, in INR. */
+  private async cashBankTdsRows(companyId: number, startDate?: string, endDate?: string) {
+    const where: any = { companyId, isDeleted: false, tdsAmount: { gt: 0 } };
+    const df = this.dateFilter(startDate, endDate);
+    if (df) where.voucherDate = df;
+    const vouchers: any[] = await (this.prisma as any).cashBankVoucher.findMany({
+      where,
+      include: { party: true },
+      orderBy: { voucherDate: 'asc' },
+    });
+    return vouchers.map((cb: any) => {
+      const rate = docRate(cb);
+      const tdsAmt = r2(Number(cb.tdsAmount || 0) * rate);
+      const taxable = r2(Number(cb.grossSettlementAmount || (Number(cb.amount) + Number(cb.tdsAmount))) * rate);
+      const panVal = cb.party?.panNumber || '—';
+      return {
+        id: `CB-${cb.id}`,
+        source: 'CASH_BANK',
+        sourceType: 'CASH_BANK',
+        voucherNumber: cb.voucherNumber || '—',
+        billNumber: cb.referenceBillNo || cb.voucherNumber || '—',
+        date: cb.voucherDate,
+        invoiceDate: cb.voucherDate,
+        partyName: cb.party?.accountName || '—',
+        supplierName: cb.party?.accountName || '—',
+        pan: panVal,
+        panNumber: panVal,
+        tdsSection: cb.tdsSection || '194C',
+        tdsPct: Number(cb.tdsRate || 0),
+        tdsRate: Number(cb.tdsRate || 0),
+        taxableValue: taxable,
+        deductibleValue: taxable,
+        tdsDeducted: tdsAmt,
+        tdsAmount: tdsAmt,
+        netAmount: r2(Number(cb.amount || 0) * rate),
+        netPayment: r2(Number(cb.amount || 0) * rate),
+      };
+    });
+  }
+
   async getTdsRegister(companyId: number, startDate?: string, endDate?: string) {
-    const [purchaseRows, ledgerRows] = await Promise.all([
+    const [purchaseRows, ledgerRows, jobRows, cbRows] = await Promise.all([
       this.purchaseTdsRows(companyId, startDate, endDate),
       this.ledgerTdsRows(companyId, startDate, endDate),
+      this.jobWorkTdsRows(companyId, startDate, endDate),
+      this.cashBankTdsRows(companyId, startDate, endDate),
     ]);
-    return [...purchaseRows, ...ledgerRows].sort(
+    return [...purchaseRows, ...ledgerRows, ...jobRows, ...cbRows].sort(
       (a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime(),
     );
   }
@@ -274,7 +351,7 @@ export class TdsTcsReportService {
 
     return invoices
       // TCS under 206C(1H) does not apply to exports.
-      .filter((inv: any) => !isForeignParty(inv.customer))
+      .filter((inv: any) => !isForeignParty(inv.customer) && (Number(inv.totalTcs || 0) > 0 || inv.tcsApplicable))
       .map((inv: any) => {
         const sign = saleSign(inv.invoiceType);
         const rate = docRate(inv);

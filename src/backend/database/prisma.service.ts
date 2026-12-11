@@ -306,6 +306,122 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         // Column already exists or the account lacks ALTER rights
       }
     }
+
+    // ─── Job Additional Charges table (v1.0.7) ──────────────────
+    try {
+      const tableCheck = await this.$queryRawUnsafe<Array<{ c: bigint | number }>>(
+        "SELECT COUNT(*) AS c FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'job_additional_charges'",
+      );
+      if (Number(tableCheck?.[0]?.c ?? 0) === 0) {
+        await this.$executeRawUnsafe(`
+          CREATE TABLE job_additional_charges (
+            id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+            job_voucher_id INT UNSIGNED NOT NULL,
+            charge_target VARCHAR(20) NOT NULL COMMENT 'CLIENT, VENDOR, or BOTH',
+            amount DECIMAL(18,2) NOT NULL DEFAULT 0.00,
+            remarks VARCHAR(500) NULL,
+            apply_gst TINYINT(1) NOT NULL DEFAULT 1,
+            gst_pct DECIMAL(5,2) NOT NULL DEFAULT 0.00,
+            created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+            PRIMARY KEY (id),
+            INDEX IX_job_additional_charges_voucher (job_voucher_id),
+            CONSTRAINT FK_job_additional_charges_voucher FOREIGN KEY (job_voucher_id) REFERENCES job_vouchers(id)
+          ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+        `);
+      } else {
+        const colCheck = await this.$queryRawUnsafe<Array<{ c: bigint | number }>>(
+          "SELECT COUNT(*) AS c FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'job_additional_charges' AND column_name = 'gst_pct'",
+        );
+        if (Number(colCheck?.[0]?.c ?? 0) === 0) {
+          await this.$executeRawUnsafe(
+            "ALTER TABLE job_additional_charges ADD COLUMN gst_pct DECIMAL(5,2) NOT NULL DEFAULT 0.00 AFTER apply_gst",
+          );
+        }
+      }
+    } catch {
+      // Table already exists or permission restricted
+    }
+
+    // ─── Job Voucher round_off column (v1.0.7) ─────────────────
+    try {
+      const roundColCheck = await this.$queryRawUnsafe<Array<{ c: bigint | number }>>(
+        "SELECT COUNT(*) AS c FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'job_vouchers' AND column_name = 'round_off'",
+      );
+      if (Number(roundColCheck?.[0]?.c ?? 0) === 0) {
+        await this.$executeRawUnsafe(
+          "ALTER TABLE job_vouchers ADD COLUMN round_off DECIMAL(18,2) DEFAULT 0.00 AFTER igst_amount",
+        );
+      }
+    } catch {
+      // Column already exists or permission restricted
+    }
+
+    // ─── TDS & TCS Columns & State Code 96 (v1.0.8) ──────────────
+    try {
+      // 1. Accounts TDS/TCS master tax fields
+      const accountCols = await this.$queryRawUnsafe<Array<{ COLUMN_NAME: string }>>(
+        "SELECT COLUMN_NAME FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'accounts' AND column_name IN ('tds_section', 'tcs_section', 'tds_applicable', 'tcs_applicable')"
+      );
+      const presentAccountCols = new Set(accountCols.map(c => c.COLUMN_NAME.toLowerCase()));
+      if (!presentAccountCols.has('tds_section')) {
+        await this.$executeRawUnsafe('ALTER TABLE accounts ADD COLUMN tds_section VARCHAR(10) NULL AFTER tcs_pct');
+      }
+      if (!presentAccountCols.has('tcs_section')) {
+        await this.$executeRawUnsafe('ALTER TABLE accounts ADD COLUMN tcs_section VARCHAR(10) NULL AFTER tds_section');
+      }
+      if (!presentAccountCols.has('tds_applicable')) {
+        await this.$executeRawUnsafe('ALTER TABLE accounts ADD COLUMN tds_applicable TINYINT(1) NOT NULL DEFAULT 0 AFTER tcs_section');
+      }
+      if (!presentAccountCols.has('tcs_applicable')) {
+        await this.$executeRawUnsafe('ALTER TABLE accounts ADD COLUMN tcs_applicable TINYINT(1) NOT NULL DEFAULT 0 AFTER tds_applicable');
+      }
+
+      // 2. Job Vouchers Subcontractor/Contractor TDS fields
+      const jvCols = await this.$queryRawUnsafe<Array<{ COLUMN_NAME: string }>>(
+        "SELECT COLUMN_NAME FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'job_vouchers' AND column_name IN ('contractor_tds_applicable', 'contractor_tds_section', 'contractor_tds_rate', 'contractor_tds_amount')"
+      );
+      const presentJvCols = new Set(jvCols.map(c => c.COLUMN_NAME.toLowerCase()));
+      if (!presentJvCols.has('contractor_tds_applicable')) {
+        await this.$executeRawUnsafe('ALTER TABLE job_vouchers ADD COLUMN contractor_tds_applicable TINYINT(1) NOT NULL DEFAULT 0 AFTER net_amount');
+      }
+      if (!presentJvCols.has('contractor_tds_section')) {
+        await this.$executeRawUnsafe("ALTER TABLE job_vouchers ADD COLUMN contractor_tds_section VARCHAR(10) NULL DEFAULT '194C' AFTER contractor_tds_applicable");
+      }
+      if (!presentJvCols.has('contractor_tds_rate')) {
+        await this.$executeRawUnsafe('ALTER TABLE job_vouchers ADD COLUMN contractor_tds_rate DECIMAL(5,2) NULL DEFAULT 0.00 AFTER contractor_tds_section');
+      }
+      if (!presentJvCols.has('contractor_tds_amount')) {
+        await this.$executeRawUnsafe('ALTER TABLE job_vouchers ADD COLUMN contractor_tds_amount DECIMAL(18,2) NULL DEFAULT 0.00 AFTER contractor_tds_rate');
+      }
+
+      // 3. Cash & Bank Vouchers TDS Gross Settlement fields
+      const cbCols = await this.$queryRawUnsafe<Array<{ COLUMN_NAME: string }>>(
+        "SELECT COLUMN_NAME FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'cash_bank_vouchers' AND column_name IN ('tds_applicable', 'tds_section', 'tds_rate', 'tds_amount', 'gross_settlement_amount')"
+      );
+      const presentCbCols = new Set(cbCols.map(c => c.COLUMN_NAME.toLowerCase()));
+      if (!presentCbCols.has('tds_applicable')) {
+        await this.$executeRawUnsafe('ALTER TABLE cash_bank_vouchers ADD COLUMN tds_applicable TINYINT(1) NULL DEFAULT 0 AFTER reference_bill_no');
+      }
+      if (!presentCbCols.has('tds_section')) {
+        await this.$executeRawUnsafe('ALTER TABLE cash_bank_vouchers ADD COLUMN tds_section VARCHAR(10) NULL AFTER tds_applicable');
+      }
+      if (!presentCbCols.has('tds_rate')) {
+        await this.$executeRawUnsafe('ALTER TABLE cash_bank_vouchers ADD COLUMN tds_rate DECIMAL(5,2) NULL DEFAULT 0.00 AFTER tds_section');
+      }
+      if (!presentCbCols.has('tds_amount')) {
+        await this.$executeRawUnsafe('ALTER TABLE cash_bank_vouchers ADD COLUMN tds_amount DECIMAL(18,2) NULL DEFAULT 0.00 AFTER tds_rate');
+      }
+      if (!presentCbCols.has('gross_settlement_amount')) {
+        await this.$executeRawUnsafe('ALTER TABLE cash_bank_vouchers ADD COLUMN gross_settlement_amount DECIMAL(18,2) NULL AFTER tds_amount');
+      }
+
+      // 4. Ensure GST State Code 96 (Foreign Country) is seeded
+      await this.$executeRawUnsafe(
+        "INSERT INTO state_codes (state_code, state_name) VALUES ('96', 'Foreign Country') ON DUPLICATE KEY UPDATE state_name = 'Foreign Country'"
+      );
+    } catch {
+      // Columns already exist or restricted in read-only environment
+    }
   }
 
   async onModuleDestroy() {

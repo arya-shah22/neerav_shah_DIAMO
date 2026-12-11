@@ -43,6 +43,13 @@ interface AccountObj {
   gstRegType?: string | null;
   brokerProfile?: { brokeragePct?: number | string | null } | null;
   accountGroup?: { groupName?: string | null; nature?: string | null } | null;
+  panNumber?: string | null;
+  tdsApplicable?: boolean;
+  tdsSection?: string | null;
+  tdsPct?: number | null;
+  tcsApplicable?: boolean;
+  tcsSection?: string | null;
+  tcsPct?: number | null;
 }
 
 
@@ -341,8 +348,38 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
   const watchedIsManual = watch('isManualBillNumber');
   const watchedAddPct = watch('addPct') || 0;
   const watchedLessPct = watch('lessPct') || 0;
+
   const watchedCurrency = watch('transactionCurrency');
   const watchedExchangeRate = watch('exchangeRate') || 1;
+
+  const isPurchase = type.includes('PURCHASE');
+  const watchedTdsApplicable = watch('tdsApplicable');
+  const watchedTdsSection = watch('tdsSection');
+  const watchedTdsRate = watch('tdsRate') || 0;
+  const watchedTcsApplicable = watch('tcsApplicable');
+  const watchedTcsSection = watch('tcsSection');
+  const watchedTcsRate = watch('tcsRate') || 0;
+
+  useEffect(() => {
+    if (isEditMode || !watchedCustomerId) return;
+    const party = parties.find((p) => p.id === watchedCustomerId);
+    if (!party) return;
+    if (isPurchase) {
+      if (party.tdsApplicable) {
+        setValue('tdsApplicable', true);
+        setValue('tdsSection', party.tdsSection || '194Q');
+        const rate = Number(party.tdsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 5.00);
+        setValue('tdsRate', rate);
+      }
+    } else {
+      if (party.tcsApplicable) {
+        setValue('tcsApplicable', true);
+        setValue('tcsSection', party.tcsSection || '206C(1H)');
+        const rate = Number(party.tcsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 1.00);
+        setValue('tcsRate', rate);
+      }
+    }
+  }, [watchedCustomerId, isEditMode, isPurchase, parties, setValue]);
 
   // A packet carries its own cost currency, which need not be the currency of
   // the invoice being written. Renders the equivalent alongside, or '' when
@@ -604,6 +641,12 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
         }
         setValue('totalCgst', Number(inv.totalCgst) || 0);
         setValue('totalSgst', Number(inv.totalSgst) || 0);
+        setValue('tdsApplicable', Boolean(inv.tdsApplicable || Number(inv.totalTds) > 0));
+        setValue('tdsSection', inv.tdsSection || '194Q');
+        setValue('tdsRate', Number(inv.tdsRate) || 0);
+        setValue('tcsApplicable', Boolean(inv.tcsApplicable || Number(inv.totalTcs) > 0));
+        setValue('tcsSection', inv.tcsSection || '206C(1H)');
+        setValue('tcsRate', Number(inv.tcsRate) || 0);
         const savedCharges = parseExtraCharges(inv.narration);
         if (savedCharges.length > 0) {
           setExtraCharges(savedCharges.map((p: any, idx: number) => ({
@@ -872,6 +915,11 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
       currency: calcCurrency,
       exchangeRate: Number(watchedExchangeRate) || 1,
       extraChargesTotal: totalExtraCharges,
+      isPurchase,
+      tdsApplicable: watchedTdsApplicable,
+      tdsRate: watchedTdsRate,
+      tcsApplicable: watchedTcsApplicable,
+      tcsRate: watchedTcsRate,
     },
   );
 
@@ -1256,7 +1304,7 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                     </td>
                   </tr>
 
-                  {!isServiceQuality && watchedQualityId && !isFinancialOnlyDoc && (
+                  {!isServiceQuality && !!watchedQualityId && !isFinancialOnlyDoc && (
                     <tr style={{ borderBottom: '1px solid var(--color-border)', background: 'var(--color-row-alt)' }}>
                       <td colSpan={7} style={{ padding: '8px 16px 12px 16px' }}>
                         {usesPacketPicker ? (
@@ -1309,15 +1357,15 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                                         // converted into it once. Switching the invoice to the
                                         // packet's currency here made the currency effect divide the
                                         // rate a second time ($4,000 -> 47.62, INV-02).
-                                        const invCurrency = watch('transactionCurrency') || 'INR';
+                                        const activeCurrency = (watch('transactionCurrency') as 'USD' | 'INR') || 'INR';
                                         const exRate = Number(watch('exchangeRate')) || 1;
 
                                         const baseRate = packetBaseRate(pkt);
 
                                         let finalRate = baseRate;
-                                        if (pktCurrency === 'USD' && invCurrency === 'INR') {
+                                        if (pktCurrency === 'USD' && activeCurrency === 'INR') {
                                           finalRate = Math.round((baseRate * exRate) * 100) / 100;
-                                        } else if (pktCurrency === 'INR' && invCurrency === 'USD') {
+                                        } else if (pktCurrency === 'INR' && activeCurrency === 'USD') {
                                           finalRate = Math.round((baseRate / (exRate > 0 ? exRate : 1)) * 100) / 100;
                                         }
 
@@ -1871,19 +1919,103 @@ export const InvoiceFormPage: React.FC<FormPageProps> = ({ type }) => {
                     <span>{money(taxableTotal)}</span>
                   </div>
 
-                  {/* GST is computed from the quality's GST rate and the tax treatment; it cannot be typed over. */}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
-                    <span>CGST:</span>
-                    <span style={{ fontWeight: 500 }}>{money(cgstTotal)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
-                    <span>SGST:</span>
-                    <span style={{ fontWeight: 500 }}>{money(sgstTotal)}</span>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
-                    <span>IGST:</span>
-                    <span style={{ fontWeight: 500 }}>{money(igstTotal)}</span>
-                  </div>
+                  {(() => {
+                    // Collect unique GST rates from line items to display in labels
+                    const lineGstRates = calcTotals.lines
+                      .filter(l => l.taxable > 0)
+                      .map(l => {
+                        // Reverse-derive the gstPct from the tax amounts
+                        if (taxRegime.isSameState) {
+                          return l.taxable > 0 ? round2(((l.cgst + l.sgst) / l.taxable) * 100) : 0;
+                        }
+                        return l.taxable > 0 ? round2((l.igst / l.taxable) * 100) : 0;
+                      });
+                    const uniqueRates = [...new Set(lineGstRates.filter(r => r > 0))];
+                    const gstLabel = uniqueRates.length === 0 ? '0' : uniqueRates.length === 1 ? `${uniqueRates[0]}` : 'Mixed';
+                    const halfLabel = uniqueRates.length === 1 ? `${round2(uniqueRates[0] / 2)}` : gstLabel;
+
+                    return (
+                      <>
+                        {taxRegime.isSameState ? (
+                          <>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                              <span style={{ fontSize: '13px' }}>CGST ({halfLabel}%)</span>
+                              <span style={{ fontWeight: 500, fontSize: '13px' }}>{money(cgstTotal)}</span>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
+                              <span style={{ fontSize: '13px' }}>SGST ({halfLabel}%)</span>
+                              <span style={{ fontWeight: 500, fontSize: '13px' }}>{money(sgstTotal)}</span>
+                            </div>
+                          </>
+                        ) : (
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--color-border)', paddingBottom: '8px' }}>
+                            <span style={{ fontSize: '13px' }}>IGST ({gstLabel}%)</span>
+                            <span style={{ fontWeight: 500, fontSize: '13px' }}>{money(igstTotal)}</span>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+
+                  {isPurchase ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', background: 'var(--color-bg-subtle)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-border)', margin: '4px 0' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            {...register('tdsApplicable')}
+                          />
+                          Deduct TDS (Sec 194Q)
+                        </label>
+                        {watchedTdsApplicable && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>Rate %:</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              style={{ width: '55px', height: '22px', padding: '0 4px', fontSize: '12px', borderRadius: '4px', border: '1px solid var(--color-border)' }}
+                              {...register('tdsRate', { valueAsNumber: true })}
+                            />
+                          </div>
+                        )}
+                      </div>
+                      {watchedTdsApplicable && calcTotals.totalTds > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--color-danger)', fontWeight: 500 }}>
+                          <span>Less: TDS (Sec {watchedTdsSection || '194Q'} @ {watchedTdsRate || 0.1}%):</span>
+                          <span>-{money(calcTotals.totalTds)}</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', background: 'var(--color-bg-subtle)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-border)', margin: '4px 0' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', fontWeight: 600, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            {...register('tcsApplicable')}
+                          />
+                          Collect TCS (Sec 206C(1H))
+                        </label>
+                        {watchedTcsApplicable && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>Rate %:</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              style={{ width: '55px', height: '22px', padding: '0 4px', fontSize: '12px', borderRadius: '4px', border: '1px solid var(--color-border)' }}
+                              {...register('tcsRate', { valueAsNumber: true })}
+                            />
+                          </div>
+                        )}
+                      </div>
+                      {watchedTcsApplicable && calcTotals.totalTcs > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--color-success)', fontWeight: 500 }}>
+                          <span>Add: TCS (Sec {watchedTcsSection || '206C(1H)'} @ {watchedTcsRate || 0.1}%):</span>
+                          <span>+{money(calcTotals.totalTcs)}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: 'var(--color-text-secondary)' }}>
                     <span>Round Off:</span>

@@ -107,8 +107,8 @@ export class LicenseService {
         name: 'DIAMO ERP',
         edition: 'Diamond & Precious Stones Inventory Edition',
         version: appVersion,
-        buildNumber: 'B20260723-99',
-        releaseDate: '2026-07-23',
+        buildNumber: 'B20260910-01',
+        releaseDate: '2026-09-10',
         uptimeSeconds: cumulativeSeconds,
       },
       system: {

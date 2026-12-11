@@ -630,7 +630,11 @@ async function runExitBackup(): Promise<void> {
       }
     }
   } catch (err) {
-    console.error(`[Backup] Exit backup failed: ${(err as Error).message}`);
+    // Ignore database disconnects during shutdown
+    const msg = (err as Error).message || '';
+    if (!msg.includes('shutdown') && !msg.includes("Can't reach database server")) {
+      console.error(`[Backup] Exit backup failed: ${msg}`);
+    }
   }
 }
 

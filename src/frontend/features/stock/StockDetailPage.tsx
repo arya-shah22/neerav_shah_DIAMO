@@ -109,10 +109,32 @@ export const StockDetailPage: React.FC = () => {
   const costCurrency: 'USD' | 'INR' =
     ((packet as any).costCurrency || (packet as any).originalCurrency) === 'USD' ? 'USD' : 'INR';
   const targetCurrency: 'USD' | 'INR' = (packet.targetSaleRateCurrency as 'USD' | 'INR' | null | undefined) || costCurrency;
-  const costSym = costCurrency === 'USD' ? '$' : '₹';
-  const costLoc = costCurrency === 'USD' ? 'en-US' : 'en-IN';
-  const targetSym = targetCurrency === 'USD' ? '$' : '₹';
-  const targetLoc = targetCurrency === 'USD' ? 'en-US' : 'en-IN';
+
+  // Convert each figure from ITS OWN currency into the view currency (STK-04).
+  // A USD cost uses the packet's own stored rate; the what-if rate is only a
+  // fallback, and with no usable rate the figure shows as unavailable.
+  const sym = viewCurrency === 'INR' ? '₹' : '$';
+  const loc = viewCurrency === 'INR' ? 'en-IN' : 'en-US';
+  const ownRate = Number(packet.costExchangeRate) > 1 ? Number(packet.costExchangeRate) : 0;
+  const fx = ownRate || exchangeRate;
+  const toView = (amount: number, from: 'USD' | 'INR'): number | null => {
+    if (from === viewCurrency) return amount;
+    if (!(fx > 1)) return null;
+    return from === 'USD' ? amount * fx : amount / fx;
+  };
+  const fmt = (v: number | null) => (v == null ? '—' : `${sym} ${v.toLocaleString(loc, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+
+  const costPerCaratDisp = viewCurrency === 'INR' && costCurrency === 'USD' && packet.costPerCaratInr != null
+    ? Number(packet.costPerCaratInr)
+    : toView(Number(packet.costPerCarat), costCurrency);
+  const totalCostDisp = viewCurrency === 'INR' && costCurrency === 'USD' && packet.totalCostInr != null
+    ? Number(packet.totalCostInr)
+    : toView(Number(packet.totalCost), costCurrency);
+
+  const targetRateRaw = packet.targetSaleRate != null ? Number(packet.targetSaleRate) : null;
+  const targetRateDisp = targetRateRaw != null ? toView(targetRateRaw, targetCurrency) : null;
+  const targetValDisp = targetRateDisp != null ? Number(packet.caratWeight) * targetRateDisp : null;
+  const profitDisp = targetRateDisp != null && costPerCaratDisp != null ? targetRateDisp - costPerCaratDisp : null;
 
   // Extract all fields for search & pinning
   const allFields: Array<{ label: string; value: React.ReactNode; category: string }> = packet ? [
@@ -121,22 +143,13 @@ export const StockDetailPage: React.FC = () => {
     { label: 'Category', value: packet.category === 'CERTIFIED' ? 'Certified' : 'Non-Certified', category: 'Overview' },
     { label: 'Registration', value: new Date(packet.registrationDate).toLocaleDateString('en-IN'), category: 'Overview' },
     { label: 'Carat Weight', value: packet.caratWeight != null ? `${Number(packet.caratWeight).toFixed(3)} ct` : '—', category: 'Overview' },
+    { label: 'Pieces', value: (packet as any).piecesNotCounted || packet.pieceCount === 0 ? 'Not Counted' : packet.pieceCount, category: 'Overview' },
     { label: 'Shape', value: packet.shape, category: 'Overview' },
     { label: 'Color', value: packet.color, category: 'Overview' },
     { label: 'Clarity', value: packet.clarity, category: 'Overview' },
     { label: 'Cut', value: packet.cut, category: 'Overview' },
     { label: 'Polish', value: packet.polish, category: 'Overview' },
     { label: 'Symmetry', value: packet.symmetry, category: 'Overview' },
-    { 
-      label: 'Pieces', 
-      value: (packet as any).piecesNotCounted || packet.pieceCount === 0 ? 'Not Counted' : packet.pieceCount, 
-      category: 'Overview' 
-    },
-    ...((packet as any).piecesNotCounted || packet.pieceCount <= 1 || !Number(packet.caratWeight) ? [] : [{
-      label: 'Average Weight',
-      value: `${(Number(packet.caratWeight) / packet.pieceCount).toFixed(3)} ct/pc`,
-      category: 'Overview'
-    }]),
     { label: 'Remarks', value: packet.currentLocation, category: 'Overview' },
 
     // Measurements & Certification
@@ -160,8 +173,6 @@ export const StockDetailPage: React.FC = () => {
     { label: 'Milky', value: packet.milky, category: 'Fluorescence & Optical' },
     { label: 'Tinge', value: packet.tinge, category: 'Fluorescence & Optical' },
     { label: 'Lustre', value: packet.lustre, category: 'Fluorescence & Optical' },
-    { label: 'Rap Price', value: packet.rapPricePerCarat != null ? `$ ${Number(packet.rapPricePerCarat).toLocaleString('en-US', { minimumFractionDigits: 2 })}` : null, category: 'Fluorescence & Optical' },
-    { label: 'Rap Discount', value: packet.rapDiscountPct != null ? `${Number(packet.rapDiscountPct).toFixed(2)}%` : null, category: 'Fluorescence & Optical' },
 
     // Girdle, Crown & Pavilion
     { label: 'Crown Angle', value: packet.crownAngle != null ? `${Number(packet.crownAngle).toFixed(2)}°` : null, category: 'Girdle, Crown & Pavilion' },
@@ -215,10 +226,10 @@ export const StockDetailPage: React.FC = () => {
     { label: 'Comment', value: packet.diamondComment, category: 'Inclusions & Specialty' },
 
     // Valuation & Target Rate
-    { label: 'Cost / Carat', value: `${costSym} ${Number(packet.costPerCarat).toLocaleString(costLoc, { minimumFractionDigits: 2 })}`, category: 'Valuation & Target Rate' },
-    { label: 'Total Cost', value: `${costSym} ${Number(packet.totalCost).toLocaleString(costLoc, { minimumFractionDigits: 2 })}`, category: 'Valuation & Target Rate' },
-    { label: 'Target Rate / Carat', value: packet.targetSaleRate != null ? `${targetSym} ${Number(packet.targetSaleRate).toLocaleString(targetLoc, { minimumFractionDigits: 2 })}` : null, category: 'Valuation & Target Rate' },
-    { label: 'Target Valuation', value: packet.targetSaleRate != null ? `${targetSym} ${(Number(packet.caratWeight) * Number(packet.targetSaleRate)).toLocaleString(targetLoc, { minimumFractionDigits: 2 })}` : null, category: 'Valuation & Target Rate' },
+    { label: 'Cost / Carat', value: fmt(costPerCaratDisp), category: 'Valuation & Target Rate' },
+    { label: 'Total Cost', value: fmt(totalCostDisp), category: 'Valuation & Target Rate' },
+    { label: 'Target Rate / Carat', value: targetRateDisp != null ? fmt(targetRateDisp) : null, category: 'Valuation & Target Rate' },
+    { label: 'Target Valuation', value: targetValDisp != null ? fmt(targetValDisp) : null, category: 'Valuation & Target Rate' },
 
     // Media
     { label: 'Image Link', value: packet.imageLink ? <a href={packet.imageLink} target="_blank" rel="noreferrer" style={{ color: 'var(--color-accent)' }}>{packet.imageLink}</a> : null, category: 'Media' },
@@ -257,8 +268,8 @@ export const StockDetailPage: React.FC = () => {
               onChange={(e) => setViewCurrency((e.target.value as 'USD' | 'INR') || 'USD')}
               style={{ padding: '4px 8px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-border)', fontSize: '13px', fontWeight: 700, background: 'var(--color-surface)', cursor: 'pointer' }}
             >
-              <option value="USD">USD ($)</option>
               <option value="INR">INR (₹)</option>
+              <option value="USD">USD ($)</option>
             </select>
             {viewCurrency !== costCurrency && !(Number(packet.costExchangeRate) > 1 && costCurrency === 'USD') ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -376,17 +387,6 @@ export const StockDetailPage: React.FC = () => {
                 value={(packet as any).piecesNotCounted || packet.pieceCount === 0 ? 'Not Counted' : packet.pieceCount} 
                 searchQuery={searchQuery} 
               />
-              {!(packet as any).piecesNotCounted && packet.pieceCount > 1 && Number(packet.caratWeight) > 0 && (
-                <DetailRow 
-                  label="Average Weight" 
-                  value={
-                    <span style={{ color: 'var(--color-accent)', fontWeight: 700 }}>
-                      {(Number(packet.caratWeight) / packet.pieceCount).toFixed(3)} ct/pc
-                    </span>
-                  } 
-                  searchQuery={searchQuery} 
-                />
-              )}
               <DetailRow label="Remarks" value={packet.currentLocation} searchQuery={searchQuery} />
             </div>
           </div>
@@ -458,8 +458,6 @@ export const StockDetailPage: React.FC = () => {
               <DetailRow label="Milky" value={packet.milky} searchQuery={searchQuery} />
               <DetailRow label="Tinge" value={packet.tinge} searchQuery={searchQuery} />
               <DetailRow label="Lustre" value={packet.lustre} searchQuery={searchQuery} />
-              <DetailRow label="Rap Price" value={packet.rapPricePerCarat != null ? `$ ${Number(packet.rapPricePerCarat).toLocaleString('en-US', { minimumFractionDigits: 2 })}` : null} searchQuery={searchQuery} />
-              <DetailRow label="Rap Discount" value={packet.rapDiscountPct != null ? `${Number(packet.rapDiscountPct).toFixed(2)}%` : null} searchQuery={searchQuery} />
             </div>
           </div>
 
@@ -570,76 +568,46 @@ export const StockDetailPage: React.FC = () => {
 
           <div style={cardStyle}>
             <h2 style={{ fontSize: 'var(--text-heading)', fontWeight: 600, marginBottom: '16px' }}>Valuation & Target Rate</h2>
-            {(() => {
-              // Convert each figure from ITS OWN currency into the view currency
-              // (STK-04: "INR" used to only swap the symbol). A USD cost uses the
-              // packet's own stored rate; the what-if rate is only a fallback.
-              const sym = viewCurrency === 'INR' ? '₹' : '$';
-              const loc = viewCurrency === 'INR' ? 'en-IN' : 'en-US';
-              const ownRate = Number(packet.costExchangeRate) > 1 ? Number(packet.costExchangeRate) : 0;
-              const fx = ownRate || exchangeRate;
-              const toView = (amount: number, from: 'USD' | 'INR'): number | null => {
-                if (from === viewCurrency) return amount;
-                if (!(fx > 1)) return null;
-                return from === 'USD' ? amount * fx : amount / fx;
-              };
-              const fmt = (v: number | null) => (v == null ? '—' : `${sym} ${v.toLocaleString(loc, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
-
-              const costPerCaratDisp = viewCurrency === 'INR' && costCurrency === 'USD' && packet.costPerCaratInr != null
-                ? Number(packet.costPerCaratInr)
-                : toView(Number(packet.costPerCarat), costCurrency);
-              const totalCostDisp = viewCurrency === 'INR' && costCurrency === 'USD' && packet.totalCostInr != null
-                ? Number(packet.totalCostInr)
-                : toView(Number(packet.totalCost), costCurrency);
-
-              const targetRateRaw = packet.targetSaleRate != null ? Number(packet.targetSaleRate) : null;
-              const targetRateDisp = targetRateRaw != null ? toView(targetRateRaw, targetCurrency) : null;
-              const targetValDisp = targetRateDisp != null ? Number(packet.caratWeight) * targetRateDisp : null;
-              const profitDisp = targetRateDisp != null && costPerCaratDisp != null ? targetRateDisp - costPerCaratDisp : null;
-
-              return (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  <DetailRow label="Cost / Carat" value={fmt(costPerCaratDisp)} searchQuery={searchQuery} />
-                  <DetailRow label="Total Cost" value={fmt(totalCostDisp)} searchQuery={searchQuery} />
-                  {costCurrency === 'USD' && ownRate > 0 && (
-                    <DetailRow label="Cost Exchange Rate" value={`$1 = ₹${ownRate}`} searchQuery={searchQuery} />
-                  )}
-                  {targetRateRaw != null && targetRateDisp != null && targetValDisp != null && profitDisp != null ? (
-                    <>
-                      <DetailRow
-                        label="Target Rate / Carat"
-                        value={
-                          <span style={{ color: 'var(--color-success)', fontWeight: 600 }}>
-                            {sym} {targetRateDisp.toLocaleString(loc, { minimumFractionDigits: 2 })}
-                          </span>
-                        }
-                        searchQuery={searchQuery}
-                      />
-                      <DetailRow
-                        label="Target Valuation"
-                        value={
-                          <span style={{ color: 'var(--color-success)', fontWeight: 700 }}>
-                            {sym} {targetValDisp.toLocaleString(loc, { minimumFractionDigits: 2 })}
-                          </span>
-                        }
-                        searchQuery={searchQuery}
-                      />
-                      <DetailRow
-                        label="Est. Profit / Carat"
-                        value={
-                          <span style={{ color: profitDisp >= 0 ? 'var(--color-success)' : 'var(--color-danger)', fontWeight: 700 }}>
-                            {sym} {profitDisp.toLocaleString(loc, { minimumFractionDigits: 2 })}
-                          </span>
-                        }
-                        searchQuery={searchQuery}
-                      />
-                    </>
-                  ) : (
-                    <DetailRow label="Target Rate" value={<span style={{ opacity: 0.5 }}>Not set</span>} searchQuery={searchQuery} />
-                  )}
-                </div>
-              );
-            })()}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <DetailRow label="Cost / Carat" value={fmt(costPerCaratDisp)} searchQuery={searchQuery} />
+            <DetailRow label="Total Cost" value={fmt(totalCostDisp)} searchQuery={searchQuery} />
+            {costCurrency === 'USD' && ownRate > 0 && (
+              <DetailRow label="Cost Exchange Rate" value={`$1 = ₹${ownRate}`} searchQuery={searchQuery} />
+            )}
+            {targetRateRaw != null && targetRateDisp != null && targetValDisp != null && profitDisp != null ? (
+              <>
+                <DetailRow
+                  label="Target Rate / Carat"
+                  value={
+                    <span style={{ color: 'var(--color-success)', fontWeight: 600 }}>
+                      {sym} {targetRateDisp.toLocaleString(loc, { minimumFractionDigits: 2 })}
+                    </span>
+                  }
+                  searchQuery={searchQuery}
+                />
+                <DetailRow
+                  label="Target Valuation"
+                  value={
+                    <span style={{ color: 'var(--color-success)', fontWeight: 700 }}>
+                      {sym} {targetValDisp.toLocaleString(loc, { minimumFractionDigits: 2 })}
+                    </span>
+                  }
+                  searchQuery={searchQuery}
+                />
+                <DetailRow
+                  label="Est. Profit / Carat"
+                  value={
+                    <span style={{ color: profitDisp >= 0 ? 'var(--color-success)' : 'var(--color-danger)', fontWeight: 700 }}>
+                      {sym} {profitDisp.toLocaleString(loc, { minimumFractionDigits: 2 })}
+                    </span>
+                  }
+                  searchQuery={searchQuery}
+                />
+              </>
+            ) : (
+              <DetailRow label="Target Rate" value={<span style={{ opacity: 0.5 }}>Not set</span>} searchQuery={searchQuery} />
+            )}
+          </div>
           </div>
 
           <div style={cardStyle}>
