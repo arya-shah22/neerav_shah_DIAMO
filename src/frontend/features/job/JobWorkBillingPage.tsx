@@ -210,7 +210,8 @@ export const JobWorkBillingPage: React.FC = () => {
           const baseContractor = round2((inCarats * contractorRate) || Number(v.contractorExpenseTotal));
           const clientTotal = round2(baseClient + addlClientTotal);
           const contractorTotal = round2(baseContractor + addlVendorTotal + addlVendorGst);
-          const margin = round2(clientTotal - contractorTotal);
+          // Vendor GST on extras is input tax credit, so it is not part of the margin.
+          const margin = round2(clientTotal - (contractorTotal - addlVendorGst));
           const cgst = Number(v.cgstAmount) || 0;
           const sgst = Number(v.sgstAmount) || 0;
           const igst = Number(v.igstAmount) || 0;
@@ -305,12 +306,12 @@ export const JobWorkBillingPage: React.FC = () => {
       if (isUsd) {
         billedUsd += t.clientBilledTotal;
         netBilledUsd += t.netClientTotal;
-        expUsd += t.contractorExpenseTotal;
+        expUsd += t.clientBilledTotal - t.netMarginAmount; // cost excl. vendor GST (input credit)
         commUsd += t.netMarginAmount;
       } else {
         billedInr += t.clientBilledTotal;
         netBilledInr += t.netClientTotal;
-        expInr += t.contractorExpenseTotal;
+        expInr += t.clientBilledTotal - t.netMarginAmount; // cost excl. vendor GST (input credit)
         commInr += t.netMarginAmount;
       }
     });
@@ -502,7 +503,6 @@ export const JobWorkBillingPage: React.FC = () => {
     const clientRate = Number(editClientBilledRate) || 0;
     const contractorRate = Number(editContractorExpenseRate) || 0;
     const gstPct = Number(editGstRate) || 0;
-    const isCompleted = editingTicket?.status === 'COMPLETED';
 
     const baseClientTotal = inCts * clientRate;
     const baseContractorTotal = inCts * contractorRate;
@@ -548,8 +548,10 @@ export const JobWorkBillingPage: React.FC = () => {
     const netContractorPayable = Math.round(rawContractorTotal - contractorTdsAmount);
     const vendorRoundOff = Math.round((netContractorPayable - (rawContractorTotal - contractorTdsAmount)) * 100) / 100;
 
-    const netMarginAmount = (isCompleted ? netClientTotal : baseClientTotal) - (isCompleted ? netContractorPayable : baseContractorTotal);
-    const marginBasis = isCompleted ? netClientTotal : baseClientTotal;
+    // Margin is earned on the taxable values: GST collected or paid and TDS withheld
+    // are not income or cost (same basis as the register and the receive dialog).
+    const netMarginAmount = Math.round((adjustedClientTotal - contractorBaseTaxable) * 100) / 100;
+    const marginBasis = adjustedClientTotal;
     const netMarginPct = marginBasis > 0 ? (netMarginAmount / marginBasis) * 100 : 0;
 
     const currSym = editCurrency === 'USD' ? '$' : '₹';
@@ -953,7 +955,7 @@ export const JobWorkBillingPage: React.FC = () => {
         const sym = row.transactionCurrency === 'USD' ? '$' : '₹';
         const hasExtraClient = row.additionalCostClient > 0;
         const hasExtraVendor = row.additionalCostVendor > 0;
-        const hasGst = row.netAmount && row.netAmount !== row.clientBilledTotal;
+        const hasGst = row.netAmount > 0 && row.netAmount !== row.clientBilledTotal;
 
         return (
           <div style={{ lineHeight: 1.4 }}>
@@ -1501,7 +1503,8 @@ export const JobWorkBillingPage: React.FC = () => {
               const baseTaxableContractor = baseContractor + addlVendor;
               const contractorTdsAmt = contractorTdsApplicable ? Math.round((baseTaxableContractor * (Number(contractorTdsRate) || 0)) / 100) : 0;
               const netContractorPayable = totalContractor - contractorTdsAmt;
-              const netProfit = totalTaxable - totalContractor;
+              // The subcontractor's GST on extras is input tax credit, not a cost.
+              const netProfit = round2(totalTaxable - (totalContractor - extraVendorGst));
 
               return (
                 <div style={{ background: 'var(--color-background-subtle, #f8fafc)', border: '1px solid var(--color-border)', borderRadius: '8px', padding: '12px 14px', fontSize: '12px' }}>

@@ -16,6 +16,12 @@ export interface IReleaseNote {
 
 export const RELEASE_NOTES: IReleaseNote[] = [
   {
+    version: 'v1.0.13',
+    date: '2026-12-11',
+    description:
+      'Accounting, GST & Security Fix Release: Corrected General Ledger debit/credit, opening and closing stock in P&L and Balance Sheet, and Trial Balance opening differences; invoice form totals now match saved totals and post to the proper Sales, Purchase, GST and bank ledgers; journal vouchers post their GST and TDS lines; FY lock now blocks entries by date and rejects dates outside any financial year; GSTIN checksum, PAN and state validation for companies, parties and brokers; Tax Invoice prints show the tax block, party GSTIN and place of supply; TDS/TCS ticked on an invoice is now saved; GST and TDS/TCS reports use the correct taxable values; job-work vendor GST on extra charges is booked as input tax credit; party pickers list only party ledgers; dates default to the local date. Security: LAN client PCs now connect with a dedicated "diamo_lan" database login (shown to the Super Admin under Settings → Database) instead of the root account — after updating the HOST, enter this login once on each client PC.',
+  },
+  {
     version: 'v1.0.12',
     date: '2026-09-10',
     description:

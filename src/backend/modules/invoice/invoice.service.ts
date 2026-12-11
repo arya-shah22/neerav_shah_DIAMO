@@ -745,7 +745,9 @@ export class InvoiceService {
       let tcsRate = 0;
 
       if (isPurchase) {
-        const applyTds = data.applyTds === true || (data.applyTds === undefined && (party.tdsApplicable || Number(data.totalTds) > 0));
+        // The invoice form sends its own tick as `tdsApplicable`; it wins over the party default.
+        const tdsChoice = data.applyTds ?? data.tdsApplicable;
+        const applyTds = tdsChoice === true || (tdsChoice === undefined && (party.tdsApplicable || Number(data.totalTds) > 0));
         if (applyTds) {
           tdsSection = data.tdsSection || party.tdsSection || '194Q';
           tdsRate = data.tdsRate !== undefined && data.tdsRate !== '' ? Number(data.tdsRate) : (Number(party.tdsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 5.00));
@@ -756,7 +758,9 @@ export class InvoiceService {
           }
         }
       } else {
-        const applyTcs = data.applyTcs === true || (data.applyTcs === undefined && (party.tcsApplicable || Number(data.totalTcs) > 0));
+        // The invoice form sends its own tick as `tcsApplicable`; it wins over the party default.
+        const tcsChoice = data.applyTcs ?? data.tcsApplicable;
+        const applyTcs = tcsChoice === true || (tcsChoice === undefined && (party.tcsApplicable || Number(data.totalTcs) > 0));
         if (applyTcs) {
           tcsSection = data.tcsSection || party.tcsSection || '206C(1H)';
           tcsRate = data.tcsRate !== undefined && data.tcsRate !== '' ? Number(data.tcsRate) : (Number(party.tcsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 1.00));
@@ -2010,7 +2014,9 @@ export class InvoiceService {
       let tcsRate = 0;
 
       if (existingIsPurchase) {
-        const applyTds = data.applyTds === true || (data.applyTds === undefined && (party.tdsApplicable || Number(data.totalTds) > 0 || Number(existing.totalTds) > 0));
+        // The invoice form sends its own tick as `tdsApplicable`; it wins over the party default.
+        const tdsChoice = data.applyTds ?? data.tdsApplicable;
+        const applyTds = tdsChoice === true || (tdsChoice === undefined && (party.tdsApplicable || Number(data.totalTds) > 0 || Number(existing.totalTds) > 0));
         if (applyTds) {
           tdsSection = data.tdsSection || (existing as any).tdsSection || party.tdsSection || '194Q';
           tdsRate = data.tdsRate !== undefined && data.tdsRate !== '' ? Number(data.tdsRate) : (Number((existing as any).tdsRate) || Number(party.tdsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 5.00));
@@ -2021,7 +2027,9 @@ export class InvoiceService {
           }
         }
       } else {
-        const applyTcs = data.applyTcs === true || (data.applyTcs === undefined && (party.tcsApplicable || Number(data.totalTcs) > 0 || Number(existing.totalTcs) > 0));
+        // The invoice form sends its own tick as `tcsApplicable`; it wins over the party default.
+        const tcsChoice = data.applyTcs ?? data.tcsApplicable;
+        const applyTcs = tcsChoice === true || (tcsChoice === undefined && (party.tcsApplicable || Number(data.totalTcs) > 0 || Number(existing.totalTcs) > 0));
         if (applyTcs) {
           tcsSection = data.tcsSection || (existing as any).tcsSection || party.tcsSection || '206C(1H)';
           tcsRate = data.tcsRate !== undefined && data.tcsRate !== '' ? Number(data.tcsRate) : (Number((existing as any).tcsRate) || Number(party.tcsPct) || (party.panNumber && party.panNumber.trim().length === 10 ? 0.10 : 1.00));

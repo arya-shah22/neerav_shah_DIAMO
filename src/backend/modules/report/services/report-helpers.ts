@@ -64,7 +64,11 @@ export function headerTaxable(inv: any): number {
   const tax =
     Number(inv?.totalCgst || 0) + Number(inv?.totalSgst || 0) + Number(inv?.totalIgst || 0) + Number(inv?.totalCess || 0);
   const roundOff = Number(inv?.roundOff || 0);
-  return r2(net - tax - roundOff);
+  // TDS deducted on a purchase reduces the stored net; TCS collected on a sale adds to it.
+  // Neither is part of the taxable value.
+  const tds = Number(inv?.totalTds || 0);
+  const tcs = Number(inv?.totalTcs || 0);
+  return r2(net - tax - roundOff + tds - tcs);
 }
 
 /** Taxable value of a line in its own currency. */

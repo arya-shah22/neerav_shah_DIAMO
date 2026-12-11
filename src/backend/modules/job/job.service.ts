@@ -752,7 +752,7 @@ export class JobService {
     const cgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'CGST Input/Output', 'Duties & Taxes');
     const sgstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'SGST Input/Output', 'Duties & Taxes');
     const igstLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'IGST Input/Output', 'Duties & Taxes');
-    const roundOffLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'Round Off', 'Indirect Expenses', 'EXPENSE');
+    const roundOffLedgerId = await getOrCreateDefaultAccount(this.prisma, companyId, 'Round-off A/c', 'Indirect Expenses', 'EXPENSE');
 
     return this.prisma.$transaction(async (tx) => {
       // 1. Update Job Voucher Header & Details
@@ -828,7 +828,6 @@ export class JobService {
       const glCgst = Math.round(cgst * mult * 100) / 100;
       const glSgst = Math.round(sgst * mult * 100) / 100;
       const glIgst = Math.round(igst * mult * 100) / 100;
-      const glRawContractorTotal = Math.round(rawContractorTotal * mult * 100) / 100;
 
       // A. Customer Account (Party): Debit Customer Receivable
       await tx.generalLedgerEntry.create({
@@ -944,22 +943,39 @@ export class JobService {
         });
       }
 
-      // C. Job Work Expense Account: Debit Operating Expense
+      // C. Job Work Expense Account: Debit Operating Expense (cost only; the
+      //    subcontractor's GST on extras is input tax credit, posted below)
       await tx.generalLedgerEntry.create({
         data: {
           companyId,
           accountId: expenseLedgerId,
           voucherDate,
           debitCreditType: 'DEBIT',
-          amount: glRawContractorTotal,
+          amount: Math.round((rawContractorTotal - additionalVendorGst) * mult * 100) / 100,
           originalCurrency: transactionCurrency,
-          originalAmount: rawContractorTotal,
+          originalAmount: Math.round((rawContractorTotal - additionalVendorGst) * 100) / 100,
           exchangeRate,
           sourceVoucherType: 'JOB_EXPENSE' as any,
           sourceVoucherId: voucher.id,
           sourceBillNumber: voucher.billNumber,
           narration: `Jobwork Contractor Cost for ${voucher.billNumber}${additionalVendorTotal > 0 ? ` (incl. extra charges ₹${additionalVendorTotal})` : ''}`,
         },
+      });
+
+      const vendorParty = subcontractorPartyId
+        ? await tx.account.findUnique({ where: { id: subcontractorPartyId }, select: { stateCode: true } })
+        : null;
+      await this.postVendorInputGst(tx, {
+        companyId,
+        voucherId: voucher.id,
+        billNumber: voucher.billNumber,
+        voucherDate,
+        currency: transactionCurrency,
+        exchangeRate,
+        mult,
+        vendorGst: additionalVendorGst,
+        vendorSameState: !company?.stateCode || (vendorParty?.stateCode || company.stateCode) === company.stateCode,
+        ledgers: { cgst: cgstLedgerId, sgst: sgstLedgerId, igst: igstLedgerId },
       });
 
       // D. Subcontractor Account: Credit Subcontractor Payable (net of TDS)
@@ -1128,6 +1144,54 @@ export class JobService {
   /**
    * Stage 2 Complete & Bill Converted Stock (Posts 4-Way General Ledger Entries, GST & Outstanding Bills)
    */
+  /**
+   * GST charged by the subcontractor on extra charges is input tax credit, not job-work
+   * cost: debit it to the CGST/SGST (same state) or IGST input ledger.
+   */
+  private async postVendorInputGst(
+    tx: any,
+    p: {
+      companyId: number;
+      voucherId: number;
+      billNumber: string | null;
+      voucherDate: Date;
+      currency: string;
+      exchangeRate: number;
+      mult: number;
+      vendorGst: number;
+      vendorSameState: boolean;
+      ledgers: { cgst: number; sgst: number; igst: number };
+    },
+  ): Promise<void> {
+    const gst = Math.round(p.vendorGst * 100) / 100;
+    if (gst <= 0) return;
+    const half = Math.round((gst / 2) * 100) / 100;
+    const parts = p.vendorSameState
+      ? [
+          { accountId: p.ledgers.cgst, amount: half, label: 'CGST' },
+          { accountId: p.ledgers.sgst, amount: Math.round((gst - half) * 100) / 100, label: 'SGST' },
+        ]
+      : [{ accountId: p.ledgers.igst, amount: gst, label: 'IGST' }];
+    for (const part of parts) {
+      await tx.generalLedgerEntry.create({
+        data: {
+          companyId: p.companyId,
+          accountId: part.accountId,
+          voucherDate: p.voucherDate,
+          debitCreditType: 'DEBIT',
+          amount: Math.round(part.amount * p.mult * 100) / 100,
+          originalCurrency: p.currency,
+          originalAmount: part.amount,
+          exchangeRate: p.exchangeRate,
+          sourceVoucherType: 'JOB_EXPENSE' as any,
+          sourceVoucherId: p.voucherId,
+          sourceBillNumber: p.billNumber,
+          narration: `Input ${part.label} on subcontractor extra charges for ${p.billNumber}`,
+        },
+      });
+    }
+  }
+
   async receiveAndBillJobWork(companyId: number, voucherId: number, data: Record<string, any>) {
     const voucher = await this.prisma.jobVoucher.findFirst({
       where: { id: voucherId, companyId, isDeleted: false },
@@ -1415,7 +1479,7 @@ export class JobService {
         const roundOffLedgerId = await getOrCreateDefaultAccount(
           this.prisma,
           companyId,
-          'Round Off',
+          'Round-off A/c',
           'Indirect Expenses',
           'EXPENSE',
         );
@@ -1440,22 +1504,35 @@ export class JobService {
       }
 
       // C. Job Work Expense Account: Debit Operating Expense (includes vendor & both extras)
-      const glRawContractorTotal = Math.round(rawContractorTotal * mult * 100) / 100;
       await tx.generalLedgerEntry.create({
         data: {
           companyId,
           accountId: expenseLedgerId,
           voucherDate: voucher.voucherDate,
           debitCreditType: 'DEBIT',
-          amount: glRawContractorTotal,
+          amount: Math.round((rawContractorTotal - additionalVendorGst) * mult * 100) / 100,
           originalCurrency: currency,
-          originalAmount: rawContractorTotal,
+          originalAmount: Math.round((rawContractorTotal - additionalVendorGst) * 100) / 100,
           exchangeRate: exRate,
           sourceVoucherType: 'JOB_EXPENSE' as any,
           sourceVoucherId: voucher.id,
           sourceBillNumber: voucher.billNumber,
           narration: `Jobwork Contractor Cost for ${voucher.billNumber}${additionalVendorTotal > 0 ? ` (incl. extra charges ₹${additionalVendorTotal})` : ''}`,
         },
+      });
+
+      await this.postVendorInputGst(tx, {
+        companyId,
+        voucherId: voucher.id,
+        billNumber: voucher.billNumber,
+        voucherDate: voucher.voucherDate,
+        currency,
+        exchangeRate: exRate,
+        mult,
+        vendorGst: additionalVendorGst,
+        vendorSameState:
+          !company?.stateCode || (voucher.subcontractorParty?.stateCode || company.stateCode) === company.stateCode,
+        ledgers: { cgst: cgstLedgerId, sgst: sgstLedgerId, igst: igstLedgerId },
       });
 
       // D. Subcontractor Account (Factory Vendor): Credit Subcontractor Payable (net of TDS)
@@ -1506,7 +1583,7 @@ export class JobService {
           const roundOffLedgerId = await getOrCreateDefaultAccount(
             this.prisma,
             companyId,
-            'Round Off',
+            'Round-off A/c',
             'Indirect Expenses',
             'EXPENSE',
           );

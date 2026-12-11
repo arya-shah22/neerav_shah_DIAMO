@@ -253,13 +253,20 @@ export class TdsTcsReportService {
     if (df) where.voucherDate = df;
     const jobVouchers: any[] = await (this.prisma as any).jobVoucher.findMany({
       where,
-      include: { subcontractorParty: true },
+      include: { subcontractorParty: true, additionalCharges: true },
       orderBy: { voucherDate: 'asc' },
     });
     return jobVouchers.map((jv: any) => {
-      const taxable = r2((Number(jv.inwardRoughCarats || 0) * Number(jv.contractorExpenseRate || 0)) || Number(jv.contractorExpenseTotal || 0));
+      // 194C is deducted on the contractor's charges: the base job rate plus vendor-side
+      // extra charges (GST excluded), converted to INR for USD tickets.
+      const rate = docRate(jv);
+      const base = (Number(jv.inwardRoughCarats || 0) * Number(jv.contractorExpenseRate || 0)) || Number(jv.contractorExpenseTotal || 0);
+      const vendorExtras = (jv.additionalCharges || [])
+        .filter((c: any) => c.chargeTarget === 'VENDOR' || c.chargeTarget === 'BOTH')
+        .reduce((t: number, c: any) => t + (Number(c.amount) || 0), 0);
+      const taxable = r2((base + vendorExtras) * rate);
       const tdsRate = Number(jv.contractorTdsRate || 1);
-      const tdsAmt = r2(Number(jv.contractorTdsAmount || 0));
+      const tdsAmt = r2(Number(jv.contractorTdsAmount || 0) * rate);
       const panVal = jv.subcontractorParty?.panNumber || '—';
       return {
         id: `JW-${jv.id}`,
@@ -355,7 +362,10 @@ export class TdsTcsReportService {
       .map((inv: any) => {
         const sign = saleSign(inv.invoiceType);
         const rate = docRate(inv);
-        const taxable = r2(sign * headerTaxable(inv) * rate);
+        // TCS under 206C(1H) is collected on the sale consideration including GST.
+        const gst =
+          Number(inv.totalCgst || 0) + Number(inv.totalSgst || 0) + Number(inv.totalIgst || 0) + Number(inv.totalCess || 0);
+        const taxable = r2(sign * (headerTaxable(inv) + gst) * rate);
         const section = inv.tcsSection || TCS_SECTION_DEFAULT;
         const tcsRate = Number(inv.tcsRate || 0) || (section === TCS_SECTION_DEFAULT ? 0.1 : 0);
         const tcsAmt = r2(sign * Number(inv.totalTcs || 0) * rate);

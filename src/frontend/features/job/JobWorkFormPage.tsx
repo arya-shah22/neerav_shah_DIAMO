@@ -6,6 +6,7 @@ import { useAuthStore } from '../../state/auth-store';
 import { Button, Input, Select, useToast } from '../../components/ui';
 import { ArrowLeft, CheckCircle2 } from 'lucide-react';
 import { invokeIpc } from '../../../shared/utils/ipc';
+import { isInvoiceParty } from '../../utils/party-filter';
 
 export const JobWorkFormPage: React.FC = () => {
   const navigate = useNavigate();
@@ -27,7 +28,8 @@ export const JobWorkFormPage: React.FC = () => {
   const [manualPacketId, setManualPacketId] = useState<string>('');
   const [serviceType, setServiceType] = useState<string>('DIAMOND_CONVERSION');
   const [inwardRoughCaratsText, setInwardRoughCaratsText] = useState<string>('');
-  const [inwardPieceCount, setInwardPieceCount] = useState<number>(1);
+  // Kept as text so the field can be cleared while typing (it used to snap back to 1).
+  const [inwardPieceCount, setInwardPieceCount] = useState<string>('1');
   const [clientBilledRateText, setClientBilledRateText] = useState<string>('');
   const [contractorExpenseRateText, setContractorExpenseRateText] = useState<string>('');
   const [gstRate, setGstRate] = useState<number>(0);
@@ -48,7 +50,7 @@ export const JobWorkFormPage: React.FC = () => {
         if (companyId) {
           const res = await invokeIpc<any[]>('account:list', { companyId });
           if (isMounted && res?.success && Array.isArray(res.data)) {
-            const list = res.data.map((a: any) => ({
+            const list = res.data.filter(isInvoiceParty).map((a: any) => ({
               value: String(a.id),
               label: `${a.accountName} (${a.accountGroup?.groupName || 'Account'})`,
             }));
@@ -85,7 +87,7 @@ export const JobWorkFormPage: React.FC = () => {
       if (companyId) {
         const res = await invokeIpc<any[]>('account:list', { companyId });
         if (isMounted && res?.success && Array.isArray(res.data)) {
-          const list = res.data.map((a: any) => ({
+          const list = res.data.filter(isInvoiceParty).map((a: any) => ({
             value: String(a.id),
             label: `${a.accountName} (${a.accountGroup?.groupName || 'Account'})`,
           }));
@@ -159,7 +161,7 @@ export const JobWorkFormPage: React.FC = () => {
           billNumber: isManualId ? manualPacketId.trim() : undefined,
           serviceType,
           inwardRoughCarats,
-          inwardPieceCount: Number(inwardPieceCount),
+          inwardPieceCount: Math.max(1, Math.floor(Number(inwardPieceCount) || 1)),
           clientBilledRate,
           contractorExpenseRate,
           gstRate: Number(gstRate),
@@ -322,7 +324,7 @@ export const JobWorkFormPage: React.FC = () => {
               label="Inward Pieces *"
               type="number"
               value={inwardPieceCount}
-              onChange={(e) => setInwardPieceCount(Number(e.target.value) || 1)}
+              onChange={(e) => setInwardPieceCount(e.target.value)}
             />
           </div>
         </div>
